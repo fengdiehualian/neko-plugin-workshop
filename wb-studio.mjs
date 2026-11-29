@@ -562,6 +562,10 @@ function writeProvider({ baseURL, apiKey, modelID, protocol }) {
 
 // ---------- 通用设置(runtime\settings.json):严格校验等用户偏好 ----------
 const SETTINGS_FILE = join(__dirname, "runtime", "settings.json")
+// 用户在设置页(底座页签)填过的 N.E.K.O 安装路径:空串=恢复自动探测。
+// 存 settings.json 而不是 wb-studio.config.json——后者是用户手改的高级配置,UI 写它容易打架;
+// 手填值仍走 config.json(它是 detectNekoRepo 的第一候选),这里只在显式设过时优先生效
+let nekoRepoSaved = ""
 function loadUserSettings() {
   try {
     const s = JSON.parse(readFileSync(SETTINGS_FILE, "utf8"))
@@ -584,6 +588,11 @@ function loadUserSettings() {
     if (typeof s.stallTimeoutSec === "number" && s.stallTimeoutSec > 0) config.stallTimeoutSec = Math.min(1800, Math.max(30, Math.floor(s.stallTimeoutSec)))
     if (typeof s.uiFont === "string" && s.uiFont) config.uiFont = s.uiFont
     if (typeof s.uiFontSize === "number" && s.uiFontSize > 0) config.uiFontSize = Math.min(130, Math.max(85, Math.floor(s.uiFontSize)))
+    // N.E.K.O 路径:设置页显式填过的值优先于启动时的自动探测(空串=没设过,不动探测结果)
+    if (typeof s.nekoRepo === "string") {
+      nekoRepoSaved = s.nekoRepo
+      if (s.nekoRepo) config.nekoRepo = s.nekoRepo
+    }
   } catch {}
 }
 function saveUserSettings() {
@@ -600,6 +609,7 @@ function saveUserSettings() {
     thinkingLevel: config.thinkingLevel,
     uiFont: config.uiFont,
     uiFontSize: config.uiFontSize,
+    nekoRepo: nekoRepoSaved, // 空串=自动探测(读取端对空串不做覆盖,见 loadUserSettings)
   })
 }
 loadUserSettings()
@@ -1518,6 +1528,11 @@ const SETUP_PAGE = `<!doctype html>
   <label>API 密钥(API Key)<span style="color:#e2517f"> *必填</span></label>
   <input id="k" type="password" placeholder="粘贴你的密钥" autocomplete="off">
   <div class="tip">在你的模型服务商控制台创建,一般以 sk- 开头</div>
+  <details style="margin-top:2px"><summary style="cursor:pointer;color:#a08a92;font-size:12.5px">这是什么?怎么获得 API Key?</summary>
+    <div class="tip" style="margin-top:6px">
+      API Key 是模型服务商发给你的「进门钥匙」,一串以 sk- 开头的字符。获得步骤:① 注册服务商账号(点上面的常用服务商可自动填服务地址)→ ② 完成实名认证,充值或使用免费额度 → ③ 到控制台的「API Key / 密钥管理」页面创建一个 → ④ 复制粘贴到上面的输入框。密钥只保存在本机的 runtime 文件夹里,不会上传。
+    </div>
+  </details>
   <label>模型名称(Model ID)<span style="color:#e2517f"> *必填</span></label>
   <div style="display:flex;gap:6px;align-items:center">
     <input id="m" placeholder="例如 gpt-4o / deepseek-chat / kimi-k3 等" autocomplete="off" style="flex:1;min-width:0">
@@ -1568,6 +1583,21 @@ const WB_TOKEN="__WB_TOKEN__";
 })();
 const $=id=>document.getElementById(id);
 const PRESETS=${JSON.stringify(PROVIDER_PRESETS)};
+// 官方协议默认端点(小白免抄文档):协议命中且 Base URL 留空时,探测/测试/保存自动回填官方端点——
+// 前端填进请求体即可,服务端不动(服务端对空 baseURL 一律 400,回填让「官方接口留空」真正可用)。
+// keyUrl/keyHost 是该协议的密钥申请入口(与 PRESETS 的 keyUrl 同源口径)。
+// anthropic 填根地址不带 /v1(与 writeProvider/testProvider 的口径一致:SDK 自己拼 /v1/messages)
+const PROTOCOL_DEFAULT_BASE={
+  openai_official:{baseURL:'https://api.openai.com/v1',keyUrl:'https://platform.openai.com/api-keys',keyHost:'platform.openai.com'},
+  openrouter:{baseURL:'https://openrouter.ai/api/v1',keyUrl:'https://openrouter.ai/keys',keyHost:'openrouter.ai'},
+  groq:{baseURL:'https://api.groq.com/openai/v1',keyUrl:'https://console.groq.com/keys',keyHost:'console.groq.com'},
+  mistral:{baseURL:'https://api.mistral.ai/v1',keyUrl:'https://console.mistral.ai/api-keys',keyHost:'console.mistral.ai'},
+  xai:{baseURL:'https://api.x.ai/v1',keyUrl:'https://console.x.ai',keyHost:'console.x.ai'},
+  anthropic:{baseURL:'https://api.anthropic.com',keyUrl:'https://console.anthropic.com/settings/keys',keyHost:'console.anthropic.com'},
+  google:{baseURL:'https://generativelanguage.googleapis.com',keyUrl:'https://aistudio.google.com/apikey',keyHost:'aistudio.google.com'}
+};
+// 取当前协议的官方端点(没命中返回空串);地址输入框留空时用它顶上
+function protoDefaultBase(){const d=PROTOCOL_DEFAULT_BASE[$('proto').value];return d?d.baseURL:''}
 (function(){
   const box=$('presets');
   for(const p of PRESETS){
@@ -1584,26 +1614,31 @@ const PRESETS=${JSON.stringify(PROVIDER_PRESETS)};
 })();
 const PROTO_TIPS={
   openai:{req:true,tip:'服务商文档给到的接口地址,通常以 /v1 结尾(具体以你的服务商说明为准)'},
-  anthropic:{req:true,tip:'填中转/代理地址即可;官方 API 留空自动使用 api.anthropic.com(自定义地址请填根地址,不要带 /v1)'},
-  google:{req:false,tip:'Google 官方接口留空即可;用第三方代理时才填代理地址'},
-  openai_official:{req:false,tip:'OpenAI 官方接口,留空自动使用官方端点'},
-  openrouter:{req:false,tip:'OpenRouter 官方端点,留空即可'},
-  groq:{req:false,tip:'Groq 官方端点,留空即可'},
-  mistral:{req:false,tip:'Mistral 官方端点,留空即可'},
-  xai:{req:false,tip:'xAI 官方端点,留空即可'},
+  anthropic:{req:false,tip:'Anthropic/Claude 官方 API 留空自动用官方端点(探测/测试也生效);自定义中转/代理才需要填,填根地址(不要带 /v1)'},
+  google:{req:false,tip:'Google Gemini 官方接口留空自动用官方端点(探测/测试也生效);用第三方代理时才填代理地址'},
+  openai_official:{req:false,tip:'OpenAI 官方接口,留空自动用官方端点(探测/测试也生效);用代理/中转才需要填'},
+  openrouter:{req:false,tip:'OpenRouter 官方端点,留空自动用官方端点(探测/测试也生效);用代理/中转才需要填'},
+  groq:{req:false,tip:'Groq 官方端点,留空自动用官方端点(探测/测试也生效);用代理/中转才需要填'},
+  mistral:{req:false,tip:'Mistral 官方端点,留空自动用官方端点(探测/测试也生效);用代理/中转才需要填'},
+  xai:{req:false,tip:'xAI 官方端点,留空自动用官方端点(探测/测试也生效);用代理/中转才需要填'},
 };
 function protoChange(){
   const v=$('proto').value, cfg=PROTO_TIPS[v]||PROTO_TIPS.openai;
   $('urlTip').textContent=cfg.tip;
   $('urlReq').style.display=cfg.req?'':'none';
-  $('u').placeholder=cfg.req?'例如 https://api.example.com/v1':'留空 = 使用官方默认端点(用代理/中转才需要填)';
+  $('u').placeholder=cfg.req?'例如 https://api.example.com/v1':'留空自动用官方端点(探测/测试也生效;用代理/中转才需要填)';
 }
 $('proto').onchange=protoChange;protoChange();
 $('go').onclick=async()=>{
   const btn=$('go'),msg=$('msg');btn.disabled=true;msg.className='msg';
+  // 保存期间按钮变成进度提示(服务端连接测试最多 20 秒,写法对照「测一下」按钮),失败恢复原文案
+  const old=btn.textContent;btn.textContent='正在测试连接…(最多 20 秒)';
+  // 官方协议地址留空:自动回填官方端点再发(前端填进请求体,服务端不用动)
+  const dfl=protoDefaultBase();
+  const baseURL=(dfl&&!$('u').value.trim())?dfl:$('u').value.trim();
   try{
     const r=await fetch('/api/setup',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({baseURL:$('u').value.trim(),apiKey:$('k').value.trim(),model:$('m').value.trim(),protocol:$('proto').value})});
+      body:JSON.stringify({baseURL:baseURL,apiKey:$('k').value.trim(),model:$('m').value.trim(),protocol:$('proto').value})});
     const j=await r.json();
     if(j.ok){
       if(j.warning){
@@ -1612,16 +1647,19 @@ $('go').onclick=async()=>{
         msg.textContent='⚠️ '+(j.warning||'');msg.className='msg good';
         btn.disabled=false;btn.textContent='仍要进入工坊 →';btn.onclick=()=>location.reload();
       }else{
-        msg.textContent='✅ 配置成功,正在进入工坊…';msg.className='msg good';setTimeout(()=>location.reload(),1200);
+        msg.textContent='✅ 配置成功,正在进入工坊…';msg.className='msg good';btn.textContent='✅ 正在进入工坊…';setTimeout(()=>location.reload(),1200);
       }
     }
-    else{msg.textContent='😢 '+(j.error||'配置失败');msg.className='msg bad';btn.disabled=false;}
-  }catch(e){msg.textContent='😢 连接出错:'+e;msg.className='msg bad';btn.disabled=false;}
+    else{msg.textContent='😢 '+(j.error||'配置失败');msg.className='msg bad';btn.disabled=false;btn.textContent=old;}
+  }catch(e){msg.textContent='😢 连接出错:'+e;msg.className='msg bad';btn.disabled=false;btn.textContent=old;}
 };
 // 主动测试:只测不存,填完随时可以点一下确认能不能连上
 $('try').onclick=async()=>{
   const btn=$('try'),msg=$('msg');
-  const baseURL=$('u').value.trim(),apiKey=$('k').value.trim(),model=$('m').value.trim(),protocol=$('proto').value;
+  // 官方协议地址留空:自动用官方端点测(前端填进请求体)
+  const dfl=protoDefaultBase();
+  const baseURL=(dfl&&!$('u').value.trim())?dfl:$('u').value.trim();
+  const apiKey=$('k').value.trim(),model=$('m').value.trim(),protocol=$('proto').value;
   if(!baseURL){msg.textContent='😢 先填服务地址(Base URL)再测';msg.className='msg bad';return}
   if(!apiKey){msg.textContent='😢 先填 API 密钥再测';msg.className='msg bad';return}
   if(!model){msg.textContent='😢 先填模型名称再测';msg.className='msg bad';return}
@@ -1638,7 +1676,10 @@ $('try').onclick=async()=>{
 // 探测可用模型:填完地址+密钥后自动调 /api/probe_models 列出可用模型供用户选(issue #49 配套)
 $('probeBtn').onclick=async()=>{
   const btn=$('probeBtn'),tip=$('probeTip'),old=btn.textContent;btn.disabled=true;
-  const u=$('u').value.trim(),k=$('k').value.trim(),p=$('proto').value;
+  // 官方协议地址留空:自动用官方端点探测(前端填进请求体)
+  const dfl=protoDefaultBase();
+  const u=(dfl&&!$('u').value.trim())?dfl:$('u').value.trim();
+  const k=$('k').value.trim(),p=$('proto').value;
   if(!u||!k){tip.style.display='block';tip.style.color='#e2517f';tip.textContent='先填好 Base URL 和 API Key 再探测';btn.disabled=false;btn.textContent=old;return}
   btn.textContent='⏳ 探测中…';
   tip.style.display='block';tip.style.color='#a08a92';tip.textContent='正在获取可用模型列表…';
@@ -2021,10 +2062,11 @@ const PAGE = `<!doctype html>
       <button type="button" id="modeBuild" class="mbtn on">🛠 直接做</button>
       <button type="button" id="modePlan" class="mbtn">📋 先出方案</button>
     </div>
-    <button type="button" id="stopbtn" style="display:none;background:#e2517f">⏹ 停止</button>
+    <button type="button" id="stopbtn" style="display:none;background:#e2517f" title="立即停下:已完成的部分会保留在会话里">⏹ 停止</button>
     <button type="button" id="exportbtn" title="导出当前对话为 Markdown">📤 导出</button>
     <label for="importfile" id="importbtn" title="导入 Markdown,自动新建会话">📥 导入</label>
     <input type="file" id="importfile" accept=".md,.markdown,.txt" style="display:none">
+    <button type="button" id="helpbtn" title="使用帮助">❓</button>
     <button type="button" id="setbtn" title="设置:API 服务与外观主题">⚙ 设置</button>
   </div>
 </header>
@@ -2057,12 +2099,15 @@ const PAGE = `<!doctype html>
         <option value="openai_official">OpenAI 官方</option>
       </select></div>
       <div class="frow"><label>备注名</label><input id="apiName" placeholder="例如:主力号 / 备用号"></div>
-      <div class="frow"><label>Base URL</label><input id="apiURL" placeholder="https://…/v1"></div>
+      <div class="frow"><label>Base URL</label><input id="apiURL" placeholder="https://…/v1" title="服务商的接口地址;OpenAI 官方 / OpenRouter / Groq / Mistral / xAI / Anthropic / Gemini 这些官方协议留空自动用官方端点(探测/测试也生效),用代理/中转才需要填"></div>
       <div class="frow"><label>API Key *</label><input id="apiKey" type="password" placeholder="粘贴密钥"></div>
+      <details style="margin:0 0 8px"><summary style="cursor:pointer;color:var(--muted-2);font-size:12.5px">这是什么?怎么获得 API Key?</summary>
+        <div class="sp-tip" style="margin-top:6px">API Key 是模型服务商发给你的「进门钥匙」,一串以 sk- 开头的字符。获得步骤:① 注册服务商账号(点上面的常用服务商可自动填服务地址)→ ② 完成实名认证,充值或使用免费额度 → ③ 到控制台的「API Key / 密钥管理」页面创建一个 → ④ 复制粘贴到上面的输入框。密钥只保存在本机的 runtime 文件夹里,不会上传。</div>
+      </details>
       <div class="frow"><label>模型名称 *</label><span style="display:flex;gap:8px;flex:1"><input id="apiModel" placeholder="填模型名,点「＋ 添加」可加多个;或点「探测」自动获取"><button type="button" id="apiProbeBtn" class="ghost" style="white-space:nowrap;flex-shrink:0">🔍 探测可用模型</button><button type="button" id="apiModelAdd" style="border:1px solid var(--border-soft);background:var(--tint);color:var(--pink-d);border-radius:9px;padding:8px 12px;font-size:12.5px;font-weight:700;cursor:pointer;font-family:inherit;flex-shrink:0">＋ 添加</button></span></div>
       <div class="frow" id="apiModelSelRow" style="display:none"><label></label><select id="apiModelSelect" style="flex:1"></select></div>
       <div class="frow" style="align-items:flex-start"><label style="padding-top:6px">已加模型</label><div id="apiModelList" style="display:flex;flex-wrap:wrap;gap:6px;flex:1;min-height:24px"></div></div>
-      <div class="frow"><label>上下文窗口</label><input id="apiCtx" type="number" min="1" step="1" placeholder="留空 = 跟随全局;填 K 数,如 128"></div>
+      <div class="frow"><label>上下文窗口</label><input id="apiCtx" type="number" min="1" step="1" placeholder="留空 = 跟随全局;填 K 数,如 128" title="上下文窗口=AI 一次能记住的对话长度,单位 K tokens(千字);不确定就留空用默认"></div>
       <div class="frow2">
         <button type="button" id="apiSave">保存并启用</button>
         <button type="button" id="apiSaveOnly" class="ghost">仅保存</button>
@@ -2079,6 +2124,11 @@ const PAGE = `<!doctype html>
       <div class="baseopt" data-m="zcode" id="baseZcode"><span style="font-size:22px">⚡</span><span id="baseZcodeLabel">ZCode(外部 CLI)</span></div>
     </div>
     <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <label style="font-size:12.5px;color:var(--muted-2)">N.E.K.O 安装路径
+        <input id="nekoRepo" placeholder="留空 = 自动探测;装在工坊旁边会自动识别" title="N.E.K.O 主程序安装目录(留空=自动探测);装在工坊旁边会自动识别" style="width:320px;margin-left:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--tint);color:var(--ink);font-size:12.5px">
+      </label>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <label style="font-size:12.5px;color:var(--muted-2)">zcode 命令
         <input id="zcodeCmd" placeholder="留空 = PATH 里的 zcode;也可填绝对路径" style="width:320px;margin-left:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--tint);color:var(--ink);font-size:12.5px">
       </label>
@@ -2226,6 +2276,15 @@ const PAGE = `<!doctype html>
     </div>
   </div>
 </div>
+<div id="helpModal" style="display:none;position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.45);align-items:center;justify-content:center">
+  <div style="width:min(430px,90vw);max-height:82vh;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:22px 24px;box-shadow:0 12px 40px var(--shadow)">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div style="font-size:16px;font-weight:800;color:var(--ink)">❓ 使用帮助</div>
+      <button type="button" id="helpClose" title="关闭(Esc)" style="border:0;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:2px 8px;border-radius:9px;font-family:inherit">✕</button>
+    </div>
+    <div id="helpBody" style="margin-top:10px;font-size:13px;color:var(--muted);line-height:1.8;overflow-y:auto"></div>
+  </div>
+</div>
 <div id="wrap">
   <aside id="side">
     <h3>对话列表</h3>
@@ -2287,6 +2346,12 @@ const chat=document.getElementById('chat'),form=document.getElementById('f'),t=d
 const slist=document.getElementById('slist'),newbtn=document.getElementById('newbtn');
 const sessSearch=document.getElementById('sessSearch');
 let curSession=null;
+// 当前启用 API 的协议与密钥申请入口:errHtml 渲染 401/403 类错误时挂「去申请/管理密钥」链接。
+// 声明在 errHtml 之前(errHtml 会在初始 loadCurrent 渲染历史错误时被调用,晚声明的 let 会撞 TDZ);
+// 值由 noteApiMeta 维护(loadApis / syncModelChip 调用,都在脚本求值完成后才跑)
+let curApiProtocol='openai',curApiKeyUrl='',curApiKeyHost='';
+// 打字气泡的 30 秒耗时计时器:任务结束/会话切换都要清,防泄漏(renderMessages 开头兜底清一次)
+let tyTimer=null;
 // 上下文容量:环状指示(占用≈最近一轮 usage.input+output),刻度来自「当前 API 自己的设置」或全局默认
 let ctxLimit=128000,ctxUsed=0,ctxSource='global',ctxApiName='';
 function fmtCtx(n){return n>=1000000?(n/1000000).toFixed(n%1000000?1:0)+'M':n>=1000?(n/1000).toFixed(n%1000?1:0)+'K':''+n}
@@ -2306,6 +2371,7 @@ function apText(list){
 }
 function updateCtxBar(){
   const el=document.getElementById('ctxbar');if(!el)return;
+  el.title='上下文容量:当前对话已用 / 这套 API 的上限,满了会自动压缩';
   const pct=ctxLimit>0?Math.min(100,ctxUsed/ctxLimit*100):0;
   const col=pct>=90?'#e53935':pct>=70?'#fb8c00':'#43a047';
   const R=7.5, C=2*Math.PI*R, off=(C*(1-pct/100)).toFixed(2);
@@ -2356,6 +2422,12 @@ function errHtml(msg,raw){
   const hint=errHint(String(raw||'')+' '+String(msg||''));
   let h='😢 咪呀,没成功:<br>'+esc(msg||'未知错误');
   if(hint)h+='<div class="errhint">💡 可能原因:'+esc(hint)+'</div>';
+  // 文案里点名「到设置里…」(401/403/429/400 的服务端人话文案多带这句)时给一键入口:
+  // 点按钮 = 复用 setbtn 点击逻辑打开设置面板,再点 API 页签(事件委托见下方 data-wberrset)
+  const mixed=String(msg||'')+' '+hint;
+  if(/到设置|设置页|设置里|重新配置/.test(mixed))h+='<div style="margin-top:8px"><button type="button" class="chip" data-wberrset="1" style="cursor:pointer;border:0;background:var(--tint);color:var(--pink-d);font-weight:700">⚙ 打开设置改 API/密钥</button></div>';
+  // 密钥类错误(401/403/密钥无效):当前协议有申请入口就附「去申请/管理密钥」链接(新窗口打开)
+  if(curApiKeyUrl&&/拒绝访问|密钥(无效|不对|失效|过期)|invalid[\\s_-]*api[\\s_-]?key|\\b40[13]\\b/i.test(mixed))h+='<div style="margin-top:6px;font-size:12.5px">🔑 去申请/管理密钥:<a href="'+esc(curApiKeyUrl)+'" target="_blank" rel="noopener" style="color:var(--pink-d)">'+esc(curApiKeyHost||curApiKeyUrl)+'</a></div>';
   const rawTxt=String(raw==null?'':raw).trim();
   if(rawTxt&&rawTxt!==String(msg||'').trim())h+='<details class="errraw"><summary>原始报错</summary><div class="tbody">'+esc(rawTxt.slice(0,3000))+'</div></details>';
   return h;
@@ -2441,7 +2513,7 @@ async function refreshList(){
   // 底部状态栏:当前会话的 token 累计(随会话切换/任务完成更新)
   const cur=j.items.find(s=>s.id===j.current);
   const tokbar=document.getElementById('tokbar');
-  if(tokbar)tokbar.textContent='本会话 Token 累计:'+fmtTok(cur?cur.tokens||0:0)+' · 消息 '+(cur?cur.count||0:0)+' 条';
+  if(tokbar){tokbar.textContent='本会话 Token 累计:'+fmtTok(cur?cur.tokens||0:0)+' · 消息 '+(cur?cur.count||0:0)+' 条';tokbar.title='Token 是 AI 的计费字数:输入+输出都算';}
   renderSessList();
 }
 // 渲染侧栏会话列表:有搜索词时在全量(含已归档)里按行文本过滤,命中已归档的加「已归档」徽标;
@@ -2519,6 +2591,8 @@ async function newChat(){
   refreshList();t.focus();
 }
 function renderMessages(s){
+  // 会话切换/重开:旧任务的耗时计时器一并停掉(气泡已被 innerHTML 冲掉,计时器不清就成泄漏)
+  if(tyTimer){clearInterval(tyTimer);tyTimer=null}
   chat.innerHTML='<div class="msg bot">你好呀!我是哈基米 🐾 把愿望告诉我,我把它做成插件。不知道说什么?点一个试试:<br><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"><span class="chip" style="cursor:pointer" data-wish="做一个每日提醒喝水的插件,每 45 分钟提醒一次">💧 喝水提醒</span><span class="chip" style="cursor:pointer" data-wish="做一个记事本插件,能存笔记还能搜索">📝 记事本</span><span class="chip" style="cursor:pointer" data-wish="做一个番茄钟插件,每 25 分钟提醒我休息一次">🍅 番茄钟</span><span class="chip" style="cursor:pointer" data-wish="做一个每日诗词插件,每天早上给我推一首诗">📜 每日诗词</span></div></div>';
   if(s.title&&s.title!=='新对话'){const h=document.createElement('div');h.className='typing';h.style.fontWeight='700';h.textContent=s.title;chat.appendChild(h);}
   for(const m of s.messages||[]){
@@ -2559,7 +2633,7 @@ loadCurrent();
 // 任务进行中(刷新页面后):恢复停止键并禁用发送,免得「停止键消失、再发消息 429」
 (async()=>{try{const h=await(await fetch('/api/health')).json();
   if(h.engineError){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ '+h.engineError;chat.insertBefore(d,chat.firstChild);}
-  if(h.neko===null||h.neko===undefined||h.neko===''){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ 未找到 N.E.K.O(插件的 check/build 需要它):请把工坊文件夹放到 N.E.K.O 旁边,或在 wb-studio.config.json 的 nekoRepo 里填 N.E.K.O 安装路径';chat.insertBefore(d,chat.firstChild);}
+  if(h.neko===null||h.neko===undefined||h.neko===''){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ 未找到 N.E.K.O(插件的 check/build 需要它):请把工坊文件夹放到 N.E.K.O 旁边,或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径';chat.insertBefore(d,chat.firstChild);}
   if(h.busy){
     stopbtn.style.display='';
     b.disabled=true;
@@ -2654,6 +2728,14 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
   add('user',esc(text)+(uploads.length?'<br>'+uploads.map(function(u){return '📎 '+esc(u.orig)}).join('<br>'):'')+(workMode==='plan'?' <span style="opacity:.75;font-size:11px">[先出方案]</span>':''));t.value='';stopbtn.style.display='';
   pendingFiles=[];renderAttach(); // 发送在即,清空待发附件(发送失败也不回填:文件已落盘,重新附上即可)
   const ty=document.createElement('div');ty.className='typing';ty.innerHTML='哈基米正在'+(workMode==='plan'?'思考方案':'写插件')+'<span>🐱…</span>';chat.appendChild(ty);chat.scrollTop=chat.scrollHeight;
+  // 任务已耗时:每 30 秒把气泡文本刷成「已进行 X 分 Y 秒」,让「到底卡没卡」看得见(大任务常见几分钟)。
+  // tyTimer 是页面级变量:任务结束(成功/异常)与 renderMessages(切会话/重开)都会清,防止泄漏
+  const tyStart=Date.now();
+  if(tyTimer){clearInterval(tyTimer);tyTimer=null}
+  tyTimer=setInterval(function(){
+    const sec=Math.floor((Date.now()-tyStart)/1000);
+    ty.innerHTML='正在'+(workMode==='plan'?'思考方案':'写插件')+' · 已进行 '+Math.floor(sec/60)+' 分 '+(sec%60)+' 秒(大任务通常要几分钟,可以放心等)<span>🐱…</span>';
+  },30000);
   // 专家团模式:实时展示哪些子 Agent 在干活(轮询会诊进度)
   // 注意:专家团状态检查必须与任务提交并行,不能 await 前置——否则冷启动时
   // 读专家包会拖慢每次发送(400ms 内提交测试会误判成没发请求)
@@ -2752,6 +2834,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     const j=await r.json();
     taskFinished=true;
     clearInterval(pollTimer);ty.remove();
+    if(tyTimer){clearInterval(tyTimer);tyTimer=null}
     // 任务已结束却还没点的确认卡:说明服务端已按拒绝兜底,留个明确说法而不是凭空消失
     for(const id in apCards){apSettled(id,'🚫 未确认,已按拒绝处理')}
     if(epTimer){clearInterval(epTimer);epTimer=null;}
@@ -2760,8 +2843,8 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     // 只有用户仍停留在发起任务的会话时才把结果渲染进当前聊天区;
     // 若已切走,结果服务端早已存进归属会话,切回时自然可见——绝不能拽回 curSession 或串台渲染(实战踩过:侧边栏与聊天区错位,像"切换失灵")
     if(curSession!==sentTo)return;
-    if(j.compact){const c=j.compact;add('notice','🗜 上下文接近上限,已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留');}
-    if(j.compactAfter){const c=j.compactAfter;add('notice','🗜 本轮结束后上下文已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留');}
+    if(j.compact){const c=j.compact;add('notice','🗜 上下文接近上限,已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
+    if(j.compactAfter){const c=j.compactAfter;add('notice','🗜 本轮结束后上下文已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
     if(j.retries&&j.retries.length){add('notice',retryText(j.retries)+(j.ok?'并恢复':'仍未成功'));}
     if(j.approvals&&j.approvals.length){add('notice',apText(j.approvals));}
     if(j.stopped){add('err','⏹ 已停止');}
@@ -2780,7 +2863,13 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
       add('ok',html);
     }
     if(j&&j.usage){ctxUsed=(j.usage.input||0)+(j.usage.output||0);updateCtxBar();}
-  }catch(err){taskFinished=true;clearInterval(pollTimer);if(epTimer){clearInterval(epTimer);epTimer=null;}ty.remove();if(liveThink)liveThink.remove();add('err',errHtml('连接出错:'+String(err),String(err)))}
+  }catch(err){
+    taskFinished=true;clearInterval(pollTimer);if(epTimer){clearInterval(epTimer);epTimer=null;}if(tyTimer){clearInterval(tyTimer);tyTimer=null}
+    ty.remove();if(liveThink)liveThink.remove();
+    // 断网优先说人话:fetch 的网络层失败抛 TypeError(「Failed to fetch」),navigator.onLine=false 也是断网铁证
+    if((err&&err instanceof TypeError)||navigator.onLine===false){add('err',errHtml('网络连接断了:检查 Wi-Fi 或代理后点重试',''))}
+    else{add('err',errHtml('连接出错:'+String(err),String(err)))}
+  }
   b.disabled=false;stopbtn.style.display='none';t.focus();
 };
 // 回车发送(Shift+回车换行;中文输入法选词的回车不发送)
@@ -2790,9 +2879,18 @@ t.addEventListener('keydown',e=>{
     if(!b.disabled)form.requestSubmit();
   }
 });
-stopbtn.onclick=async()=>{stopbtn.disabled=true;try{await fetch('/api/stop',{method:'POST'})}catch(e){}setTimeout(()=>{stopbtn.disabled=false},1500)};
-// 愿望卡片:点击自动填入输入框(事件委托,重新渲染的欢迎语里同样生效)
-chat.addEventListener('click',e=>{const c=e.target.closest('[data-wish]');if(!c||b.disabled)return;t.value=c.getAttribute('data-wish');t.focus();});
+stopbtn.onclick=async()=>{const old=stopbtn.textContent;stopbtn.disabled=true;stopbtn.textContent='⏹ 正在停止…';try{await fetch('/api/stop',{method:'POST'})}catch(e){}setTimeout(()=>{stopbtn.disabled=false;stopbtn.textContent=old},1500)};
+// 愿望卡片:点击即作为愿望直接发送(事件委托,重新渲染的欢迎语里同样生效)。
+// chip 点击是明确的用户动作(不像回车要防输入法选词),直接发不与输入法组合冲突
+chat.addEventListener('click',e=>{const c=e.target.closest('[data-wish]');if(!c||b.disabled)return;t.value=c.getAttribute('data-wish');if(!t.value.trim())return;form.requestSubmit();});
+// 错误气泡里的「⚙ 打开设置改 API/密钥」:无条件打开设置面板(不复用 setbtn 的 toggle——
+// 面板已开着时 toggle 会把它关掉,按钮承诺「打开」却变成关闭),新开时才拉一次列表;再切到 API 页签
+chat.addEventListener('click',e=>{
+  const c=e.target.closest('[data-wberrset]');if(!c)return;e.preventDefault();
+  const sp=document.getElementById('setpanel');
+  if(sp){const wasOpen=sp.classList.contains('open');sp.classList.add('open');if(!wasOpen)loadApis();}
+  const tab=document.querySelector('.sptab[data-tab="api"]');if(tab)tab.click();
+});
 // 改动文件列表:点一行 → 后端在资源管理器里定位该文件(不执行、不打开内容,只跳转)
 chat.addEventListener('click',async e=>{
   const row=e.target.closest('[data-reveal]');if(!row)return;
@@ -2822,17 +2920,79 @@ chat.addEventListener('click',e=>{
 
 // ---------- 设置面板 ----------
 const PRESETS=${JSON.stringify(PROVIDER_PRESETS)};
+// 官方协议默认端点(小白免抄文档):协议命中且 Base URL 留空时,保存/测试/探测自动回填官方端点——
+// 前端填进请求体即可,服务端不用动(服务端对空 baseURL 一律 400,回填让「官方接口留空」真正可用)。
+// keyUrl/keyHost 是该协议的密钥申请入口(与 PRESETS 的 keyUrl 同源口径),
+// 供 errHtml 在 401/403 类错误文案旁挂「去申请/管理密钥」链接。
+// anthropic 填根地址不带 /v1(与 writeProvider/testProvider 的口径一致:SDK 自己拼 /v1/messages)
+const PROTOCOL_DEFAULT_BASE={
+  openai_official:{baseURL:'https://api.openai.com/v1',keyUrl:'https://platform.openai.com/api-keys',keyHost:'platform.openai.com'},
+  openrouter:{baseURL:'https://openrouter.ai/api/v1',keyUrl:'https://openrouter.ai/keys',keyHost:'openrouter.ai'},
+  groq:{baseURL:'https://api.groq.com/openai/v1',keyUrl:'https://console.groq.com/keys',keyHost:'console.groq.com'},
+  mistral:{baseURL:'https://api.mistral.ai/v1',keyUrl:'https://console.mistral.ai/api-keys',keyHost:'console.mistral.ai'},
+  xai:{baseURL:'https://api.x.ai/v1',keyUrl:'https://console.x.ai',keyHost:'console.x.ai'},
+  anthropic:{baseURL:'https://api.anthropic.com',keyUrl:'https://console.anthropic.com/settings/keys',keyHost:'console.anthropic.com'},
+  google:{baseURL:'https://generativelanguage.googleapis.com',keyUrl:'https://aistudio.google.com/apikey',keyHost:'aistudio.google.com'}
+};
+// 记住当前启用 API 的协议与密钥申请入口(errHtml 用)。只允许在脚本求值完成后被调
+// (loadApis / syncModelChip 都满足);否则会撞上 PRESETS 的暂时性死区
+function noteApiMeta(protocol,baseURL){
+  curApiProtocol=protocol||'openai';
+  curApiKeyUrl='';curApiKeyHost='';
+  const d=PROTOCOL_DEFAULT_BASE[curApiProtocol];
+  if(d&&d.keyUrl){curApiKeyUrl=d.keyUrl;curApiKeyHost=d.keyHost;return}
+  const norm=String(baseURL||'').replace(/\\/+$/,'');
+  for(const p of PRESETS){if(norm&&p.baseURL===norm){curApiKeyUrl=p.keyUrl||'';curApiKeyHost=p.keyHost||'';return}}
+}
 const setpanel=document.getElementById('setpanel'),apilist=document.getElementById('apilist');
 document.getElementById('setbtn').onclick=()=>{setpanel.classList.toggle('open');if(setpanel.classList.contains('open'))loadApis();};
 document.getElementById('setclose').onclick=()=>setpanel.classList.remove('open');
+// ---------- 使用帮助(顶栏 ❓):使用说明.txt 的精华,内嵌常量 + 纯静态渲染(esc+拼接),无交互按钮 ----------
+const HELP_DOC=[
+  {t:'三步上手',ls:[
+    '① 配 API:第一次打开会弹「首次配置」,点常用服务商(DeepSeek / 智谱 / Kimi / 通义 / 硅基流动 / OpenRouter)自动填服务地址;再去该服务商官网领 API 密钥、查模型名,点「保存并进入工坊」——以后不用再填。',
+    '② 说愿望:在下方输入框用大白话说,比如「做一个每天提醒喝水的插件」;不知道说什么就点 💧 喝水提醒 / 📝 记事本 / 🍅 番茄钟 / 📜 每日诗词。怕说不清就先用「📋 先出方案」:它一次只问一个小问题,点候选答案即可,答完点「开工」。',
+    '③ 下载插件:等哈基米做完,点 ⬇ 下载拿到 .neko-plugin 文件,在 N.E.K.O 的插件管理器里「导入安装包」选中它,再启动插件,完成!'
+  ]},
+  {t:'常见问题',ls:[
+    '任务要多久?大任务通常要几分钟,气泡上会显示已进行时间,可以放心等;点「⏹ 停止」后已完成的部分会保留在会话里。',
+    '卡住了怎么办?点右上角「⏹ 停止」,改改愿望再发一次;整页没反应就刷新,任务状态不会丢。',
+    '密钥去哪申请?到模型服务商控制台创建(一般以 sk- 开头),步骤见设置里密钥输入框旁的「这是什么?」。',
+    '断网了怎么办?检查 Wi-Fi 或代理后重试;提示「模型服务拒绝访问」多半是密钥失效,到「⚙ 设置」里换密钥或换一套 API。',
+    '更新失败怎么办?重试一次;反复失败就按下面的排查指引看日志。'
+  ]},
+  {t:'排查指引',ls:[
+    '双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。',
+    '想看完整说明:打开工坊文件夹里的「使用说明.txt」。'
+  ]}
+];
+const helpModal=document.getElementById('helpModal');
+function helpRender(){
+  const bd=document.getElementById('helpBody');if(!bd)return;
+  let h='';
+  // 用 forEach 而不是带下标的 for 循环:页面 JS 里「小于号紧跟字母」会被 static_check 的 HTML 配对扫描误认成开标签
+  HELP_DOC.forEach(function(s,i){
+    h+='<div style="font-weight:800;color:var(--ink);margin-top:'+(i?14:0)+'px">'+esc(s.t)+'</div>';
+    s.ls.forEach(function(x){h+='<div style="margin-top:6px">'+esc(x)+'</div>'});
+  });
+  bd.innerHTML=h;
+}
+function closeHelp(){if(helpModal)helpModal.style.display='none'}
+document.getElementById('helpbtn').onclick=function(){helpRender();helpModal.style.display='flex'};
+document.getElementById('helpClose').onclick=closeHelp;
+helpModal.onclick=function(e){if(e.target===helpModal)closeHelp()};
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&helpModal&&helpModal.style.display==='flex')closeHelp()});
 // ---------- Agent 底座:OpenCode(内置引擎) / ZCode(外部 CLI) ----------
-let baseState={mode:'opencode',zcodeCmd:[],zcode:{found:false,path:''},zcodeBundled:false};
+let baseState={mode:'opencode',zcodeCmd:[],zcode:{found:false,path:''},zcodeBundled:false,nekoRepo:''};
 // 用户改过选择/命令还没保存时置脏:晚到的 loadBackend 响应不允许整体覆写(会吃掉用户刚点的底座)
 let baseDirty=false;
 function renderBackend(){
   document.querySelectorAll('#baselist .baseopt').forEach(el=>el.classList.toggle('cur',el.dataset.m===baseState.mode));
   const inp=document.getElementById('zcodeCmd');
   if(inp&&document.activeElement!==inp)inp.value=(baseState.zcodeCmd||[]).join(' ');
+  // N.E.K.O 路径输入框:焦点不在里面才回填,别吃掉用户正在打的字
+  const nr=document.getElementById('nekoRepo');
+  if(nr&&document.activeElement!==nr)nr.value=baseState.nekoRepo||'';
   const st=document.getElementById('baseStatus');
   if(!st)return;
   // 门禁能力随底座不同,必须如实标出来(issue #5):ZCode 是外部 CLI,权限由它自己管,
@@ -2849,24 +3009,28 @@ function renderBackend(){
         'OpenCode 引擎下,git push、gh 写操作、发布、往外网 POST 等都会先进确认队列,由你在对话区点「允许/不要」;不点=不执行。';
     }
   }
-  if(baseState.mode!=='zcode'){st.innerHTML='当前使用内置 OpenCode 引擎,与之前完全一致。';return}
+  // N.E.K.O 探测结果一并亮出来:填没填、找没找到一目了然(check/build 插件都靠它)
+  const nekoLine=baseState.nekoRepo
+    ?'✅ N.E.K.O:'+esc(baseState.nekoRepo)
+    :'⚠️ 未找到 N.E.K.O(插件的 check/build 需要它):把工坊文件夹放到它旁边,或填上面的安装路径';
+  if(baseState.mode!=='zcode'){st.innerHTML='当前使用内置 OpenCode 引擎,与之前完全一致。<br>'+nekoLine;return}
   const z=baseState.zcode||{};
   const lbl=document.getElementById('baseZcodeLabel');
   if(lbl)lbl.textContent=baseState.zcodeBundled?'ZCode(内置)':'ZCode(外部 CLI)';
-  if(baseState.zcodeBundled){st.innerHTML='✅ 使用安装包内置的 ZCode(免安装),模型沿用当前启用的 API;也可在上面填自己的 zcode 命令覆盖。';return}
+  if(baseState.zcodeBundled){st.innerHTML='✅ 使用安装包内置的 ZCode(免安装),模型沿用当前启用的 API;也可在上面填自己的 zcode 命令覆盖。<br>'+nekoLine;return}
   st.innerHTML=z.found
-    ? '✅ 已检测到 zcode:'+esc(z.path||'')+'<br>切到 ZCode 后,任务由它执行;模型与密钥在 ZCode 自己的配置里。'
-    : '⚠️ 没找到 zcode 命令。先安装 ZCode 命令行版(或把绝对路径填到上面),否则发任务会直接报「找不到文件或命令」。';
+    ? '✅ 已检测到 zcode:'+esc(z.path||'')+'<br>切到 ZCode 后,任务由它执行;模型与密钥在 ZCode 自己的配置里。<br>'+nekoLine
+    : '⚠️ 没找到 zcode 命令。先安装 ZCode 命令行版(或把绝对路径填到上面),否则发任务会直接报「找不到文件或命令」。<br>'+nekoLine;
 }
 async function loadBackend(){
   try{
     const j=await(await fetch('/api/backend')).json();
     if(j&&j.ok){
       if(baseDirty){
-        // 已有未保存的用户改动:只补探测信息,保住 mode/zcodeCmd
+        // 已有未保存的用户改动:只补探测信息,保住 mode/zcodeCmd/nekoRepo
         baseState.zcode=j.zcode||{};baseState.zcodeBundled=!!j.zcodeBundled;
       }else{
-        baseState={mode:j.mode,zcodeCmd:j.zcodeCmd||[],zcode:j.zcode||{},zcodeBundled:!!j.zcodeBundled};
+        baseState={mode:j.mode,zcodeCmd:j.zcodeCmd||[],zcode:j.zcode||{},zcodeBundled:!!j.zcodeBundled,nekoRepo:j.nekoRepo||''};
       }
       renderBackend();
     }
@@ -2875,15 +3039,23 @@ async function loadBackend(){
 document.querySelectorAll('#baselist .baseopt').forEach(el=>{el.onclick=()=>{baseState.mode=el.dataset.m;baseDirty=true;renderBackend();}});
 const baseCmdInput=document.getElementById('zcodeCmd');
 if(baseCmdInput)baseCmdInput.addEventListener('input',()=>{baseDirty=true});
+// N.E.K.O 路径单独记脏:只有用户真的敲过这个输入框,保存才带 nekoRepo 字段。
+// 否则初始 GET /api/backend 失败/未返回时输入框是空的,恒发 nekoRepo:'' 会让服务端
+// 把 settings.json 里已存的手填路径清掉(回落自动探测)= 用户没碰过却静默丢配置
+let nekoRepoDirty=false;
+const nekoRepoInput=document.getElementById('nekoRepo');
+if(nekoRepoInput)nekoRepoInput.addEventListener('input',()=>{baseDirty=true;nekoRepoDirty=true});
 document.getElementById('baseSave').onclick=async()=>{
   const msg=document.getElementById('baseMsg');msg.className='';msg.textContent='保存中…';
   const cmd=document.getElementById('zcodeCmd').value.trim();
+  const body={mode:baseState.mode,zcodeCmd:cmd?cmd.split(/\s+/):[]};
+  if(nekoRepoDirty&&nekoRepoInput)body.nekoRepo=nekoRepoInput.value.trim();
   try{
-    const r=await fetch('/api/backend',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:baseState.mode,zcodeCmd:cmd?cmd.split(/\s+/):[]})});
+    const r=await fetch('/api/backend',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json();
     if(j.ok){
-      baseState={mode:j.mode,zcodeCmd:j.zcodeCmd||[],zcode:j.zcode||{},zcodeBundled:!!j.zcodeBundled};
-      baseDirty=false;
+      baseState={mode:j.mode,zcodeCmd:j.zcodeCmd||[],zcode:j.zcode||{},zcodeBundled:!!j.zcodeBundled,nekoRepo:j.nekoRepo||''};
+      baseDirty=false;nekoRepoDirty=false;
       renderBackend();
       msg.textContent='✅ 已切换:'+(j.mode==='zcode'?'ZCode':'OpenCode')+(j.warning?' · '+j.warning:'')+(j.mode==='zcode'?'':'');
       if(j.warning)msg.className='bad';
@@ -3390,6 +3562,7 @@ function syncModelChip(j){
   if(!modelChip)return;
   const en=j&&Array.isArray(j.items)?j.items.find(function(x){return x.id===j.enabledId}):null;
   if(!en){modelChip.textContent='未配置模型';modelChip.title='点击切换模型(还没启用任何 API)';return}
+  noteApiMeta(en.protocol,en.baseURL);
   modelChip.textContent=en.modelID||'';
   modelChip.title=(en.name?en.name+' · ':'')+(en.modelID||'')+'(点击切换模型)';
 }
@@ -3421,7 +3594,7 @@ function renderModelPop(j){
   if(!modelPop)return;
   modelPop.innerHTML='';
   if(!j){popMsg('模型列表加载失败,稍后再试',true);return}
-  if(!j.items.length){popMsg('还没有配置 API:到 设置 → 模型服务 里添加一套,再回来快捷切换');return}
+  if(!j.items.length){popMsg('还没有配置 API:到 设置 → 🔌 API 里添加一套,再回来快捷切换');return}
   if(mpExpandedApi===null)mpExpandedApi=j.enabledId||''; // 默认展开使用中的 API,其余只显备注名
   for(const a of j.items){
     const g=document.createElement('div');g.className='mp-g'+(a.id===mpExpandedApi?'':' closed');
@@ -3669,6 +3842,7 @@ async function loadApis(){
   const j=await(await fetch('/api/apis')).json();apilist.innerHTML='';
   if(!j.items.length){apilist.innerHTML='<div class="apirow"><span class="ad">还没有配置,在下方添加第一套 API</span></div>';return}
   for(const a of j.items){
+    if(a.id===j.enabledId)noteApiMeta(a.protocol,a.baseURL);
     const d=document.createElement('div');d.className='apirow'+(a.id===j.enabledId?' cur':'');
     const ownCtx=a.contextLimit?fmtCtx(a.contextLimit):('跟随全局 '+fmtCtx(j.globalContextLimit||128000));
     d.innerHTML='<span class="an">'+esc(a.name||a.modelID)+'</span><span class="ad">'+esc(a.protocol&&a.protocol!=='openai'?a.protocol+' · ':'')+esc(a.baseURL)+' · '+esc(a.modelID)+((a.models&&a.models.length>1)?' <span title="这套 API 下的全部模型: '+esca(a.models.join(' / '))+'">(+'+(a.models.length-1)+' 个备用模型)</span>':'')+' · 密钥…'+esc(a.keyTail)+'</span>'
@@ -3758,7 +3932,10 @@ async function saveApi(enable){
     if(!model){msg.className='bad';msg.textContent='请至少填写一个模型名称';return}
     // 上下文窗口按 K 填;留空则不传(新增时=跟随全局;编辑时=清除自己的设置)
     const ctxK=String(document.getElementById('apiCtx').value||'').trim();
-    const fields={name:document.getElementById('apiName').value.trim(),baseURL:document.getElementById('apiURL').value.trim(),apiKey:document.getElementById('apiKey').value.trim(),model:model,models:models,protocol:document.getElementById('apiProto').value};
+    // 官方协议地址留空:自动回填官方端点再保存(前端填进请求体,服务端不用动)
+    const protoDfl=(PROTOCOL_DEFAULT_BASE[document.getElementById('apiProto').value]||{}).baseURL||'';
+    const urlIn=document.getElementById('apiURL').value.trim();
+    const fields={name:document.getElementById('apiName').value.trim(),baseURL:(protoDfl&&!urlIn)?protoDfl:urlIn,apiKey:document.getElementById('apiKey').value.trim(),model:model,models:models,protocol:document.getElementById('apiProto').value};
     const isEdit=!!editingApiId;
     let r,j;
     if(isEdit){
@@ -3825,7 +4002,9 @@ document.getElementById('apiCancelEdit').onclick=()=>{exitEditApi();const m=docu
 // 探测可用模型(引导页同款,补到主设置表单):填完地址+密钥后列出该服务实际可用的模型
 document.getElementById('apiProbeBtn').onclick=async()=>{
   const btn=document.getElementById('apiProbeBtn'),msg=document.getElementById('apiMsg');
-  const u=(document.getElementById('apiURL').value||'').trim();
+  // 官方协议地址留空:自动用官方端点探测(前端填进请求体)
+  const dfl=(PROTOCOL_DEFAULT_BASE[document.getElementById('apiProto').value]||{}).baseURL||'';
+  const u=(dfl&&!(document.getElementById('apiURL').value||'').trim())?dfl:(document.getElementById('apiURL').value||'').trim();
   const k=(document.getElementById('apiKey').value||'').trim();
   const p=document.getElementById('apiProto').value;
   const selRow=document.getElementById('apiModelSelRow'),sel=document.getElementById('apiModelSelect');
@@ -3853,7 +4032,9 @@ document.getElementById('apiProbeBtn').onclick=async()=>{
 // 主动测试:只测不存,填完可以先确认这一套能不能连上
 document.getElementById('apiTest').onclick=async()=>{
   const btn=document.getElementById('apiTest'),msg=document.getElementById('apiMsg');
-  const baseURL=(document.getElementById('apiURL').value||'').trim();
+  // 官方协议地址留空:自动用官方端点测(前端填进请求体)
+  const dfl=(PROTOCOL_DEFAULT_BASE[document.getElementById('apiProto').value]||{}).baseURL||'';
+  const baseURL=(dfl&&!(document.getElementById('apiURL').value||'').trim())?dfl:(document.getElementById('apiURL').value||'').trim();
   const apiKey=(document.getElementById('apiKey').value||'').trim();
   const typedModel=(document.getElementById('apiModel').value||'').trim();
   let modelsForTest=apiModels.slice();
@@ -4307,11 +4488,16 @@ const srv = createServer(async (req, res) => {
       if (!baseURL) return bad("请先填服务地址(Base URL)")
       if (!apiKey) return bad("请先填 API 密钥")
       if (!/^https?:\/\//.test(baseURL)) return bad("API 地址要以 http(s):// 开头")
-      // 调 GET {baseURL}/models 拿可用模型列表;Gemini 走专用端点
+      // 调 GET {baseURL}/models 拿可用模型列表;Gemini 走专用端点;
+      // Anthropic 官方端点是 /v1/models,但它的地址口径是「根地址不带 /v1」(回填值与 testProvider 同口径),
+      // 所以先剥掉误带的尾部 /v1 再拼 /v1/models——填根地址或带 /v1 都归一到同一官方端点
       const modelsUrl = protocol === "google"
         ? baseURL.replace(/\/v1beta\/?$/, "") + "/v1beta/models?key=" + encodeURIComponent(apiKey)
+        : protocol === "anthropic"
+        ? baseURL.replace(/\/v1$/, "") + "/v1/models"
         : baseURL + "/models"
-      const headers = { Authorization: "Bearer " + apiKey }
+      // google 只用查询参数 ?key= 鉴权(testProvider/buildChatRequest 的 google 分支都不带 Bearer,这里对齐)
+      const headers = protocol === "google" ? {} : { Authorization: "Bearer " + apiKey }
       if (protocol === "anthropic") { headers["x-api-key"] = apiKey; headers["anthropic-version"] = "2023-06-01" }
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 15_000)
@@ -4341,7 +4527,7 @@ const srv = createServer(async (req, res) => {
       if (req.method === "GET") {
         const z = detectZcode()
         const l = zcodeLaunch()
-        return json(200, { ok: true, mode: backendCfg.mode, zcodeCmd: zcodeCmd(), zcodeMode: backendCfg.zcodeMode, zcode: z, zcodeBundled: l.bundled, zcodeRunCmd: l.cmd, engineMode: config.engineMode, cliReady: cliEngineReady() })
+        return json(200, { ok: true, mode: backendCfg.mode, zcodeCmd: zcodeCmd(), zcodeMode: backendCfg.zcodeMode, zcode: z, zcodeBundled: l.bundled, zcodeRunCmd: l.cmd, engineMode: config.engineMode, cliReady: cliEngineReady(), nekoRepo: config.nekoRepo || null })
       }
       if (req.method === "POST") {
         const body = await readBody(req)
@@ -4360,6 +4546,20 @@ const srv = createServer(async (req, res) => {
           if (!["yolo", "plan", "build", "edit", "guarded"].includes(zm)) return json(400, { ok: false, error: "zcode 权限模式不合法" })
           backendCfg.zcodeMode = zm
         }
+        // N.E.K.O 安装路径(底座页输入框):显式传了才改;留空 = 恢复自动探测。
+        // 落 settings.json(loadUserSettings 读取端对空串不覆盖),不动用户手改的 wb-studio.config.json
+        let nekoWarn = ""
+        if (b.nekoRepo !== undefined) {
+          const nr = String(b.nekoRepo || "").trim()
+          nekoRepoSaved = nr
+          config.nekoRepo = nr || detectNekoRepo()
+          saveUserSettings()
+          if (nr && !existsSync(join(nr, "plugin", "neko_plugin_cli", "cli.py"))) {
+            nekoWarn = "路径已保存,但该目录下没找到 N.E.K.O(应有 plugin/neko_plugin_cli/cli.py);请核对安装路径"
+            console.warn("[wb-studio] nekoRepo 已保存但校验未通过: " + nr)
+          }
+          console.log("[wb-studio] nekoRepo 更新: " + (config.nekoRepo || "(留空=自动探测,当前未找到)"))
+        }
         backendCfg.mode = mode
         backendCfg.userPicked = true
         backendCfg.zcodeCmd = nextCmd
@@ -4372,10 +4572,11 @@ const srv = createServer(async (req, res) => {
         }
         const z = detectZcode()
         const bl = zcodeLaunch()
+        const zwarn = backendCfg.mode === "zcode" && !z.found && !bl.bundled ? "已切到 ZCode,但本机没找到 zcode 命令;安装后(或在上方填绝对路径)再发任务" : ""
         return json(200, {
           ok: true, mode: backendCfg.mode, zcodeCmd: zcodeCmd(), zcodeMode: backendCfg.zcodeMode, zcode: z,
-          zcodeBundled: bl.bundled,
-          warning: backendCfg.mode === "zcode" && !z.found && !bl.bundled ? "已切到 ZCode,但本机没找到 zcode 命令;安装后(或在上方填绝对路径)再发任务" : "",
+          zcodeBundled: bl.bundled, nekoRepo: config.nekoRepo || null,
+          warning: [zwarn, nekoWarn].filter(Boolean).join("; "),
         })
       }
       return json(405, { ok: false, error: "不支持的方法" })

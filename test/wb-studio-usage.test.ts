@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -28,11 +28,19 @@ function freePort(): Promise<number> {
 
 type Studio = { base: string; dir: string; stop: () => Promise<void> }
 
-const pad2 = (n: number) => (n < 10 ? "0" : "") + n
-const dayKeyOf = (ts: number) => {
-  const d = new Date(ts)
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
-}
+/**
+ * 与被测服务同一时区口径算「本地日键」。
+ * 为什么不能直接在本进程算:bun test 进程在 Windows 上以 UTC 视角跑(实测 GMT+0000),
+ * 而本测试 spawn 出的服务实例用系统时区(实测 GMT+0800)——同一个时间戳两边取本地日期,
+ * 在本地 00:00–08:00 会差一天,凌晨跑门禁必红(2026-11-30 00:0x 实测撞上,pristine HEAD 同样红,
+ * 与产品代码无关)。服务是用 process.execPath 起的,这里让同一个可执行文件的子进程算同一个
+ * 时间戳的本地日键,口径天然一致,不依赖测试进程自己的时区。
+ */
+const dayKeyInServerTz = (ts: number) =>
+  execFileSync(process.execPath, ["-e",
+    `const d=new Date(${ts});const p=n=>(n<10?"0":"")+n;console.log(d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate()))`,
+  ], { encoding: "utf8" }).trim()
+const dayKeyOf = dayKeyInServerTz
 
 /** 起实例;seed 传入时在启动前往 runtime/ 写入 sessions.json(数据全部可控)。 */
 async function startStudio(seed?: unknown): Promise<Studio> {

@@ -99,6 +99,21 @@ const token403 = createHttpServer((req, res) => {
 await new Promise((r) => token403.listen(0, "127.0.0.1", () => r()))
 const TOKEN403_PORT = token403.address().port
 
+// ---------- 0.6 探测桩:钉死 /api/probe_models 拼出去的路径 ----------
+// probe 是服务端转发的 GET,路径拼错只会表现成「探测失败」,页面侧看不出原因(第 2 轮评审:
+// anthropic 地址口径是「根地址不带 /v1」,probe 不做归一就会打到 /models 而 404)。这里起一个
+// 记录请求路径的小桩,把探测指过来,断言桩收到的路径与归一化口径一致(见 5c)。服务端到桩是
+// node 间直连,不涉及浏览器 CORS。桩对任何路径都回 200+模型列表——判别全靠记录到的路径,
+// 这样拼错路径不会因为桩「有求必应」而漏检。
+const probeStubHits = []
+const probeStub = createHttpServer((req, res) => {
+  probeStubHits.push({ method: req.method, url: String(req.url || "") })
+  res.writeHead(200, { "content-type": "application/json" })
+  res.end(JSON.stringify({ data: [{ id: "stub-model-a" }, { id: "stub-model-b" }] }))
+})
+await new Promise((r) => probeStub.listen(0, "127.0.0.1", () => r()))
+const PROBE_STUB_PORT = probeStub.address().port
+
 // ---------- 1. 起无头浏览器(固定端口更稳:port=0 时偶发不落 DevToolsActivePort 文件) ----------
 // 正常退出会删掉自己的 profile;被强杀/超时杀掉时不会,一次遗留 5-10MB。
 // 这里顺手清理 6 小时前的旧 profile,避免 Temp 越攒越多。
@@ -132,6 +147,7 @@ function cleanup(code) {
   try { chrome && chrome.kill() } catch {}
   try { rmSync(profile, { recursive: true, force: true }) } catch {}
   try { token403 && token403.close() } catch {}
+  try { probeStub && probeStub.close() } catch {}
   process.exit(code)
 }
 
@@ -306,6 +322,41 @@ if (isSetup) {
     const backOk = getComputedStyle($('#urlReq')).display !== 'none';
     googleOk && backOk ? pass('接口类型联动 (必填/提示)') : fail('接口类型联动', 'google=' + googleOk + ' openai=' + backOk);
 
+    // 官方协议留空 → 保存请求自动回填官方端点(使用说明.txt「服务地址留空即可」口径的回归锚点)。
+    // 服务端对空 baseURL 一律 400,回填全在前端(PROTOCOL_DEFAULT_BASE):anthropic(根地址不带 /v1)、
+    // google、openai_official 留空时,#go 发出的请求体里 baseURL 必须已是官方端点。
+    // 点 #go 后桩返回带 warning,页面会把按钮换成「仍要进入工坊 →」并覆写 onclick(=reload 闭包)——
+    // 每轮先归位再点、测完整体还原,否则最后那个「保存并进入」用例点到的就是 reload,会假红。
+    {
+      const go = $('#go');
+      if (!go) {
+        fail('官方协议留空→保存请求自动带官方端点', '找不到 #go');
+      } else {
+        const origGo = go.onclick;
+        const origTxt = go.textContent;
+        const cases = [['anthropic', 'https://api.anthropic.com'], ['google', 'https://generativelanguage.googleapis.com'], ['openai_official', 'https://api.openai.com/v1']];
+        const got = [];
+        for (const [p, want] of cases) {
+          $('#proto').value = p; $('#proto').dispatchEvent(new Event('change', { bubbles: true }));
+          $('#u').value = ''; $('#k').value = 'sk-test-123456'; $('#m').value = 'mock-model';
+          const nb = calls().filter((c) => c.url.includes('/api/setup')).length;
+          go.onclick = origGo; go.disabled = false;
+          go.click(); await sleep(300);
+          const c = calls().filter((x) => x.url.includes('/api/setup'))[nb];
+          got.push([p, c ? JSON.parse(c.body).baseURL : null, want]);
+        }
+        const bad = got.filter((x) => x[1] !== x[2]);
+        bad.length === 0
+          ? pass('官方协议留空→保存请求自动带官方端点', 'anthropic/google/openai 官方 ×3')
+          : fail('官方协议留空→保存请求自动带官方端点', bad.map((x) => x[0] + '=' + JSON.stringify(x[1])).join('; '));
+        // 现场还原:按钮 handler/文案/禁用态、msg、协议都回原样
+        go.onclick = origGo; go.disabled = false; go.textContent = origTxt;
+        const msgEl = $('#msg'); if (msgEl) { msgEl.className = 'msg'; msgEl.textContent = ''; }
+        $('#proto').value = 'openai'; $('#proto').dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(50);
+      }
+    }
+
     // 空字段点「先测一下」→ 只提示,不发请求
     $('#u').value = ''; $('#k').value = ''; $('#m').value = '';
     const n0 = calls().length;
@@ -412,10 +463,15 @@ result = await evalJs(`(async () => {
   else fail('愿望卡片', '只找到 ' + wishes.length + ' 张');
 
   if (wishes[0]) {
+    // v1.2.83 起愿望卡片「点击即作为愿望直接发送」(不再只是填入输入框):
+    // 断言发出去的请求文本就是卡片愿望、发送后输入框清空
+    const n0 = tasks().length;
     wishes[0].click();
-    await sleep(50);
-    if (t.value && t.value === wishes[0].dataset.wish) pass('点愿望卡填入输入框', t.value.slice(0, 12) + '…');
-    else fail('点愿望卡填入输入框', '输入框值=' + JSON.stringify(t.value));
+    await sleep(400);
+    const c = tasks()[n0];
+    c && JSON.parse(c.body).text === wishes[0].dataset.wish && t.value === ''
+      ? pass('点愿望卡直接发送愿望', wishes[0].dataset.wish.slice(0, 12) + '…')
+      : fail('点愿望卡直接发送愿望', c ? 'text=' + JSON.stringify(JSON.parse(c.body).text) + ' 输入框=' + JSON.stringify(t.value) : '没有发出请求');
     t.value = '';
   }
 
@@ -465,12 +521,15 @@ result = await evalJs(`(async () => {
   // 8) 提问芯片:候选答案 + 「其他」卡片与内联输入框
   window.__mockReply = '这个插件你更想要哪种?\\n[[WB-Q]]\\n要一个设置面板\\n纯后台就行\\n[[/WB-Q]]\\n问清楚才好动手。';
   await sendText('做个小工具');
-  await sleep(200);
+  // 回复渲染略有延迟(提交→桩响应→气泡渲染),轮询等芯片出现(wbWait 定义在后面,这里用不上)
+  for (let wi = 0; wi < 20 && !$$('[data-wbq]').length; wi++) await sleep(100);
   const wbq = $$('[data-wbq]');
   const otherChip = $('[data-wbqother]');
   const otherIn = $('[data-wbotherin]');
   const otherSend = $('[data-wbothersend]');
-  wbq.length >= 2 ? pass('候选答案芯片渲染', wbq.length + ' 个') : fail('候选答案芯片渲染', '找到 ' + wbq.length + ' 个');
+  wbq.length >= 2
+    ? pass('候选答案芯片渲染', wbq.length + ' 个')
+    : fail('候选答案芯片渲染', '找到 ' + wbq.length + ' 个;任务数=' + tasks().length + ';最后气泡=' + String((($('#chat').lastElementChild || {}).textContent || '')).slice(0, 50));
   // 预选项必须竖排:容器 flexDirection=column,前两项上下错开、左边缘对齐
   {
     const qlist = $('.wbqlist');
@@ -1317,6 +1376,48 @@ ${AP_PROBE_SRC}
     }
   }
 
+  // 21.7) 帮助卡片(v1.2.83):顶栏 ❓ 打开(标题「使用帮助」+「三步上手」正文)、✕ 与 Esc 都能关
+  // 与使用说明.txt 的「工坊界面右上角有 ❓ 使用帮助」呼应。#helpModal 是全屏遮罩(display 切换),
+  // 开关判据照更新弹窗的口径:computed display 回到 none 才算关;正文查 #helpBody,别拿整块
+  // textContent 蒙(标题命中≠内容渲染)。遮罩里那张卡还要真有尺寸——display:flex 但内卡 0×0
+  // 等于没渲染(11.7 嵌套错位的教训)。Esc 从卡片元素派发冒泡:document/window 两层监听
+  // (模型弹层/用量统计都是 document keydown)都能命中。测完确保卡片是关着的再往下走。
+  {
+    const hb = $('#helpbtn');
+    if (!hb) {
+      fail('帮助卡片 顶栏 ❓ 按钮', '找不到 #helpbtn');
+    } else {
+      const modal = $('#helpModal');
+      const on = () => !!modal && getComputedStyle(modal).display !== 'none';
+      const cardRect = () => (modal && modal.firstElementChild ? modal.firstElementChild.getBoundingClientRect() : { width: 0, height: 0 });
+      const pressEsc = () => (modal && modal.firstElementChild || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      hb.click(); await sleep(150);
+      const body = $('#helpBody');
+      const titleOk = on() && (modal.textContent || '').indexOf('使用帮助') >= 0;
+      const bodyOk = !!body && (body.textContent || '').indexOf('三步上手') >= 0;
+      const rect = cardRect();
+      titleOk && bodyOk && rect.width > 200 && rect.height > 80
+        ? pass('帮助卡片 ❓ 打开(标题/三步上手可见)', Math.round(rect.width) + 'x' + Math.round(rect.height))
+        : fail('帮助卡片 ❓ 打开(标题/三步上手可见)', 'on=' + on() + ' 标题=' + titleOk + ' 三步上手=' + bodyOk + ' 卡尺寸=' + Math.round(rect.width) + 'x' + Math.round(rect.height));
+      // ✕ 关闭:#helpClose 点完遮罩必须真关掉
+      const cb = $('#helpClose');
+      if (cb) { cb.click(); await sleep(120); }
+      cb && !on()
+        ? pass('帮助卡片 ✕ 关闭')
+        : fail('帮助卡片 ✕ 关闭', cb ? '点了 #helpClose 遮罩还开着' : '找不到 #helpClose');
+      // Esc 关闭:重开一次,派发 Escape(冒泡覆盖 document/window 两层监听)
+      hb.click(); await sleep(120);
+      if (!on()) {
+        fail('帮助卡片 Esc 关闭', '重开失败,没法测 Esc');
+      } else {
+        pressEsc(); await sleep(120);
+        !on() ? pass('帮助卡片 Esc 关闭') : fail('帮助卡片 Esc 关闭', 'Esc 后遮罩还开着');
+      }
+      // 现场复原:哪条关闭路没生效就再点一次 ✕,别让全屏遮罩盖住后面的用例
+      if (on() && $('#helpClose')) { $('#helpClose').click(); await sleep(100); }
+    }
+  }
+
   // 403 自愈(主页 fetch 包装,与引导页同一份拷贝):向 403 桩服务发一次请求
   // (check-page 桩透传 → 页面包装 → 原生 fetch),响应穿过页面包装,应被识别为
   // token 失效:置 __WB_STALE + 顶部提示。必须放最后——2 秒后页面会真的 reload,
@@ -1439,6 +1540,30 @@ await probe("GET /api/expert-progress", "/api/expert-progress", {}, (s, j) => s 
     apiChecks.push({ name: "PUT /api/apis 非法地址拦截", ok: true, detail: "无 API,跳过" })
   }
   await probe("PUT /api/apis 未知 id 拦截", "/api/apis/api_not_exist", { method: "PUT", body: '{"baseURL":"http://x"}' }, (s) => s === 404)
+}
+
+// ---------- 5c. probe_models 探测路径归一化(第 2 轮评审回归:anthropic 根地址/带 /v1 都必须打到 /v1/models) ----------
+// anthropic 的地址口径是「根地址不带 /v1」(官方端点回填与 testProvider 同口径),probe 须「剥尾 /v1
+// 再拼 /v1/models」归一,否则拿根地址探测会打到 /models 而 404——页面只见「探测未获取到模型列表」。
+// 桩对任意路径都回 200,判别全靠 0.6 桩记录到的真实路径;google 走 /v1beta/models?key=。
+{
+  const stubBase = "http://127.0.0.1:" + PROBE_STUB_PORT
+  const probeOnce = async (name, body, wantPath) => {
+    probeStubHits.length = 0
+    const r = await localReq("/api/probe_models", { method: "POST", body: JSON.stringify(body), timeout: 20000, headers: H })
+    const hit = probeStubHits[0]
+    const respOk = r.status === 200 && r.json && r.json.ok === true && Array.isArray(r.json.models) && r.json.models.length === 2
+    const pathOk = !!hit && hit.method === "GET" && hit.url === wantPath
+    apiChecks.push({
+      name,
+      ok: respOk && pathOk,
+      detail: "桩收到 " + (hit ? hit.method + " " + hit.url : "(无请求)") + (pathOk && respOk ? "" : " | HTTP " + r.status + " resp=" + JSON.stringify(r.json || {}).slice(0, 60)),
+    })
+  }
+  await probeOnce("探测 anthropic 根地址→/v1/models", { baseURL: stubBase, apiKey: "sk-stub", protocol: "anthropic" }, "/v1/models")
+  await probeOnce("探测 anthropic 带/v1→归一到 /v1/models", { baseURL: stubBase + "/v1", apiKey: "sk-stub", protocol: "anthropic" }, "/v1/models")
+  await probeOnce("探测 google→/v1beta/models?key=", { baseURL: stubBase, apiKey: "sk-stub", protocol: "google" }, "/v1beta/models?key=sk-stub")
+  await probeOnce("探测 openai 兼容 baseURL+/models", { baseURL: stubBase + "/v1", apiKey: "sk-stub", protocol: "openai" }, "/v1/models")
 }
 
 // ---------- 5b. 单 API 上下文(加 --mutate 才跑:会临时增删测试实例里的 API) ----------
