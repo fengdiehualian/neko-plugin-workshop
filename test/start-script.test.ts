@@ -26,6 +26,22 @@ const firstThatWorks = (cands: string[], args: string[]) => {
 }
 const GIT = firstThatWorks([process.env.GIT_BIN || "", "git"], ["--version"])
 const SH = firstThatWorks([process.env.SH_BIN || "", "sh", "dash"], ["-c", "exit 0"])
+/** 跑脚本用的 sh,解析成绝对路径。spawn 是按「传给子进程的那份 PATH」找可执行文件的:没设 SH_BIN 时 SH 只是命令名
+ *  ("sh"),而「PATH 上没有 xdg-open」那条用例给脚本换了一份很窄的 PATH,连 sh 都不在里面,进程根本起不来
+ *  (第一次 ubuntu CI 就红在这里:Executable not found in $PATH: "sh")。SH_BIN 给的本来就是路径,原样用。
+ *  找法照 spawn 的来:逐个 PATH 目录,Windows 上再按 PATHEXT 补扩展名。 */
+const SH_PATH = (() => {
+  if (!SH || SH.includes("/")) return SH
+  const exts = process.platform === "win32" ? ["", ...(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")] : [""]
+  for (const d of (process.env.PATH || "").split(delimiter)) {
+    for (const ext of exts) {
+      try {
+        if (d && statSync(join(d, SH + ext)).isFile()) return join(d, SH + ext)
+      } catch {}
+    }
+  }
+  return SH
+})()
 
 describe("start.sh(Linux 启动脚本):文件口径", () => {
   test("存在、以 #!/bin/sh 开头、是不带 BOM 的合法 UTF-8", () => {
@@ -219,7 +235,7 @@ type RunOpts = { env?: Record<string, string>; waitMs?: number; bin?: string; ar
 function runSh(fx: Fixture, opts: RunOpts = {}): Promise<Run> {
   return new Promise((resolve) => {
     const t0 = Date.now()
-    const child = spawn(opts.bin || SH, opts.argv || [join(fx.root, "start.sh")], { cwd: opts.cwd || ELSEWHERE, env: fx.env(opts.env), stdio: ["ignore", "pipe", "pipe"] })
+    const child = spawn(opts.bin || SH_PATH, opts.argv || [join(fx.root, "start.sh")], { cwd: opts.cwd || ELSEWHERE, env: fx.env(opts.env), stdio: ["ignore", "pipe", "pipe"] })
     let out = ""
     let err = ""
     child.stdout.on("data", (d) => { out += d })
