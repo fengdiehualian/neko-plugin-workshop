@@ -4,7 +4,9 @@ name: CI
 # 没有落点:改坏了没人拦。issue #9 要求给门禁一个 landing point,就在这里。
 on:
   push:
-    branches: [main]
+    # TEMP(2026-12-06,Linux 移植迭代期):让 linux-ci 分支每次推送也跑门禁,好在真 ubuntu 上逐条看结果;
+    # 合并回 main 之前撤掉这一行里的 linux-ci。
+    branches: [main, linux-ci]
   pull_request:
 
 jobs:

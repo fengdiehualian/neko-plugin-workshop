@@ -1,0 +1,52 @@
+name: Linux diag (TEMP)
+
+# TEMP(2026-12-06, Linux 移植迭代期用的诊断台,合并回 main 之前整个文件删掉)。
+# 本机是 Windows,跑不了 Linux;把要在这台 ubuntu 上做的实验写进 tools/ci-linux-diag.sh,
+# 推上来在这里跑一遍、从日志里读结果。只在那个脚本或本文件变化时触发,不跟着每次推送跑。
+# 不需要任何写权限;诊断脚本里不许读凭据、不许打印任何 token。
+on:
+  push:
+    branches: [linux-ci]
+    paths:
+      - tools/ci-linux-diag.sh
+      - .github/workflows/linux-diag.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: linux-diag
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 脚本在 Windows 上编辑,提交前难免带 CR:先去掉再跑(诊断台专用,产品文件不走这条路)
+      - name: Run diagnostics script
+        env:
+          PYTHONUTF8: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          sed -i 's/\r$//' tools/ci-linux-diag.sh
+          set +e
+          bash -x tools/ci-linux-diag.sh
+          echo "DIAG_SCRIPT_EXIT=$?"
