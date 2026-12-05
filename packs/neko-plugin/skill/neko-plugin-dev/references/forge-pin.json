@@ -3,10 +3,10 @@
   "slug": "plugin-forge",
   "kind": "forge",
   "source": "HorizonCloudy/plugin-forge",
-  "ref": "v2.8.0",
-  "commit": "722529a5fb439e3972a4d42f1f7b7d3ea17985ab",
-  "version": "2.8.0",
-  "note": "plugin-forge 的钉版清单。正典只有一份:锁里那一条语料(market-corpus/corpus.lock.json 的 plugin-forge)。本文件自包含 commit/哈希/文件数,安装版没有 corpus.lock 时以本文件为准。",
+  "ref": "main",
+  "commit": "4bdf1ce1ac4b28854a40f6e3304236c02139a382",
+  "version": "2.9.0",
+  "note": "plugin-forge 的钉版清单。正典只有一份:锁里那一条语料(market-corpus/corpus.lock.json 的 plugin-forge)。本文件自包含 commit/哈希/文件数,安装版没有 corpus.lock 时以本文件为准。这次钉的是 main 上的提交 4bdf1ce1(ref 如实写 main,不写成标签):试运行(sandbox.py 的 run 子命令)在 v2.9.0 标签之后才加,所以没钉 v2.9.0;上游发了含 run 的标签就切回标签。archive_sha256 是 2026-12-05 用 git 2.56.1.windows.2 按 workbench/fetch_corpus.cjs 的算法(浅取该提交,带 core.autocrlf=false、core.eol=lf 打 tar)算的;重锁时工具写进锁的值若与它不同,以锁为准并回头改这里。",
   "lock": "market-corpus/corpus.lock.json",
   "corpus_root": "market-corpus/plugin-forge/src",
   "pull": "node workbench/pull_forge.cjs",
@@ -54,9 +54,9 @@
     }
   ],
   "archive_format": "tar",
-  "archive_sha256": "fbe98cd1d1f33ef407ceeaa8e4cfd7471cd2724b692a40116dc07c1677ac1501",
-  "computedHash": "6351f779682c72f5c6eef36ba9b0a03862c18087af561c4054fa20c9fbb14899",
-  "files": 80,
+  "archive_sha256": "7f33b33229dbe0f10d9d2e3f29843628ff01fbc96a1c48f173ea0d6d77787ef4",
+  "computedHash": "7679b1304ffbff7a76091cb1aff187c7811414e40b6bd7e012bf2c96dbabebcc",
+  "files": 83,
   "version_source": "plugin.json",
   "transport": "git"
 }

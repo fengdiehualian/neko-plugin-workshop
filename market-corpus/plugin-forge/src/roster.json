@@ -129,8 +129,8 @@
       "role": "expert",
       "name_zh": "运行时验证工程师",
       "name_en": "Runtime Verification Engineer",
-      "duty": "隔离运行时真实加载验证",
-      "when_to_dispatch": "\"宿主里到底跑不跑\" / 交付前真实冒烟",
+      "duty": "隔离运行时真实加载 + 入口真调一次（run）验证",
+      "when_to_dispatch": "\"宿主里到底跑不跑\" / \"入口能不能被调起来\" / 交付前真实冒烟",
       "max_turns": 60
     },
     {

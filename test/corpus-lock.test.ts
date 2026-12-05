@@ -122,21 +122,23 @@ describe("语料锁:锁值与磁盘一致", () => {
     expect(byId["rule-numbering"].all).toEqual(expect.arrayContaining(["RULE_RE", "MULTILINE"]))
   })
 
-  test("forge 锁钉在 v2.8.0 / 722529a，来源是 git + tar 归档", () => {
+  test("forge 锁钉在 main 的 4bdf1ce1(v2.9.0 之后,带试运行的 run 子命令),来源是 git + tar 归档", () => {
     const parsed = lock.loadLock(CORPUS)
     const entry = parsed.entries["plugin-forge"]
     expect(entry, "锁里没有 plugin-forge").toBeTruthy()
     // kind 是新增值:现有代码不读它,但写清楚「这是工具仓不是市场插件」
     expect(entry.kind).toBe("forge")
     expect(entry.transport).toBe("git")
-    expect(entry.ref).toBe("v2.8.0")
-    expect(entry.commit).toBe("722529a5fb439e3972a4d42f1f7b7d3ea17985ab")
-    expect(entry.version).toBe("2.8.0")
+    // 试运行(sandbox.py 的 run 子命令)在 v2.9.0 标签之后才加:钉的是 main 上的提交,ref 如实写 main;
+    // 上游发了含 run 的标签就切回标签(届时这里与 forge-pin.json 一起改)
+    expect(entry.ref).toBe("main")
+    expect(entry.commit).toBe("4bdf1ce1ac4b28854a40f6e3304236c02139a382")
+    expect(entry.version).toBe("2.9.0")
     // forge 的版本只写在 .claude-plugin/plugin.json,读不到就会静默漂
     expect(entry.version_source).toBe("plugin.json")
     // git 来源记的是 tar 流哈希,不是 codeload zip:两者字节不同,不能混为一谈
     expect(entry.archive_format).toBe("tar")
-    expect(entry.files).toBe(80)
+    expect(entry.files).toBe(83)
     // 工具仓没有市场发布镜像,release 块不该出现在这条上
     expect(entry.release, "forge 不该有 release 镜像块").toBeUndefined()
 

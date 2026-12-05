@@ -1,0 +1,1 @@
+{"schema": "neko-sandbox/run-event@1", "ts": "2026-12-04T07:59:45Z", "step": "stop", "status": "ok", "duration_ms": 4912, "exit_code": 0, "repro": {"host": {"name": "N.E.K.O", "version": "0.9.1", "sdk": "0.9.1", "commit": null, "repo": "C:/sb/repo"}, "plugin": {"id": "", "version": null, "commit": null, "dir": "C:/sb/repo/plugin/plugins", "same_checkout": false}}}

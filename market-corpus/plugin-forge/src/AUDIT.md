@@ -633,6 +633,45 @@ session_id / source / hook_event_name」。删掉解析就同时改了一条对�
 
 裸扫结果（不加 --allow）：`SEC-1 0 / SEC-2 0 / SEC-3 0 / SEC-4 0`，总分 100/100，退出码 0；点位声明 33 处，畸形或过期声明 0 处。上面这些数字都以实跑为准，别抄进新结论。
 
+### sec-declared · skill_package 增补登记（2026-11-18，PR#6 主人复审后）
+
+skill_package.py 是第三方 skill 包静态检测器：规则正则字面量与受控下载入口按点位声明，各自写明理由；测试攻击样本优先拆写规避（`"os." + "system"`、`"child_process." + "exec(...)"`），躲不掉的才声明。复审统一 2026-12-18，**到期需一次性集中复审**（台账记此一笔）。
+
+登记以**函数/规则名**定位（行号易过期，不登记）；同一函数内多处声明各自写理由。复审统一 2026-12-18。
+
+| 位置（函数/规则名） | 理由 | 复审 |
+|---|---|---|
+| 模块 docstring（GitHub 白名单说明） | 说明文字含 download 字样，非网络调用 | 2026-12-18 |
+| AUDIT_RULES · exec_shell | 检测规则正则字面量（裸 eval/exec 与 os.exec*/spawn* 族，`(?<![\w.])` 排除成员调用） | 2026-12-18 |
+| AUDIT_RULES · node_exec | 检测规则正则字面量（child_process/cp/require 形态 exec*） | 2026-12-18 |
+| AUDIT_RULES · download_exec（含拆行续行） | 检测规则正则字面量（`\|sh` 与 `-o` 分支拆行避误命中） | 2026-12-18 |
+| AUDIT_RULES · net_in_script / cmd_hint | 检测规则正则字面量 | 2026-12-18 |
+| `_download_url_with_redirects` 入口 | 受控下载入口（逐跳 SSRF 预筛选+钉 IP+超限确认+硬上限+整体 deadline） | 2026-12-18 |
+| `_download_url_with_redirects` / `stage_from_url` 超限提示元数据字段（source=downloaded / downloaded-gzip） | 超限提示的来源元数据字段，非网络调用 | 2026-12-18 |
+| `stage_from_url` 调用 `_download_url_with_redirects` 行 | 受控下载的唯一调用点 | 2026-12-18 |
+| `stage_from_url` 非 zip 报错文案 | 报错提示含 Download 字样（引导手动下载），非网络调用 | 2026-12-18 |
+| tests/test_skill_package.py（攻击样本/受控下载测试行） | 检测器回归样本，拆写优先（`"os." + "system"`、`"_down" + "load_…"`）、余者逐点声明 | 2026-12-18 |
+
+### 与 security_audit.py 的对照（同一形状以谁为准）
+
+两者目标不同、互补不互替：本仓自扫审自己写的插件（SEC-1..4 计分），skill_package 审第三方 skill 包（提示注入/钓鱼/下载即执行，五档）。
+
+| 形状 | skill_package（第三方包） | security_audit（本仓） | 以谁为准 |
+|---|---|---|---|
+| 裸 eval/exec/系统命令 | exec_shell=critical | SEC-3 | 本仓自扫以 SEC-3 计；第三方包审计以 exec_shell 报 |
+| 网络下载/外联 | download_exec=critical / net_in_script=medium | SEC-4 | 同上，各报各的 |
+| 读敏感文件/真凭据 | read_secret_file=high（路径形态） | SEC-2 一票否决 | 本仓真凭据以 SEC-2 为准 |
+
+已知缺口（不阻塞合并，**文档不暗示可防绕过**）：import 别名、getattr 拼名、compile、b64→exec、`__subclasses__` 等整串正则不命中。已用 `xfail(strict=True)` 记录（test_bypass_import_alias / test_bypass_getattr）；后续以标准库 ast 做 .py 预检落地后自动转绿、提示去标记。Node 侧 `shell.exec('...')` 与 `cp['exec']('...')` 也不命中：删除 `js_member_exec` 后，前者仅 `cmd_hint=low`，后者完全不报（`node_exec` 只覆盖 `cp.exec` / `child_process.exec` / `execSync` / `execFileSync` 形态）；接受该权衡以避免 `regex.exec(s)` 误报，后续可用 AST/白名单成员名收敛。
+
+### vendored 同步（skill_compat 副本）
+
+单一来源 = 本仓 `skills/plugin-forge/scripts/skill_package.py`；skill_compat 逐字副本 vendored，**副本不手改、只改上游**。skill_compat 侧 `VENDORED.md` 记录来源 commit，`scripts/check_vendored.py` 比对 sha256 防漂移。forge-declared 行随副本带到 skill_compat 属注释噪音（该侧不跑 forge 自扫），接受。
+
+- **同步时须核对 `_resolve_safe_ips` 调用点**：签名已变为 `(host, port, trust_github=False)`，白名单放行改为**显式**传 `trust_github=True` 且仅 HTTPS 生效。旧的两参调用不会报错，只会静默失去 GitHub 白名单放行（加速器用户下载被拒），排查时优先查这里。
+- `_HARD_MAX_ENTRIES` 判定在 `zipfile.infolist()` 之后：`ZipFile()` 打开时已解析中央目录，因此该上限只挡**解压阶段**的条目 inode 炸弹，不挡中央目录本身的内存开销；要挡需先读 EOCD，成本不划算，现状可接受，不视为完整防护。
+
+
 ## 例行复跑（2026-11-14，扫描器扩面后）
 
 - 扫描器本轮三处变更：不再把行截断到 500 字符；无扩展名文件与 `.env*` 进扫描池；被跳过的条目写进 `skips` 清单并在结尾报数。前两条**扩大**发现面，所以旧记录的 100 分与本次不可直接对比。
@@ -1445,3 +1484,53 @@ pytest 47 → 58。CI 的 pytest 步骤改名点明覆盖哪三个文件，保�
 - 探针默认覆盖面仍是两份文档。`references/neko/` 那 21 份也带行号形状（`host.py:11`、`schema.py:107` 这类），
   本轮没纳入；要纳就得先把它们改成全路径写法。
 - 上游 `main` 会一直前进。今天所有结论钉在 `e14f61963`；下一轮先跑 `--fresh`。
+
+## neko-plugin-sandbox 增加 run 子命令（2026-12-02）
+
+**动机**：上一版只能证明「加载了、注册了」。`status` 只打 GET，从不调入口，于是「插件在宿主里
+到底能不能被调起来」只能靠人手工 `POST /runs` 再轮询——手工步骤在结论里写不清，也没法回归。
+
+**改动范围**（只在 `skills/neko-plugin-sandbox/`，前端由工坊另做）：
+
+| 文件 | 改了什么 |
+|---|---|
+| `scripts/sandbox.py` | 新增 `run` 子命令与 Run Protocol 客户端（`http_json` / `run_over_http` / `classify_run_failure` / `export_summary` / `cleanup_run_dirs` / `scan_capabilities`）；全局 `--json` 事件；宿主启动改为 `python -I` + cwd `<ROOT>/runwork/server`（`_launch_server`，`start`/`serve`/`run` 共用）；`die()` 记最后一条错误供事件使用 |
+| `SKILL.md` | 契约表补 `/runs` 鉴权与三步、终态；新增「真调入口（run）」一节（步骤表、退出码表、试运行保护、产物与清理）；隔离清单补第 7 条；失败判定补 4 行 |
+| `references/run-events.md` | 新增：`--json` 事件格式（字段、每步 data、退出码、repro、典型流、产物目录），给工坊前端对接 |
+| `agents/plugin-forge-sandbox.md` | 「边界」从「不能证明入口能被调用（手工步骤）」改成「`run` 证这一次调用」；归因四类 → 五类；补 `--json` 与 `--yes` 口径 |
+| `skills/plugin-forge/references/profile-neko.md` | §7 补 `/runs` 完整契约与鉴权判据、试运行保护用的 `analyze_capabilities` 与三个风险权限 id（全部读于 `870bc5c`，2026-12-02） |
+
+**安全面（逐条）**：
+
+- 网络：新增的请求**只打 `127.0.0.1`**，复用既有的 `_NO_PROXY_OPENER` 绕过系统代理；
+  不发 `Origin`/`Referer`/`Sec-Fetch-*`（这正是宿主「无 Origin 本机调用」的兼容通路，
+  发了反而要 CSRF token）。两处 `urlopen` 已逐行声明（SEC-4），`security_audit` 100/100。
+- 执行：`subprocess` 全部列表参数、无 `shell=True`；`python -I` 只用于宿主与扫描子进程。
+- 删除面：`cleanup_run_dirs` 只删 `<ROOT>/runs` 的**一级**子目录，且必须带 `sandbox-run.json`
+  标记、`resolve().parent` 仍等于 base、`--keep` 指定者跳过。自检里有一条「`runs` 之外的目录不许动」。
+- 凭据：复用 `_server_env`，未新增环境变量透传；`--args` 原样进请求体，不落日志以外的位置。
+- **明确不声称安全**：试运行保护是静态提示（`analyze_capabilities` 只读源码，动态路径扫不到），
+  `--yes` 可绕过。文档与事件文案统一写「试运行保护」，不写「安全沙箱」。
+
+**验证**（本机实跑，2026-12-02）：
+
+| 项 | 结果 |
+|---|---|
+| `sandbox.py --self-test` | **PASS，232 项**（原 209 项 → 新增 23 项 run/清理/事件用例） |
+| mock HTTP 覆盖 | 成功 / 入口报错(10) / 超时取消(16) / 鉴权错(13,auth) / `/runs` 404(14) / 未知状态(14) / 依赖缺失(11) / 平台限制(12) |
+| 反向对照 3 条 | 改坏 `version` 归因码 → FAIL 退 1；去掉 cancel 调用 → FAIL 退 1；清理忽略保留期与 marker → FAIL 退 1 |
+| 端到端（mock 宿主，`--json`） | 8 条事件、stdout 零杂质、`exit=0`；`--yes` 去掉后 `confirm_required` 且**零 HTTP 请求**、`exit=20` |
+| 宿主新起路径 | 探针确认 `sys.flags.isolated=1`、cwd=`<ROOT>/runwork/server`、`LOCALAPPDATA` 已重定向 |
+| `pytest -q` | 通过（含 3 条人设路径/口径杆） |
+| `security_audit . --fail-unclear --strict-placeholder --strict-declared` | 100/100，0 处未声明 |
+
+**残留风险（写清楚，不算已解决）**：
+
+1. 试运行保护挡不住蓄意绕过：入口在运行时拼路径、`importlib` 动态导入、经第三方包间接写盘，
+   静态分析都看不见。要更强的隔离得换低权限账户/容器，不在本 skill 范围。
+2. `export.json` 原样保存插件返回，**可能含用户数据或密钥**（插件自己导出的）。7 天自动清理只是
+   时间边界，不是脱敏；共享机器上跑完应立即 `--keep-days 0` 或手工删。
+3. `run` 只验证「这一次、这组参数」。并发、重复调用幂等、被取消后的收尾都不在证明范围内，
+   `agents/plugin-forge-sandbox.md` 的边界已按这句改写。
+4. 宿主侧预算（入口 30s / 整次 run 300s）没被 `--timeout` 覆盖，`--timeout` 更大也不会让入口跑更久；
+   这条写进了 SKILL.md，避免下一个人拿它当「放宽执行时间」的开关。

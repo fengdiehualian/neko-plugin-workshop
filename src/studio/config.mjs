@@ -48,6 +48,10 @@ export const defaultConfig = {
   openBrowser: true,
   openMode: "app", // "app"=内置窗口(Edge/Chrome --app,关窗即退出);"browser"=系统浏览器(不随窗口退出)
   appWindow: "1200x860",
+  // 试运行沙箱:沙箱根目录(相对工坊根;几百 MB,放在 runtime\ 下:更新时保留、不进安装包)
+  sandboxRoot: "./runtime/sandbox",
+  // 起 forge 脚本用的 Python;空串=不单独指定,退回 pythonPath,再不行用 PATH 上的 python
+  sandboxPython: "",
 }
 
 /** 以 "./" / ".\\" / "../" 开头的路径相对 root 解析;其余原样返回。 */
@@ -58,7 +62,7 @@ export function resolvePath(p, root) {
 }
 
 /** 这些键里存的是路径,加载后要相对 root 解析。 */
-export const PATH_KEYS = ["workspace", "engineExe", "bunPath", "pythonPath", "opencodeRepo", "nekoRepo"]
+export const PATH_KEYS = ["workspace", "engineExe", "bunPath", "pythonPath", "opencodeRepo", "nekoRepo", "sandboxRoot", "sandboxPython"]
 
 /** 读 <root>/wb-studio.config.json 并合并默认值,返回一份独立对象。
  *  文件不存在(=首次启动)按默认值走且**不出声**;只有文件在却读不动/JSON 坏才提示。

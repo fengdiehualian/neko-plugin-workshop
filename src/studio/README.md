@@ -28,6 +28,9 @@ CLI 入口  →  发布  →  校验  →  生成  →  契约  →  外部依�
 | **外部依赖** | 引擎（zcode / opencode / cli）、Chromium 探测、venv | 未拆 |
 | **CLI 入口** | `boot()`、`openWorkshopWindow`、`studio.lock`、退出清理 | 未拆 |
 | **纯工具**（不属于六块，先落地） | `writeJsonAtomic` / `estTokens` / `sessionTokens` / `openaiEffort` / `THINK_LEVELS` | **已搬**（`util.mjs`） |
+| **试运行沙箱**（不属于六块） | 设置面板最后一个页签的后端：forge 脚本发出的事件行怎么解析、怎么下结论（`sandbox-events.mjs`）；核对 forge、起进程、切行、按 PID 杀树（`sandbox-runner.mjs`） | **已落**（新增的两个模块，不是从主文件搬的） |
+
+`sandbox-events.mjs` 必须是纯逻辑：不碰 `document` / `window`，因为同一份文件原样下发给页面（`GET /api/sandbox-events.js`），页面动态 `import` 之后用的就是服务端切行器的同一套判断。`sandbox-runner.mjs` 不导出可变单例：最近一次试运行的记录与手里那张没用掉的确认许可，由 `wb-studio.mjs` 用 `createSandboxState()` 建好之后传进去；它也不调用 `console.*`，事件行（里面有 export）只经内存缓冲交给页面，不进任何日志。
 
 ## 拆分原则（硬约束）
 
@@ -71,4 +74,4 @@ CLI 入口  →  发布  →  校验  →  生成  →  契约  →  外部依�
 但**打包不会因为少了一个模块而失败**：`workbench/build_payload.py` 的 `REQUIRED` 是
 出厂检查的白名单，只核对点名的文件在不在、够不够大。新增模块必须同步往 `REQUIRED`
 追加一条，否则缺模块的包照样能过检查，装完启动即崩。
-`src/studio/util.mjs` 已经加进去了，后续每搬一块都要补一条。
+`src/studio/util.mjs`、`config.mjs` 与试运行沙箱的两个模块（`sandbox-events.mjs`、`sandbox-runner.mjs`）已经加进去了，后续每搬一块都要补一条。

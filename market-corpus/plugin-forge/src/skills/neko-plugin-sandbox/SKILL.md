@@ -1,6 +1,6 @@
 ---
 name: neko-plugin-sandbox
-description: 基于 N.E.K.O 官方仓库搭建隔离的插件运行时沙箱：独立启动 plugin/user_plugin_server.py（standalone，自管插件生命周期），在隔离的 LOCALAPPDATA/端口/目录下加载待测插件，用 GET /health、/plugins、/plugin/status 等路由验证真实运行时行为。用于「插件在宿主里到底能不能跑、会不会被 autostart」这类必须真跑一次才能回答的问题。
+description: 基于 N.E.K.O 官方仓库搭建隔离的插件运行时沙箱：独立启动 plugin/user_plugin_server.py（standalone，自管插件生命周期），在隔离的 LOCALAPPDATA/端口/目录下加载待测插件，用 GET /health、/plugins、/plugin/status 等路由验证真实运行时行为。用于「插件在宿主里到底能不能跑、会不会被 autostart、入口能不能被调起来（`run` 真调 `/runs`）」这类必须真跑一次才能回答的问题。
 ---
 
 # N.E.K.O 插件运行时沙箱
@@ -44,6 +44,9 @@ description: 基于 N.E.K.O 官方仓库搭建隔离的插件运行时沙箱：�
 | **用户数据根** | Windows 上取 **`LOCALAPPDATA`**（不是 `HOME`/`USERPROFILE`） | `utils/config_manager/storage_roots.py: _get_standard_data_directory_candidates`（def 367，函数体到 381） |
 | **用户插件执行根** | `PLUGIN_CONFIG_ROOT` 可显式覆盖（上游已标 legacy，新代码用 `PLUGIN_CONFIG_ROOTS` / `USER_PLUGIN_CONFIG_ROOT`；env 仍生效）；否则 `<数据根>/N.E.K.O/.neko-plugin-installations/plugins` | `plugin/settings.py:get_user_plugin_exec_root`（L102-118） |
 | **插件启动超时** | `NEKO_PLUGIN_STARTUP_TIMEOUT`，默认 **10.0s**，且 **>300s 直接 raise ValueError** | `plugin/settings.py:315` 的 `PLUGIN_STARTUP_TIMEOUT` 默认 10.0、`:769` 处 >300 直接 raise |
+| **`/runs` 的鉴权** | 三条变更路由挂 `PluginPageMutationGuardedRoute`。**无 `Origin` 的本机调用不要 token**；带 `Origin` 才要（`GET /security/csrf-token`），带错一律 403 `csrf_validation_failed` | `plugin/server/routes/runs.py:26` 的 `mutation_router`；`plugin/server/infrastructure/mutation_auth.py` 的 `require_plugin_page_mutation_access` 与 `_local_request` |
+| **一次 run 的三步** | `POST /runs`（体 `plugin_id`/`entry_id`/`args`）→ 立刻返回 `queued`；`GET /runs/{id}` 轮询到终态；`GET /runs/{id}/export?limit=` 取 `items`，入口的返回在 `label=trigger_response` 的 json item 里 | `runs_create`/`runs_get`/`runs_export` 同在 `plugin/server/routes/runs.py`；字段见 `plugin/_types/models.py` 的 `RunCreateRequest`/`RunCreateResponse`、`plugin/runs/manager.py` 的 `RunRecord` |
+| **终态与取消** | `succeeded`/`failed`/`canceled`/`timeout` 是终态；`cancel_requested` **不是**。取消走 `POST /runs/{id}/cancel`，体 `{"reason":...}` 可省 | `plugin/_types/models.py` 的 `RunStatus`；`runs_cancel` |
 
 **复核记录 2026-11-17（commit `db81c1be0`，同日在 `e14f61963` 上复核对齐）**：本表上游锚点按当前 main 改行号 ——
 `plugin/server/http_app.py` 的 `manage_lifecycle` 默认值旧记 268，现 280；`plugin/settings.py` 的超时 raise 旧记 788-791，现 766-769。
@@ -108,6 +111,7 @@ python $S plugin-add --root <ROOT> --src <插件目录>       # 会同时报告 
 python $S serve     --root <ROOT>                        # 前台常驻（推荐，交给后台任务托管）
 #   或：python $S start --root <ROOT>                     # 起服务 → 等 /health → 返回
 python $S status    --root <ROOT>                        # health + /plugins + /plugin/status + /plugin/messages
+python $S run <插件id> <入口id> --root <ROOT>            # 真调一次入口（见下一节），默认带试运行保护
 python $S stop      --root <ROOT>                        # 先验 pid 身份再动手，走向表见下
 python $S plugin-rm --root <ROOT> --id <插件id>          # 撤掉插件，恢复 checkout 干净
 #   两条防误删：id 只差大小写不算另一个插件（NTFS 上是同一个目录，直接拒绝）；
@@ -116,6 +120,69 @@ python $S plugin-rm --root <ROOT> --id <插件id>          # 撤掉插件，恢�
 
 **为什么每次都要 sync**：官方仓库迭代很快（实测一次同步就落后 1 个提交）。拿旧源码验出来的结论，
 可能对应一个已经修掉的 bug——这类"验证过时"比没验证更糟。
+
+## 真调入口（run）
+
+`status` 只能证明「加载了、注册了」。入口到底能不能被调起来，要看 `run`：它按宿主的 Run Protocol
+走完整三步，并在超时时先 `POST /runs/{id}/cancel` 再退出。
+
+```bash
+python $S run <插件id> <入口id> --root <ROOT>
+python $S run <插件id> <入口id> --root <ROOT> --args '{"text":"hi"}' --timeout 90
+python $S run <插件id> <入口id> --root <ROOT> --json      # 每一步一行事件（工坊前端用）
+python $S run <插件id> <入口id> --root <ROOT> --yes --keep # 已确认风险面；产物不参与清理
+```
+
+流程与事件里的 `step` 一一对应（`--json` 时一步一行，格式见
+`skills/neko-plugin-sandbox/references/run-events.md`）：
+
+| step | 做什么 | 失败时归因 |
+|---|---|---|
+| `doctor` | Python / git / uv / 解释器 / 源码目录在位 | 沙箱或环境配置错 |
+| `prepare` | 建 `<ROOT>/runs` 与 `<ROOT>/runwork/server`；确认插件目录有 `plugin.toml` | 沙箱或环境配置错 |
+| `install` | 用目标解释器 `import fastapi, uvicorn`（依赖真装没装） | 依赖缺失 |
+| `dry_load` | 调 `dry_load.py` 再装一遍（不重复实现装载逻辑） | 插件代码缺陷 / 依赖缺失 |
+| `guard` | 用宿主 `capability_analysis` 扫入口代码，挑出写盘 / 联网 / 起进程 | 扫不了 → 需 `--yes` |
+| `start` | 复用已在跑的服务，没有就起一个；再查 `/plugin/status` 里它是不是 running | 沙箱或环境配置错 / 依赖缺失 |
+| `run` | `POST /runs` → 轮询 `GET /runs/{id}` → `GET /runs/{id}/export`；超时先 cancel | 见下表 |
+
+退出码（五类归因各一个，前端按码分流；`16` 与 `20` 是机制，不是第六类归因）：
+
+| 码 | 含义 | 典型证据 |
+|---|---|---|
+| 0 | 跑通（`status=succeeded`） | export 里有 `label=trigger_response` 的 json |
+| 10 | 插件代码缺陷 | `error.code=PLUGIN_ERROR`、入口返回 `Err(...)`、`VALIDATION_ERROR` |
+| 11 | 依赖缺失 | `DEPENDENCY_MISSING`、日志里 `ModuleNotFoundError` |
+| 12 | 平台限制 | `PLUGIN_PERMISSION_DENIED`、`NOT_IMPLEMENTED` |
+| 13 | 沙箱或环境配置错 | 宿主没起来、插件不在 `/plugins`、403 鉴权、export 取不到 |
+| 14 | 宿主接口版本不符 | 状态路由通了，但 `POST /runs` 404/405/422、返回里没有 `run_id`、状态字符串不认识 |
+| 16 | 没跑完（客户端超时已 cancel，或宿主侧 canceled/timeout） | `http.cancel` 有值；`canceled=true` |
+| 20 | 试运行保护要求先确认（还没执行） | `status=confirm_required` + `data.risks` |
+
+宿主侧还有两个自己的预算，`--timeout` 管不到它们：单入口 `NEKO_PLUGIN_EXECUTION_TIMEOUT`（默认 **30s**）、
+整次 run `NEKO_RUN_EXECUTION_TIMEOUT`（默认 **300s**）。超过宿主预算时你拿到的是 `timeout` 终态
+（退 16、`reason=host_timeout`），不是 `client_timeout`——这时该看插件为什么慢，而不是把 `--timeout` 调更大。
+
+### 试运行保护（默认开启）
+
+`run` 会**真执行插件代码**，所以默认多一道确认：跑之前用宿主自己的 `analyze_capabilities` 扫一遍，
+入口代码涉及**写盘 / 联网 / 起进程**（权限 id `system.fs:write`、`system.network:connect`/`:listen`、
+`system.process:spawn`）时，只输出 `confirm_required` 并以 **20** 退出，一行 HTTP 都不发；
+确认后带 `--yes` 再来。扫描本身跑不起来时按「扫不了」处理，同样要 `--yes`。
+
+它是**防手滑**，不是安全边界：静态分析只读源码，运行时拼出来的路径、动态 import 都扫不到；
+`--yes` 一旦写进自动化脚本，这层就形同不存在。所以对外只说「试运行保护」，不写「安全」。
+真要更强的隔离，得靠独立的低权限账户 / 容器，那不在本 skill 范围内。
+
+宿主侧另有两道隔离（与 `run` 无关，起服务时就生效）：`python -I` 启动、cwd 落在
+`<ROOT>/runwork/server`（插件写相对路径不会弄脏 checkout）、凭据类环境变量按名字形状删掉。
+
+### 产物与清理
+
+每次 run 的 export 落在 `<ROOT>/runs/<run_id>/`（`meta.json` / `record.json` / `export.json`），
+按 run_id 分目录，不写进工坊或插件目录。默认保留 **7 天**，之后每次 run 顺手清理过期目录：
+只删 `<ROOT>/runs` 下的**一级**子目录、只删带 `sandbox-run.json` 标记的、`--keep` 指定的那次不动。
+`--keep-days` 可改保留期。
 
 ## stop 的走向（表就是清单，别处不要再抄它有几行）
 
@@ -167,6 +234,11 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
    代理与证书变量。**值里带 URL 凭据的也删**（`DATABASE_URL=postgres://u:口令@db`），带口令的代理 URL（`HTTP_PROXY=http://u:口令@proxy`）同样会被删，换代理时注意；模板占位 `${…}`、`<…>` 不算凭据。这是纵深防御的一层，不是防火墙：
    插件仍以同一用户身份持有完整文件读权限与外网出口。
 
+7. **宿主进程 `python -I` + 临时工作目录** → 服务用隔离开关起（忽略 `PYTHONPATH`/`PYTHONHOME`、
+   不加载用户 site-packages，venv 的 site-packages 仍在），cwd 落在 `<ROOT>/runwork/server`。
+   standalone 入口在 import 期自己把仓库根与 plugin 包根插进 `sys.path`（`_prepend_sys_path`），
+   所以 `-I` 不影响导入；插件里一句相对路径 `open("x.txt")` 会落在 runwork，而不是把 checkout 弄脏。
+
 **一处做不到的隔离（必须知道）**：插件的**代码**必须落在 `<ROOT>/repo/plugin/plugins/<id>/`，
 因为宿主就是按这个路径扫描的。用 `--repo` 挂载别人的 checkout 时，`plugin-add` 会写进**那个仓库**的
 `plugin/plugins/` 下（表现为 `git status` 里的 `?? plugin/plugins/<id>/`）。这是上游允许的本地插件放置方式，
@@ -202,6 +274,10 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
 | 插件 `status: running` 但 LLM 工具注册报 `httpx.ConnectTimeout` | 工具注册要回调主程序（`plugin/core/communication.py`），沙箱里没有主程序 | **可忽略的噪声**：不影响插件本体运行，别把它当失败 |
 | 一次加载出十几个陌生插件 | 数据根没隔离，读到真实 `%LOCALAPPDATA%\N.E.K.O` | 确认 `LOCALAPPDATA` 已被重定向（别用 `--no-isolate-home`） |
 | `GET /runs` 返回 405 | 正常：该路径只有 `POST`（创建 run），没有列表 | 列表看 `/plugins`；单次 run 看 `/runs/{run_id}` |
+| `run` 退 20，事件 `confirm_required` | 试运行保护拦下：入口涉及写盘/联网/起进程，或能力扫描跑不起来 | 看 `data.risks` 与 `guard` 那条事件；确认后带 `--yes` |
+| `run` 退 14 | 状态路由通了但 `/runs` 调不通 / 字段对不上 | 先 `sync` 到 profile 钉的 main；仍不符就是版本问题，别去改插件 |
+| `run` 退 16 且 `reason=host_timeout` | 撞上宿主自己的执行预算（入口 30s / 整次 300s） | 这是插件慢，不是 `--timeout` 小；看 export 里有没有半成品 |
+| `run` 退 13 且 `reason=auth` | 403 `csrf_validation_failed`：请求带了 Origin 或错 token | 本机脚本别发 `Origin`/`Referer`/`Sec-Fetch-*`；需要 token 时先 `GET /security/csrf-token` |
 
 ## 红线
 
@@ -210,5 +286,7 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
   会要真实 GitHub 凭据；沙箱只验桥接与拒绝路径。
 - **不把沙箱目录当用户目录**：`<ROOT>` 可随时整个删掉，不要往里放需要保留的产物。
 - **不修改官方仓库源码**来让插件跑通——那是掩盖问题。要么改插件，要么记录为平台限制。
+- **`--yes` 不写进自动流程**：试运行保护只在有人看的时候有效。把 `--yes` 设成默认值，
+  等于把这道确认拆了，而事件里仍会打「已放行」，比没有更容易误读。
 - **不收尾就别跑**：`plugin-add` 会写进被挂载 checkout 的 `plugin/plugins/`，跑完用 `plugin-rm` 撤掉。
 - **依赖很重**（1421 行 requirements，约 200 个包 / 300 MB），`doctor` 会先看磁盘余量。

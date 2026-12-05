@@ -25,7 +25,7 @@ N.E.K.O 是 Apache-2.0 项目。本仓库只引用它的路由、契约、端口
 | plugin-forge-reliability | 专家 | 运维可靠性工程师 | CI/CD、发布就绪、故障响应 |
 | plugin-forge-security | 专家 | 安全工程师 | 密钥 / 注入 / 依赖供应链门禁 |
 | plugin-forge-market-research | 专家 | 生态调研分析师 | 平台生态调研、缺口分析 |
-| plugin-forge-sandbox | 专家 | 运行时验证工程师 | 隔离运行时真实加载验证 |
+| plugin-forge-sandbox | 专家 | 运行时验证工程师 | 隔离运行时真实加载 + 入口真调一次（run）验证 |
 | plugin-forge-docs | 专家 | 文档工程师 | README / 教程 / 变更说明 / PR 文本 / 对外沟通，双风格文档门禁 |
 <!-- END roster:readme -->
 

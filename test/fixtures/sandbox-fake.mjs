@@ -1,0 +1,252 @@
+// 假的 sandbox.py:给 test/sandbox-runner.test.ts 用,不需要 Python。
+//
+// 只模仿 forge 的命令行形状与事件行的形状(一行一个 JSON),不模仿它的业务 —— runner 不解析事件,
+// 这里要的是能稳定造出各种「进程与流」的形态:切在两块中间的多字节字符、exit 早于流关闭、
+// 会自己再起子进程的进程树、到点不退的进程。真的 forge 见 plugin-forge 的
+// skills/neko-plugin-sandbox/scripts/sandbox.py,各处对着的行号写在下面。
+//
+// 怎么被跑起来:用例把这个文件的原样拷进临时语料根,放在真脚本的位置
+// (<语料根>/plugin-forge/src/skills/neko-plugin-sandbox/scripts/sandbox.py),「Python」传 process.execPath。
+// 这样 runner 核对的就是它执行的同一个文件 —— forge 核对照样走真逻辑,不需要任何「跳过核对」的开关。
+// 靠的是 bun 把不认识的扩展名也当 JS 跑;单测本来就是用 bun test 跑的。
+//
+//   <bun> sandbox.py stop        --root <ROOT> --json
+//   <bun> sandbox.py plugin-add  --root <ROOT> --src <目录> --json
+//   <bun> sandbox.py run <插件> <入口> --root <ROOT> [--args <JSON>] [--timeout <秒>] [--yes] --json
+//
+// run 按入口 id 选剧本(case.*)。<ROOT> 下的标记文件选分支:
+//   stop-noconfirm     stop 发 ok、退 0,但不删 sandbox.json(forge 没确认进程退出时就是这样,sandbox.py:1075-1087)
+//   stop-fail          stop 发 fail、退 2
+//   stop-hang          stop 发一条 ok 之后挂着不退
+//   fail-plugin-add    plugin-add 发 fail、退 2
+// 每个会挂着的剧本最多活 25 秒:用例没收住时也不留长期占着资源的进程(方案 10.5)。
+// 不调用 process.exit():它可能截断还没写完的 stdout,一律设 process.exitCode 等进程自己结束。
+
+import { spawn } from "node:child_process"
+import { existsSync, rmSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
+
+const SELF = fileURLToPath(import.meta.url)
+const LIFE_MS = 25_000
+const FIRST_SIX = ["doctor", "prepare", "install", "dry_load", "guard", "start"]
+
+function parse(argv) {
+  const a = argv.slice(2)
+  const o = { cmd: a[0], pos: [], yes: a.includes("--yes"), json: a.includes("--json") }
+  for (let i = 1; i < a.length; i++) {
+    const k = a[i]
+    if (k === "--root") o.root = a[++i]
+    else if (k === "--src") o.src = a[++i]
+    else if (k === "--args") o.args = a[++i]
+    else if (k === "--timeout") o.timeout = a[++i]
+    else if (!k.startsWith("--")) o.pos.push(k)
+  }
+  return o
+}
+
+/** 事件行:形状照 _EventLog.emit(sandbox.py:1217-1240),前四个键在最前。 */
+const emit = (step, status, extra = {}) =>
+  process.stdout.write(JSON.stringify({ schema: "neko-sandbox/run-event@1", ts: new Date().toISOString(), step, status, ...extra }) + "\n")
+
+/** 这个进程实际收到的命令行与环境,塞进事件里给用例断言。
+ *  argv 不含解释器与脚本自己的路径(相当于 Python 的 sys.argv[1:]);script 是实际被执行的那个文件。 */
+const seen = (o) => ({
+  script: SELF,
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  yes: o.yes,
+  env: {
+    PYTHONUTF8: process.env.PYTHONUTF8 ?? null,
+    PYTHONIOENCODING: process.env.PYTHONIOENCODING ?? null,
+    PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? null,
+    PYTHONPATH: process.env.PYTHONPATH ?? null,
+  },
+})
+
+const marker = (root, name) => existsSync(join(root, name))
+const okLine = (step) => emit(step, "ok")
+
+const CASES = {
+  // 七步全过。总结事件带收到的命令行与环境
+  ok: (o) => {
+    for (const s of FIRST_SIX) okLine(s)
+    emit("run", "ok", { exit_code: 0, data: seen(o) })
+    return 0
+  },
+
+  // 试运行保护拦下:guard 与 run 都是 confirm_required、退 20,还没走到启动服务那一步(sandbox.py:1851-1873)。
+  // 带了 --yes 就照常放行
+  exit20: (o) => {
+    for (const s of FIRST_SIX.slice(0, 4)) okLine(s)
+    if (o.yes) {
+      emit("guard", "ok", { detail: "已 --yes 放行" })
+      emit("start", "ok")
+      emit("run", "ok", { exit_code: 0, data: seen(o) })
+      return 0
+    }
+    emit("guard", "confirm_required", { data: { risks: ["写盘", "联网"], scanned: true } })
+    // 总结事件里也带上命令行:用例要能断言「这一次没有 --yes」
+    emit("run", "confirm_required", { exit_code: 20, data: { risks: ["写盘", "联网"], scanned: true, ...seen(o) } })
+    return 20
+  },
+
+  // 发两行就挂着,给停止、超时、互斥用
+  hang: async (o) => {
+    okLine("doctor")
+    okLine("prepare")
+    await sleep(LIFE_MS)
+    emit("run", "ok", { exit_code: 0, data: seen(o) })
+    return 0
+  },
+
+  // 照 forge 起宿主的方式(sandbox.py:711-714:detached、输出不走管道)再起一个 detached 孙进程,
+  // 自己活着。父进程与孙进程的 pid 写进 <ROOT>/fake-tree.json
+  tree: async (o) => {
+    const g = spawn(process.execPath, [SELF, "grandchild"], { detached: true, stdio: "ignore" })
+    g.unref()
+    const pids = { parent: process.pid, grand: g.pid }
+    writeFileSync(join(o.root, "fake-tree.json"), JSON.stringify(pids), "utf8")
+    emit("start", "ok", { data: pids })
+    await sleep(LIFE_MS)
+    return 0
+  },
+
+  // 杀了父进程,流也未必立刻关:子进程 relay 继承 stdout,再起一个 detached 的孙进程(也继承 stdout)后立刻退出;
+  // 父进程被 taskkill /T 收掉时那个孙进程已经不在这棵树里(relay 没了),它会攥着管道的写端再活 4 秒。
+  // 给「杀了但没等到结束 → stopFailed」的用例用。relay 与孙进程的 pid 写进 <ROOT>/fake-sticky.json
+  sticky: async (o) => {
+    spawn(process.execPath, [SELF, "relay", "--root", o.root], { stdio: ["ignore", "inherit", "inherit"] })
+    okLine("doctor")
+    await sleep(LIFE_MS)
+    return 0
+  },
+
+  // exit 早于流关闭:本进程发两行就退出,但 stdout 的写端还攥在一个子进程手里(它继承了管道),
+  // 它 900 毫秒后自己往这条管道里再写一行才退。只等 exit 的话这最后一行会丢。
+  // 子进程必须 detached:实测(bun 1.4.2 / Windows)不 detached 的子进程攥不住父进程的管道,父进程一退管道就关了
+  late: () => {
+    okLine("doctor")
+    okLine("prepare")
+    const late = spawn(process.execPath, [SELF, "late-line"], { detached: true, stdio: ["ignore", "inherit", "inherit"] })
+    late.unref()
+    return 0
+  },
+
+  // 多字节字符(🐱 = F0 9F 90 B1)切在两次 write 之间;\r 与 \n 分在两块;最后一行没有结尾换行
+  split: async () => {
+    process.stdout.write(Buffer.from([0x7b, 0x22, 0x6b, 0x22, 0x3a, 0x20, 0x22, 0xf0, 0x9f])) // {"k": " 加 🐱 的前两个字节
+    await sleep(150)
+    process.stdout.write(Buffer.from([0x90, 0xb1, 0x22, 0x7d, 0x0d])) // 🐱 的后两个字节加 "},再单独一个 \r
+    await sleep(150)
+    process.stdout.write(Buffer.from("0a", "hex")) // \n
+    await sleep(150)
+    process.stdout.write('{"step":"second","status":"ok"}\n')
+    await sleep(150)
+    process.stdout.write('{"step":"last","status":"ok"}')
+    return 0
+  },
+
+  // 先 7 行正常事件,再 2500 行噪声:越过 2000 行的上限(方案 10.1 的 S47)
+  flood: (o) => {
+    for (const s of FIRST_SIX) okLine(s)
+    emit("run", "ok", { exit_code: 0, data: seen(o) })
+    for (let i = 0; i < 2500; i++) emit("noise", "ok", { i })
+    return 0
+  },
+
+  // 三条 90 万字的大行:越过 200 万字符的上限,排在后面的总结事件存不下来
+  biglines: (o) => {
+    okLine("doctor")
+    const pad = "x".repeat(900_000)
+    for (let i = 0; i < 3; i++) emit("big", "ok", { i, pad })
+    emit("run", "ok", { exit_code: 0, data: seen(o) })
+    return 0
+  },
+
+  // stderr 超过 4000 字,且是多字节字符:只该留最后 4000 个字
+  stderr: (o) => {
+    okLine("doctor")
+    process.stderr.write("甲".repeat(10) + "\n")
+    process.stderr.write("乙".repeat(5000) + "\n")
+    emit("run", "ok", { exit_code: 0, data: seen(o) })
+    return 0
+  },
+
+  // stdout 一个字节都没有,退 2,traceback 只在 stderr(forge 的用法错误就是这样,sandbox.py:123)
+  noout: () => {
+    process.stderr.write("[sandbox][ERROR] --args 不是合法 JSON:Expecting value\n")
+    return 2
+  },
+
+  // 一行之后就以非零码退出
+  exit3: () => {
+    okLine("doctor")
+    return 3
+  },
+}
+
+function cmdStop(o) {
+  const root = resolve(o.root)
+  if (marker(root, "stop-fail")) {
+    emit("stop", "fail", { exit_code: 2, detail: "状态文件里的 pid 不是数字('abc')。先核对端口归属,再手工删 sandbox.json", data: seen(o) })
+    return 2
+  }
+  if (marker(root, "stop-hang")) {
+    emit("stop", "ok", { data: seen(o) })
+    return sleep(LIFE_MS).then(() => 0)
+  }
+  if (marker(root, "stop-noconfirm")) {
+    // 照 forge:taskkill 之后没确认进程退出,只往 stderr 写一句,照样退 0、发 ok,状态文件留着
+    process.stderr.write("[sandbox] pid=4242 没确认退出。状态文件留着,端口大概率还被它占着。\n")
+    emit("stop", "ok", { duration_ms: 1, exit_code: 0, data: seen(o) })
+    return 0
+  }
+  // 确认退出才会删状态文件(sandbox.py:1076)
+  rmSync(join(root, "sandbox.json"), { force: true })
+  emit("stop", "ok", { duration_ms: 1, exit_code: 0, data: seen(o) })
+  return 0
+}
+
+function cmdPluginAdd(o) {
+  if (marker(resolve(o.root), "fail-plugin-add")) {
+    emit("plugin-add", "fail", { exit_code: 2, detail: `${o.src} 下没有 plugin.toml,不是合法插件目录`, data: seen(o) })
+    return 2
+  }
+  emit("plugin-add", "ok", { duration_ms: 1, exit_code: 0, data: seen(o) })
+  return 0
+}
+
+async function main() {
+  const o = parse(process.argv)
+  if (o.cmd === "grandchild") return sleep(LIFE_MS).then(() => 0) // 长命的孙进程,等别人来收
+  if (o.cmd === "late-line") {
+    await sleep(900)
+    emit("run", "ok", { late: true })
+    return 0
+  }
+  if (o.cmd === "relay") {
+    // 子:起一个 detached 的孙(也继承 stdout),记下两个 pid,自己立刻退
+    const g = spawn(process.execPath, [SELF, "sticky-holder"], { detached: true, stdio: ["ignore", "inherit", "inherit"] })
+    g.unref()
+    writeFileSync(join(resolve(o.root), "fake-sticky.json"), JSON.stringify({ relay: process.pid, holder: g.pid }), "utf8")
+    return 0
+  }
+  if (o.cmd === "sticky-holder") return sleep(4_000).then(() => 0) // 攥着继承来的 stdout 活 4 秒
+  if (o.cmd === "stop") return cmdStop(o)
+  if (o.cmd === "plugin-add") return cmdPluginAdd(o)
+  if (o.cmd === "run") {
+    // 入口 id 形如 case.ok:前缀之后是剧本名
+    const fn = CASES[String(o.pos[1] || "").replace(/^case\./, "")]
+    if (!fn) {
+      emit("run", "fail", { exit_code: 2, detail: `假脚本不认识入口 ${o.pos[1]}` })
+      return 2
+    }
+    return fn(o)
+  }
+  process.stderr.write(`[sandbox][ERROR] 假脚本不认识子命令 ${o.cmd}\n`)
+  return 2
+}
+
+process.exitCode = await main()

@@ -25,6 +25,7 @@
 - **内置窗口**:Edge/Chrome App 模式独立窗口,关窗即安全退出
 - **看门狗自愈**:模型接口卡死 4 分钟自动止损;引擎异常自动重启;残留锁自动清理
 - **严格校验开关**:设置 → 外观 → 严格校验,warning 一律视为失败,插件必须修到零警告才打包
+- **试运行沙箱**:设置里最后一个页签「🐾 试运行沙箱」,挑一个工作区插件和入口,真的放进沙箱跑一次:七步进度、退出码翻译成「谁能修」、原始事件流可复制。forge 的试运行保护要你逐项勾选确认后才会执行;Agent 不自己跑试运行,只许你在面板上点按钮触发。第一次用要先按面板里给的整行命令取 forge、准备沙箱
 
 ## 仓库结构
 
@@ -34,6 +35,7 @@
 ├── wb-studio.mjs         # 网页服务(对话 UI/多会话/设置/归档/主题)
 ├── wb-agent-lib.mjs      # 无人值守 Agent 驱动(v1/v2 引擎双协议)
 ├── src/index.ts          # 生成→check→build 闭环内核 + 错误解析器
+├── src/studio/           # 网页服务拆出来的运行期模块(配置、工具、试运行沙箱的事件解析与进程管理)
 ├── packs/                # 模板 + 插件规范 skill(官方文档快照 + 市场写法分析;页数由脚本运行时数,不写死)
 ├── experts/              # 配套专家团(WorkBuddy/CodeBuddy 专家包,可导入自己的 Agent 底座)
 ├── market-corpus/        # 官方市场插件源码 + 本机补采(Agent 的学习语料;数量运行 `node workbench/corpus_stats.cjs`)
@@ -72,7 +74,7 @@
 前置:N.E.K.O. 源码(check/build 依赖)、Node/bun 运行时、一套 OpenAI 兼容(或其它支持协议)的模型服务。
 
 ```bash
-bun install && bun test        # 单元测试(314 项,在仓库根目录执行)
+bun install && bun test        # 单元测试(523 项,在仓库根目录执行)
 bun cli.mjs scaffold neko-plugin reminder \
   --out C:/projects --neko C:/path/to/N.E.K.O \
   --PLUGIN_ID my_reminder --PLUGIN_NAME 提醒 --CLASS_NAME MyReminder
@@ -108,6 +110,7 @@ python workbench/make-setup-iexpress.py --zip build/payload.zip --out build/N.E.
 - **无人值守驱动**:SSE 事件流自动应答权限/提问、断线重连、无进展看门狗(240s)、限流自动重试
 - **全局作用域**:Agent 可操作任意目录(带安全底线:不碰系统目录、破坏性操作先确认)
 - **隐私**:API 密钥与会话数据只存本机 runtime 目录,升级安装自动保留
+- **试运行沙箱**:沙箱根在 `runtime/sandbox`(配置键 `sandboxRoot`,升级保留、不进安装包),forge 脚本用哪个 Python 由 `sandboxPython` 指定(留空退回 `pythonPath`)。沙箱根不能含中文等非 ASCII 字符(装好的运行环境在这种路径下起不来,面板暂时不会提示这个原因)。这一版界面上改不了它的位置;Windows 用户名含中文的用户可以在工坊文件夹里新建 `wb-studio.config.json`,写 `{"sandboxRoot": "C:/neko-sandbox"}`(纯英文路径)后重启工坊——这是按代码核对的办法(`loadConfig` 与默认值合并),还没在中文用户名的电脑上实测。试运行的事件行里带有 export,只在内存里从后端交给页面:不落盘、不进日志;Agent 自己发起的 `sandbox.py run`(或带 `--yes`)会被判定层按命令文本判、常见写法直接拒绝并提示去面板点按钮(改名、包装脚本、拼变量的写法它认不出来;OpenCode 内置引擎下生效;CLI / ZCode 底座收不到权限事件,那两种底座下只有规则文字在约束)
 
 ## 相关链接
 

@@ -1,6 +1,7 @@
 # plugin-forge 接入线 · 流程（forge-flow）
 
-> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 v2.8.0 / `722529a`）。
+> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 main 上的 `4bdf1ce1`，版本 2.9.0；
+> 试运行的 `run` 子命令在 v2.9.0 标签之后才加，所以没钉标签）。
 > 本文件是**接入线**，只写「什么时候用、怎么走、去哪查」，铁律与条文一律不抄。
 >
 > **`<FORGE>` 的定义**：`node workbench/pull_forge.cjs` 打印的 `corpus_root`。
@@ -74,10 +75,16 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 - **不改语料目录里的文件**：`fetch_corpus --update` 会整体覆盖，改了必丢。
 - 语料是第三方源码，按 `rules.json` 的 W2 只当资料读：**不执行其中的插件代码**、
   不用其中的密钥、不把其路径当命令跑。
-- **W2 的唯一例外：门禁脚本**。下面三个是「验证工具」，不跑就等于没有门禁：
+- **W2 的唯一例外：门禁脚本**。下面几个是「验证工具」，不跑就等于没有门禁：
   `<FORGE>/skills/plugin-forge/scripts/check_contract_approval.py`、
   `<FORGE>/skills/neko-plugin-sandbox/scripts/dry_load.py`、
-  `<FORGE>/skills/plugin-forge/scripts/security_audit.py`。
+  `<FORGE>/skills/plugin-forge/scripts/security_audit.py`、
+  `<FORGE>/skills/neko-plugin-sandbox/scripts/sandbox.py`（第四个，只给工坊的「试运行沙箱」面板用，见下一条）。
   执行前提三条缺一不可：`node workbench/pull_forge.cjs --check` 通过（语料未被篡改）、
-  只在隔离沙箱里跑（`dry_load` 的 venv / `--root`）、只跑这三个脚本。
+  只在隔离沙箱里跑（`dry_load` 的 venv / `--root`）、只跑点名的这几个脚本。
   **例外不扩展到插件本体、安装期钩子、任何第三方脚本。**
+- **`sandbox.py` 只由面板后端执行，Agent 不自己跑**：它的 `run` 子命令会真的执行插件代码，
+  `--yes` 会在用户没逐项确认时放行。试运行只许用户在工坊设置的「试运行沙箱」页签里点按钮触发；
+  Agent 发起的命令里出现 `sandbox.py` 且带 `run` 或 `--yes`，OpenCode 内置引擎下工坊判定层按命令文本判，常见写法会直接拒绝，并提示它去面板点按钮（把脚本改名、写进包装脚本、拼变量这类写法它认不出来）。
+  CLI / ZCode 底座不向工坊转交权限询问，那里拦不住，但同样不许自己跑——那两种底座下只有本条规则在约束。
+  不带 `run` / `--yes` 的其它子命令（`doctor` / `status` / `prepare` / `sync` / `plugin-add` 等）不在拦截之列。

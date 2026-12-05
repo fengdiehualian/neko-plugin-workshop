@@ -151,7 +151,7 @@ def main():
                 print(f"  \u2717 {b}")
             rc = 1
         else:
-            print("[panel] 六个页签面板均为 setpanel 直接子级")
+            print("[panel] 各页签面板均为 setpanel 直接子级")
 
     js_all = "\n".join(all_js)
     unknown, n_exact, n_prefix, n_calls = check_routes(src_all, js_all)

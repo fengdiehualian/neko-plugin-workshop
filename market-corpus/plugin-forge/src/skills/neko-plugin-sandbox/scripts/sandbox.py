@@ -106,11 +106,22 @@ def toml_section_flag(text: str, section: str, key: str) -> bool | None:
 
 
 # ---------------------------------------------------------------- helpers
+# --json 时 stdout 只能有事件行：人读日志（环境变量清理、WARN 之类）改走 stderr，
+# 否则前端按行解析 JSON 会在第一行就崩。
+_JSON_MODE = {"on": False}
+
+
 def log(msg: str) -> None:
-    print(f"[sandbox] {msg}", flush=True)
+    print(f"[sandbox] {msg}", flush=True, file=sys.stderr if _JSON_MODE["on"] else sys.stdout)
+
+
+# die() 抛的是 SystemExit(码)，消息只落在 stderr。--json 模式下事件行要带原因，
+# 所以从这条侧信道取最后一条；它只在同一进程内有效，不写盘、不跨调用。
+_LAST_ERROR = {"msg": ""}
 
 
 def die(msg: str, code: int = 2):
+    _LAST_ERROR["msg"] = msg
     print(f"[sandbox][ERROR] {msg}", file=sys.stderr, flush=True)
     raise SystemExit(code)
 
@@ -162,6 +173,41 @@ def http_get(port: int, path: str, timeout: float = 5.0):
         return e.code, e.read().decode("utf-8", "replace")[:400]
     except Exception as e:  # noqa: BLE001
         return None, f"{type(e).__name__}: {e}"
+
+
+def http_json(port: int, method: str, path: str, payload=None, timeout: float = 10.0):
+    """向 127.0.0.1 上的沙箱宿主发一条 JSON 请求，返回 (状态码, 解析后的体)。
+
+    与 http_get 一样显式绕过代理：本机代理会把 127.0.0.1 也当外网转发。
+    状态码为 None 表示没连上（连接被拒 / 超时），此时第二项是异常摘要。
+
+    刻意**不**发 Origin / Referer / Sec-Fetch-*：宿主的
+    `require_plugin_page_mutation_access` 对「无 Origin 的本机调用」走兼容通路，
+    带了 Origin 反而要 CSRF token（见 profile-neko.md §7）。
+    """
+    url = f"http://127.0.0.1:{int(port)}{path}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)  # forge-declared: SEC-4 理由=向本机 127.0.0.1 沙箱宿主发 /runs 请求 出处=AUDIT.md#sec-declared 复审=2026-12-15
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:  # forge-declared: SEC-4 理由=向本机 127.0.0.1 沙箱宿主发 /runs 请求 出处=AUDIT.md#sec-declared 复审=2026-12-15
+            raw = r.read().decode("utf-8", "replace")
+            return r.status, _maybe_json(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        return e.code, _maybe_json(raw)
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _maybe_json(text: str):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return text[:400]
 
 
 def venv_python(root: Path) -> Path:
@@ -565,14 +611,19 @@ def env_is_secret(name, value):
     return bool(PEM_PRIV_RE.search(v) or URL_CRED_RE.search(v) or CONN_SECRET_RE.search(v))
 
 
-def _server_env(root, args):
-    """构造隔离后的服务环境。LOCALAPPDATA 才是 Windows 上 N.E.K.O 的数据根。"""
+def _server_env(root, args, *, quiet=False):
+    """构造隔离后的服务环境。LOCALAPPDATA 才是 Windows 上 N.E.K.O 的数据根。
+
+    ``quiet`` 只压掉「删了哪些变量」那一行：run 一次会构造三份环境（预检/扫描/起服务），
+    刷三遍同样的提示只是噪音。真删的动作不变。
+    """
     env = os.environ.copy()
     dropped = [k for k, v in env.items() if env_is_secret(k, v)]
     for k in dropped:
         env.pop(k, None)
-    log("已从沙箱环境删除 %d 个凭据形状变量（%s）" %
-        (len(dropped), ", ".join(sorted(dropped)[:6]) + ("…" if len(dropped) > 6 else "")))
+    if not quiet:
+        log("已从沙箱环境删除 %d 个凭据形状变量（%s）" %
+            (len(dropped), ", ".join(sorted(dropped)[:6]) + ("…" if len(dropped) > 6 else "")))
     env["NEKO_USER_PLUGIN_SERVER_PORT"] = str(args.port_resolved)
     # 兜底：即便有人从外部环境带进 NEKO_PLUGIN_HOSTED_BY_AGENT 也清掉。注意这一条现在已经
     # 不是 autostart 的开关了——上游 http_app.py 的 startup 段只看 build_plugin_server_app(manage_lifecycle=)
@@ -637,6 +688,35 @@ def _wait_health(proc, port, log_file, timeout, fh=None):
     return status
 
 
+def server_workdir(root: Path) -> Path:
+    """宿主进程的工作目录：<ROOT>/runwork/server。
+
+    「跑插件」时 cwd 落在仓库里，插件一句相对路径 `open("x.txt")` 就写进源码树，
+    把 checkout 弄脏（`git status` 里多出文件，下一次 sync 还可能冲突）。
+    宿主自己的路径全靠 `Path(__file__)` 推导（`plugin/user_plugin_server.py` 的 _PROJECT_ROOT），
+    不看 cwd，所以换到临时目录是安全的。
+    """
+    d = root / "runwork" / "server"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _launch_server(root: Path, repo: Path, py: Path, env, out, *, detached: bool):
+    """起宿主进程：`python -I` + 临时 cwd。
+
+    `-I` 是隔离开关：忽略 PYTHONPATH / PYTHONHOME、不加载用户 site-packages（venv 的
+    site-packages 仍在）。standalone 入口在 import 期就把仓库根与 plugin 包根插进
+    sys.path（`user_plugin_server.py` 的 `_prepend_sys_path`），所以 -I 不会把导入弄坏。
+    """
+    flags = 0
+    if detached and os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen([str(py), "-I", str(repo / "plugin" / "user_plugin_server.py")],
+                            cwd=str(server_workdir(root)), env=env,
+                            stdout=out, stderr=subprocess.STDOUT,
+                            creationflags=flags, close_fds=True)
+
+
 def cmd_serve(args):
     """前台运行（供受管后台任务使用，进程随任务生命周期）。"""
     root = Path(args.root).expanduser().resolve()
@@ -655,8 +735,7 @@ def cmd_serve(args):
     fh = open(log_file, "w", encoding="utf-8", errors="replace")
     # 不用 os.execve：Windows 上直接 SIGSEGV。用子进程前台等待，
     # 进程与本任务同生命周期——由受管后台任务托管，TaskStop 会连树一起收。
-    proc = subprocess.Popen([str(py), str(entry)], cwd=str(repo), env=env,
-                            stdout=fh, stderr=subprocess.STDOUT, close_fds=True)
+    proc = _launch_server(root, repo, py, env, fh, detached=False)
     save_state(root, {"pid": proc.pid, "port": args.port_resolved, "root": str(root),
                       "repo": str(repo), "log": str(log_file), "mode": "serve",
                       "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
@@ -685,12 +764,7 @@ def cmd_start(args):
     log_file = root / "logs" / f"server-{time.strftime('%Y%m%d-%H%M%S')}.log"
     log(f"启动插件服务器  port={port}  log={log_file}")
     fh = open(log_file, "w", encoding="utf-8", errors="replace")
-    flags = 0
-    if os.name == "nt":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen([str(py), str(entry)], cwd=str(repo), env=env,
-                            stdout=fh, stderr=subprocess.STDOUT,
-                            creationflags=flags, close_fds=True)
+    proc = _launch_server(root, repo, py, env, fh, detached=True)
     save_state(root, {"pid": proc.pid, "port": port, "root": str(root),
                       "repo": str(repo), "log": str(log_file), "mode": "start",
                       "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
@@ -1091,6 +1165,789 @@ def cmd_status(args):
             print(f"      - {pid:<24} {pst}")
 
 
+# ---------------------------------------------------------------- run（Run Protocol）
+# 契约来源：plugin/server/routes/runs.py（读于 870bc5c，2026-12-02）
+#   POST /runs                {plugin_id, entry_id, args} → {run_id, status, run_token?, expires_at?}
+#   GET  /runs/{run_id}       → RunRecord（status ∈ queued/running/succeeded/failed/canceled/
+#                               timeout/cancel_requested）
+#   GET  /runs/{run_id}/export?after=&limit= → {items: [...], next_after}
+#   POST /runs/{run_id}/cancel {reason}      → RunRecord
+# 鉴权：三条变更路由走 mutation_router（PluginPageMutationGuardedRoute）。无 Origin 的本机调用
+# 走兼容通路，不需要 X-CSRF-Token；带上 Origin 反而要 token。
+RUN_EVENT_SCHEMA = "neko-sandbox/run-event@1"
+RUN_TERMINAL = frozenset({"succeeded", "failed", "canceled", "timeout"})
+RUN_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "canceled",
+                          "timeout", "cancel_requested"})
+# 五类归因，退出码互不相同；前端按码分流，不靠读字符串。
+EXIT_ATTRIBUTION = {
+    "plugin": 10,       # 插件代码缺陷
+    "dependency": 11,   # 依赖缺失
+    "platform": 12,     # 平台限制（宿主拒绝的能力）
+    "sandbox": 13,      # 沙箱或环境配置错
+    "version": 14,      # 宿主接口版本不符
+}
+EXIT_TIMEOUT = 16       # 没跑完就收手（客户端超时后已 cancel，或宿主侧取消）；不是第六类归因
+EXIT_CONFIRM = 20       # 试运行保护要求先确认（还没执行）
+RUN_MARKER = "sandbox-run.json"
+RUN_KEEP_DAYS = 7
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _short(text, n=160):
+    s = str(text or "").replace("\r", " ").replace("\n", " ").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+class _EventLog:
+    """--json 的事件出口：一次一步，一行一个 JSON，不带任何 UI。
+
+    第一条事件与 run 事件带 repro（宿主版本 / 插件版本 / 两边 commit），其余事件省略，
+    免得每行都重复同一段。人读模式下同样一行，前缀 [sandbox]，不打 JSON。
+    """
+
+    def __init__(self, enabled: bool):
+        self.enabled = bool(enabled)
+        self.repro = None
+        self._first = True
+        self.lines = []
+
+    def emit(self, step, status, *, duration_ms=None, http_status=None, attribution=None,
+             exit_code=None, log_path=None, detail=None, data=None, repro=False):
+        carry = self.repro is not None and (repro or self._first or step == "run")
+        if self.enabled:
+            ev = {"schema": RUN_EVENT_SCHEMA, "ts": _utc_now(), "step": step, "status": status}
+            if duration_ms is not None:
+                ev["duration_ms"] = int(duration_ms)
+            if http_status is not None:
+                ev["http_status"] = int(http_status)
+            if attribution:
+                ev["attribution"] = attribution
+            if exit_code is not None:
+                ev["exit_code"] = int(exit_code)
+            if log_path:
+                ev["log_path"] = str(log_path)
+            if detail:
+                ev["detail"] = _short(detail, 500)
+            if data is not None:
+                ev["data"] = data
+            if carry:
+                ev["repro"] = self.repro
+            line = json.dumps(ev, ensure_ascii=False)
+            self.lines.append(line)
+            print(line, flush=True)
+        else:
+            bits = [step, status]
+            if detail:
+                bits.append(_short(detail, 200))
+            if attribution:
+                bits.append(f"归因={attribution}")
+            if exit_code is not None:
+                bits.append(f"exit={exit_code}")
+            if log_path and status in ("ok", "fail"):
+                bits.append(str(log_path))
+            log(" · ".join(bits))
+        self._first = False
+
+
+def _git_short(path: Path):
+    """取某个目录所属仓库的 commit 短哈希；不是 git 仓库或没有 git 就返回 None。"""
+    if not path or not path.is_dir():
+        return None
+    if not (path / ".git").exists() and not _git_toplevel(path):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", str(path), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (r.stdout or "").strip() or None
+
+
+def _git_toplevel(path: Path):
+    try:
+        r = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (r.stdout or "").strip() or None
+
+
+def _read_const(path: Path, name: str):
+    """从源码里读一个字符串常量，不 import 宿主（import 会拉起整条依赖链）。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(rf"(?m)^\s*{re.escape(name)}\s*=\s*[\"']([^\"']+)[\"']", text)
+    return m.group(1) if m else None
+
+
+def collect_repro(repo: Path, plugin_id: str) -> dict:
+    """复现信息：宿主版本 / SDK / commit，插件版本 / commit。
+
+    版本从源码文本里读（`config/application.py: APP_VERSION`、`plugin/sdk/shared/constants.py:
+    SDK_VERSION`、插件的 `plugin.toml: [plugin].version`）。读不到就写 None 并给 reason，
+    不猜一个数字。
+    """
+    plugin_dir = repo / "plugin" / "plugins" / plugin_id
+    plugin_version = None
+    if (plugin_dir / "plugin.toml").is_file():
+        plugin_version = toml_section_value(
+            (plugin_dir / "plugin.toml").read_text(encoding="utf-8", errors="replace"),
+            "plugin", "version")
+    host_commit = _git_short(repo)
+    plugin_commit = _git_short(plugin_dir) if plugin_dir.is_dir() else None
+    return {
+        "host": {
+            "name": "N.E.K.O",
+            "version": _read_const(repo / "config" / "application.py", "APP_VERSION"),
+            "sdk": _read_const(repo / "plugin" / "sdk" / "shared" / "constants.py", "SDK_VERSION"),
+            "commit": host_commit,
+            "repo": str(repo),
+        },
+        "plugin": {
+            "id": plugin_id,
+            "version": plugin_version,
+            "commit": plugin_commit,
+            "dir": str(plugin_dir),
+            # 插件目录与宿主仓库同属一个 checkout 时，两边 commit 相同是事实，不是 bug
+            "same_checkout": bool(host_commit and plugin_commit == host_commit),
+        },
+    }
+
+
+# 入口会真执行插件代码。这三类能力一旦出现在入口代码里，先让人看一眼再放行。
+# 权限 id 来自宿主 plugin/sdk/shared/permissions/catalog.py（读于 870bc5c，2026-12-02）。
+RISKY_CAPS = {
+    "system.fs:write": "写盘",
+    "system.network:connect": "联网",
+    "system.network:listen": "监听端口",
+    "system.process:spawn": "起进程",
+}
+
+
+def guard_risks(report) -> list:
+    """从 capability_analysis 的报告里挑出风险面，返回人类可读的标签（去重保序）。"""
+    if not isinstance(report, dict):
+        return []
+    perms = report.get("permissions")
+    found = set()
+    if isinstance(perms, dict):
+        for pid, item in perms.items():
+            if pid in RISKY_CAPS and isinstance(item, dict):
+                # declared-only 也算：作者自己声明了要用，就该让人看见
+                if item.get("declared") or item.get("findings"):
+                    found.add(RISKY_CAPS[pid])
+    return [RISKY_CAPS[k] for k in RISKY_CAPS if RISKY_CAPS[k] in found]
+
+
+_SCAN_CODE = (
+    "import json,sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from plugin.core.capability_analysis import analyze_capabilities\n"
+    "rep = analyze_capabilities(Path(sys.argv[2]))\n"
+    "print(json.dumps({k: rep.get(k) for k in "
+    "('status','permissions','blind_spot_files','not_analyzed','files_analyzed')},"
+    " ensure_ascii=False))\n"
+)
+
+
+def scan_capabilities(root: Path, repo: Path, py: Path, plugin_dir: Path, timeout: float = 120.0):
+    """用宿主自己的 capability_analysis 扫插件（子进程：python -I + 临时 cwd + 超时强杀）。
+
+    返回 (report 或 None, 失败原因)。导入失败不算「无风险」——调用方要按「扫不了」处理。
+    """
+    env = _server_env(root, argparse.Namespace(port_resolved=1, isolate_home=True,
+                                               plugin_startup_timeout=60.0), quiet=True)
+    try:
+        r = subprocess.run([str(py), "-I", "-c", _SCAN_CODE, str(repo), str(plugin_dir)],
+                           cwd=str(server_workdir(root)), env=env, capture_output=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"能力扫描超过 {timeout:g}s，已强杀"
+    except OSError as e:
+        return None, f"能力扫描起不来：{type(e).__name__}: {e}"
+    out = (r.stdout or b"").decode("utf-8", "replace").strip()
+    if r.returncode != 0 or not out:
+        err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return None, f"能力扫描退出码 {r.returncode}：{(err[-1] if err else '无输出')}"
+    try:
+        return json.loads(out.splitlines()[-1]), None
+    except (ValueError, IndexError):
+        return None, "能力扫描的输出不是 JSON"
+
+
+def classify_run_failure(record, *, log_tail: str = "") -> tuple:
+    """把一次没成功的 run 归到五类之一，返回 (归因, 原因标签)。
+
+    只认宿主真实返回的 error.code / message，以及服务日志末段；认不出来时归「插件代码缺陷」
+    ——那是最常见的一类，且不会被误表扬成「环境问题」。
+    """
+    rec = record if isinstance(record, dict) else {}
+    err = rec.get("error") if isinstance(rec.get("error"), dict) else {}
+    code = str(err.get("code") or "").upper()
+    msg = str(err.get("message") or "")
+    status = str(rec.get("status") or "")
+    if status == "canceled" or code in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+        return "plugin", "canceled"
+    if code in {"TIMEOUT", "DEADLINE_EXCEEDED", "OPERATION_TIMEOUT"}:
+        return "plugin", "host_timeout"
+    if code == "DEPENDENCY_MISSING" or "ModuleNotFoundError" in msg or "ModuleNotFoundError" in log_tail:
+        return "dependency", code or "import_error"
+    if code in {"PLUGIN_PERMISSION_DENIED", "NOT_IMPLEMENTED", "FORBIDDEN"}:
+        return "platform", code
+    if code in {"PLUGIN_NOT_RUNNING", "PLUGIN_CRASHED", "NOT_READY"}:
+        return "sandbox", code
+    if code in {"PLUGIN_NOT_FOUND", "NOT_FOUND", "VALIDATION_ERROR", "INVALID_RESPONSE"}:
+        return "plugin", code
+    return "plugin", code or "plugin_error"
+
+
+def _err_brief(body, n=200) -> str:
+    if isinstance(body, dict):
+        detail = body.get("detail") or body.get("error") or body.get("message")
+        if isinstance(detail, dict):
+            detail = detail.get("detail") or detail.get("message") or detail
+        return _short(f"{body.get('error_code') or ''} {detail or body}".strip(), n)
+    return _short(body, n)
+
+
+def export_summary(items, limit: int = 8) -> dict:
+    """给前端看的 export 摘要：条数、标签、以及 trigger_response 的正文（截断）。"""
+    rows = []
+    result = None
+    for it in (items or [])[:limit]:
+        if not isinstance(it, dict):
+            continue
+        row = {k: it.get(k) for k in ("export_item_id", "type", "category", "label")}
+        payload = it.get("json") if isinstance(it.get("json"), dict) else None
+        if payload is not None:
+            row["json_keys"] = sorted(payload.keys())[:12]
+            if it.get("label") == "trigger_response" or result is None:
+                result = payload
+        if it.get("text"):
+            row["text_len"] = len(it["text"])
+        rows.append(row)
+    summary = {"count": len(items or []), "items": rows}
+    if result is not None:
+        raw = json.dumps(result, ensure_ascii=False)
+        summary["result"] = result if len(raw) <= 2000 else {"truncated": True, "preview": raw[:2000]}
+        summary["result_truncated"] = len(raw) > 2000
+    return summary
+
+
+def _run_result(exit_code, attribution, reason, http_seen, *, record=None, items=None,
+                detail="", canceled=False):
+    return {"exit": int(exit_code), "attribution": attribution, "reason": reason,
+            "http": dict(http_seen), "record": record or {}, "items": items or [],
+            "detail": detail, "canceled": bool(canceled)}
+
+
+def run_over_http(*, port: int, plugin_id: str, entry: str, run_args=None, timeout: float = 60.0,
+                  poll: float = 0.5, now=time.monotonic, sleep=time.sleep, http=http_json,
+                  cancel_wait: float = 5.0):
+    """POST /runs → 轮询 GET /runs/{id} → GET /runs/{id}/export；超时就 cancel 再收手。
+
+    返回 dict（exit / attribution / reason / http / record / items / detail / canceled）。
+    只打 127.0.0.1（http 默认就是本地回环）。每一步的 HTTP 状态都留在 http 里，
+    事件行要原样带给前端。
+    """
+    http_seen = {}
+    t0 = now()
+    status, body = http(port, "POST", "/runs",
+                        {"plugin_id": plugin_id, "entry_id": entry,
+                         "args": dict(run_args or {})},
+                        timeout=max(5.0, min(30.0, float(timeout))))
+    http_seen["create"] = status
+    if status is None:
+        return _run_result(EXIT_ATTRIBUTION["sandbox"], "sandbox", "host_unreachable",
+                           http_seen, detail=f"连不上宿主：{body}")
+    if status in (401, 403):
+        # 403 是 CSRF/origin 拒绝。本脚本不发 Origin，走到这里说明宿主策略被改过，
+        # 或者中间有代理塞了头——归环境配置错，不归插件。
+        return _run_result(EXIT_ATTRIBUTION["sandbox"], "sandbox", "auth", http_seen,
+                           detail=f"HTTP {status}：{_err_brief(body)}")
+    if status in (404, 405):
+        return _run_result(EXIT_ATTRIBUTION["version"], "version", "runs_route_missing",
+                           http_seen, detail=f"HTTP {status}：POST /runs 不存在或不允许")
+    if status == 422:
+        return _run_result(EXIT_ATTRIBUTION["version"], "version", "schema_mismatch",
+                           http_seen, detail=f"HTTP 422：请求体与宿主字段对不上（{_err_brief(body)}）")
+    if status != 200:
+        return _run_result(EXIT_ATTRIBUTION["sandbox"], "sandbox", f"create_http_{status}",
+                           http_seen, detail=f"HTTP {status}：{_err_brief(body)}")
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    if not run_id:
+        return _run_result(EXIT_ATTRIBUTION["version"], "version", "run_id_missing",
+                           http_seen, detail=f"创建 run 的返回里没有 run_id：{_short(body)}")
+
+    deadline = t0 + float(timeout)
+    record = {}
+    errors = 0
+    while True:
+        st, rec = http(port, "GET", f"/runs/{run_id}",
+                       timeout=max(2.0, min(10.0, float(timeout))))
+        http_seen["get"] = st
+        if st == 404:
+            return _run_result(EXIT_ATTRIBUTION["version"], "version", "run_route_missing",
+                               http_seen, record=record,
+                               detail="run 刚创建就查不到；GET /runs/{run_id} 路由或字段与预期不符")
+        if st == 200 and isinstance(rec, dict):
+            errors = 0
+            record = rec
+            state = str(rec.get("status") or "")
+            if state not in RUN_STATUSES:
+                return _run_result(EXIT_ATTRIBUTION["version"], "version", "unknown_status",
+                                   http_seen, record=record,
+                                   detail=f"未识别的 run 状态：{_short(state)}")
+            if state in RUN_TERMINAL:
+                break
+        elif st is not None and st >= 500:
+            errors += 1
+            if errors >= 3:
+                return _run_result(EXIT_ATTRIBUTION["sandbox"], "sandbox", f"get_http_{st}",
+                                   http_seen, record=record,
+                                   detail=f"连查 3 次都是 HTTP {st}：{_err_brief(rec)}")
+        if now() >= deadline:
+            return _cancel_after_timeout(port, run_id, timeout, http, http_seen, record,
+                                         now=now, sleep=sleep, cancel_wait=cancel_wait)
+        sleep(poll)
+
+    item_status, items_body = http(port, "GET", f"/runs/{run_id}/export?limit=200",
+                                   timeout=max(5.0, min(30.0, float(timeout))))
+    http_seen["export"] = item_status
+    items = items_body.get("items") if isinstance(items_body, dict) else None
+    if item_status in (404, 405):
+        return _run_result(EXIT_ATTRIBUTION["version"], "version", "export_route_missing",
+                           http_seen, record=record,
+                           detail=f"HTTP {item_status}：GET /runs/{{id}}/export 不存在或不允许")
+    if item_status != 200 or not isinstance(items, list):
+        return _run_result(EXIT_ATTRIBUTION["sandbox"], "sandbox",
+                           f"export_http_{item_status}", http_seen, record=record,
+                           detail=f"取 export 失败：{_err_brief(items_body)}")
+
+    state = str(record.get("status") or "")
+    if state == "succeeded":
+        return _run_result(0, None, "succeeded", http_seen, record=record, items=items)
+    if state in ("canceled", "timeout"):
+        # 宿主侧取消/超时：不是我们掐的，也不算插件代码错。16 只表示「没跑完」。
+        attribution, reason = classify_run_failure(record)
+        return _run_result(EXIT_TIMEOUT, attribution, reason, http_seen, record=record,
+                           items=items, canceled=(state == "canceled"),
+                           detail=f"run 状态 {state}：{_err_brief(record.get('error'))}")
+    attribution, reason = classify_run_failure(record, log_tail="")
+    return _run_result(EXIT_ATTRIBUTION[attribution], attribution, reason, http_seen,
+                       record=record, items=items,
+                       detail=f"run 状态 {state}：{_err_brief(record.get('error'))}")
+
+
+def _cancel_after_timeout(port, run_id, timeout, http, http_seen, record, *, now, sleep,
+                          cancel_wait=5.0):
+    """客户端超时：POST cancel，再给宿主 5s 收尾，然后退出（不再等它）。"""
+    st, body = http(port, "POST", f"/runs/{run_id}/cancel",
+                    {"reason": f"sandbox run --timeout {timeout:g}s"},
+                    timeout=max(5.0, min(30.0, float(timeout))))
+    http_seen["cancel"] = st
+    if st in (404, 405):
+        return _run_result(EXIT_ATTRIBUTION["version"], "version", "cancel_route_missing",
+                           http_seen, record=record, canceled=True,
+                           detail=f"HTTP {st}：POST /runs/{{id}}/cancel 不存在或不允许")
+    final = record
+    deadline = now() + float(cancel_wait)
+    while now() < deadline:
+        s2, b2 = http(port, "GET", f"/runs/{run_id}", timeout=5.0)
+        http_seen["get"] = s2
+        if s2 == 200 and isinstance(b2, dict) and str(b2.get("status")) in RUN_TERMINAL:
+            final = b2
+            break
+        sleep(0.2)
+    return _run_result(EXIT_TIMEOUT, "plugin", "client_timeout", http_seen, record=final,
+                       canceled=True,
+                       detail=f"{timeout:g}s 内未到终态，已请求取消（HTTP {st}）")
+
+
+def write_run_artifacts(root: Path, run_id: str, payload: dict) -> Path:
+    """一次 run 一个目录：<ROOT>/runs/<run_id>/，放 meta / record / export。
+
+    落在这里而不是工坊目录：沙箱根可以整个删掉，产物不该混进别人的工作区。
+    目录里写一个 marker，清理时只认带 marker 的一级子目录。
+    """
+    base = root / "runs"
+    base.mkdir(parents=True, exist_ok=True)
+    d = base / run_id
+    d.mkdir(parents=True, exist_ok=True)
+    marker = d / RUN_MARKER
+    if not marker.is_file():
+        marker.write_text(json.dumps({"schema": RUN_EVENT_SCHEMA,
+                                      "created_at": time.time(),
+                                      "keep": False}, ensure_ascii=False), encoding="utf-8")
+    (d / "meta.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+    if isinstance(payload.get("record"), dict):
+        (d / "record.json").write_text(json.dumps(payload["record"], ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+    if isinstance(payload.get("items"), list):
+        (d / "export.json").write_text(json.dumps(payload["items"], ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+    return d
+
+
+def cleanup_run_dirs(root: Path, keep_days: float = RUN_KEEP_DAYS, *, keep: str | None = None,
+                     now: float | None = None) -> list:
+    """删掉 <ROOT>/runs 下超过保留期、且带 marker 的一级子目录。
+
+    三条防线，缺一不可：只看一级子目录、只删带 marker 的、路径必须仍在该 base 之下。
+    清理永远不碰 `runs` 之外的东西；`--keep` 指定的这次 run 不动。
+    """
+    base = root / "runs"
+    removed = []
+    if not base.is_dir():
+        return removed
+    cur = time.time() if now is None else float(now)
+    cutoff = cur - max(0.0, float(keep_days)) * 86400
+    base_res = base.resolve()
+    for child in sorted(base.iterdir()):
+        if not child.is_dir() or child.name == keep:
+            continue
+        try:
+            if child.resolve().parent != base_res:
+                continue
+            marker = child / RUN_MARKER
+            if not marker.is_file():
+                continue
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            if meta.get("keep"):
+                continue
+            created = float(meta.get("created_at") or child.stat().st_mtime)
+        except (OSError, ValueError, TypeError):
+            continue
+        if created >= cutoff:
+            continue
+        try:
+            shutil.rmtree(child)
+            removed.append(child.name)
+        except OSError as e:
+            log(f"[WARN] 清理 {child.name} 失败：{type(e).__name__}: {e}")
+    return removed
+
+
+def _health(port: int, timeout: float = 3.0):
+    code, body = http_get(port, "/health", timeout=timeout)
+    return code
+
+
+def _ensure_server(root: Path, repo: Path, py: Path, *, port: int, timeout: float,
+                   plugin_startup_timeout: float, isolate_home: bool = True):
+    """复用已经在跑的服务，没有就起一个。返回 (port, log_path, 是否新起)。"""
+    st = None
+    state_file = root / STATE_FILE
+    if state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            st = None
+    if st and st.get("port") and _health(int(st["port"])) == 200:
+        return int(st["port"]), st.get("log"), False
+
+    # 上一次的服务可能已经崩了，端口也许被别人占了；先挑一个空的，别硬顶。
+    want_port = pick_port("127.0.0.1", port)
+    args = argparse.Namespace(port_resolved=want_port, isolate_home=isolate_home,
+                              plugin_startup_timeout=plugin_startup_timeout)
+    env = _server_env(root, args)
+    log_file = root / "logs" / f"server-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log_file, "w", encoding="utf-8", errors="replace")
+    proc = _launch_server(root, repo, py, env, fh, detached=True)
+    save_state(root, {"pid": proc.pid, "port": want_port, "root": str(root), "repo": str(repo),
+                      "log": str(log_file), "mode": "start",
+                      "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    status = _wait_health_soft(proc, want_port, log_file, timeout)
+    fh.close()
+    if status != 200:
+        # 起不来就收掉，别留一个占着端口的半死进程；状态文件也删掉，
+        # 否则下一次 stop/status 会拿一个已经没用的 pid 说事。
+        try:
+            if os.name == "nt":
+                subprocess.call(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+        try:
+            (root / STATE_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None, str(log_file), True
+    return want_port, str(log_file), True
+
+
+def _wait_health_soft(proc, port, log_file, timeout):
+    """等 /health，但不在没起来时直接 die —— run 要把失败归因写进事件。
+
+    进程已经退出时立刻返回：早先只在循环开头查一次 poll()，而连接被拒的那次
+    http_get 要等到超时，于是「宿主秒退」也要白等两三秒才归因。
+    """
+    deadline = time.time() + timeout
+    status = None
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return None
+        status, _ = http_get(port, "/health", timeout=1.5)
+        if status == 200:
+            return 200
+        if proc is not None and proc.poll() is not None:
+            return None
+        time.sleep(0.5)
+    return status
+
+
+def _log_tail(path, n=40) -> str:
+    if not path:
+        return ""
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
+def _plugin_state(port: int, plugin_id: str):
+    """查 /plugin/status（dict）与 /plugins（list）两处，返回插件状态字符串或 None。"""
+    for path in ("/plugin/status", "/plugins"):
+        code, body = http_get(port, path, timeout=5)
+        if code != 200:
+            continue
+        for pid, state in _plugin_rows(body):
+            if pid == plugin_id:
+                return state
+    return None
+
+
+def cmd_run(args):
+    """真调一次入口：dry_load → 能力扫描 → 起宿主 → POST /runs → 轮询 → export。
+
+    默认开启「试运行保护」：入口代码涉及写盘 / 联网 / 起进程时，先只报告不动手
+    （exit 20），前端亮红字确认后带 --yes 再来。它防手滑，防不了故意绕过——
+    所以对外只说「试运行保护」，不说「安全」。
+    """
+    root = Path(args.root).expanduser().resolve()
+    repo = repo_dir(root)
+    py = Path(args.python).expanduser() if args.python else venv_python(root)
+    if not py.is_file():
+        py = Path(sys.executable)
+    _JSON_MODE["on"] = bool(getattr(args, "json", False))
+    ev = _EventLog(_JSON_MODE["on"])
+    ev.repro = collect_repro(repo, args.plugin)
+    t_all = time.monotonic()
+
+    def step(name, fn, *, attribution="sandbox", detail=""):
+        """跑一步、发一条事件；die() 的退出码照原样往上抛，事件里带归因。
+
+        不吞 SystemExit：每一步的退出码就是整条命令的退出码，前端只看最后一条 run 事件。
+        """
+        _LAST_ERROR["msg"] = ""
+        t0 = time.monotonic()
+        try:
+            out = fn()
+        except SystemExit as e:
+            code = int(e.code or 0)
+            who = attribution
+            ev.emit(name, "fail", duration_ms=(time.monotonic() - t0) * 1000,
+                    attribution=who, exit_code=code,
+                    detail=_LAST_ERROR["msg"] or detail)
+            raise
+        ev.emit(name, "ok", duration_ms=(time.monotonic() - t0) * 1000,
+                attribution=None, detail=detail, data=out if isinstance(out, dict) else None)
+        return out
+
+    # 1) doctor —— 环境不全就别谈「插件跑不起来」
+    def _doctor():
+        checks = {}
+        checks["python"] = sys.version.split()[0]
+        checks["python_ok"] = sys.version_info >= (3, 10)
+        checks["git"] = shutil.which("git")
+        checks["uv"] = shutil.which("uv")
+        checks["interpreter"] = str(py)
+        checks["venv"] = py != Path(sys.executable)
+        checks["repo"] = str(repo)
+        checks["repo_ok"] = (repo / "plugin" / "user_plugin_server.py").is_file()
+        return checks
+
+    doctor = step("doctor", _doctor)
+    if not doctor.get("repo_ok"):
+        ev.emit("run", "fail", attribution="sandbox", exit_code=EXIT_ATTRIBUTION["sandbox"],
+                detail=f"{repo} 下没有 plugin/user_plugin_server.py，先 prepare",
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_ATTRIBUTION["sandbox"]
+
+    plugin_dir = repo / "plugin" / "plugins" / args.plugin
+
+    # 2) prepare —— 本次 run 的目录与插件在位
+    def _prepare():
+        (root / "runs").mkdir(parents=True, exist_ok=True)
+        server_workdir(root)
+        if not (plugin_dir / "plugin.toml").is_file():
+            die(f"{plugin_dir} 不在位或没有 plugin.toml，先 plugin-add --src <插件目录>", 13)
+        return {"plugin_dir": str(plugin_dir), "runs_dir": str(root / "runs")}
+
+    try:
+        step("prepare", _prepare)
+    except SystemExit as e:
+        ev.emit("run", "fail", attribution="sandbox", exit_code=int(e.code or 13),
+                detail=_LAST_ERROR["msg"], duration_ms=(time.monotonic() - t_all) * 1000)
+        return int(e.code or 13)
+
+    # 3) install —— 宿主依赖是否真的装进了这个解释器
+    def _install():
+        r = subprocess.run([str(py), "-I", "-c", "import fastapi, uvicorn"],
+                           cwd=str(server_workdir(root)), capture_output=True, timeout=120,
+                           env=_server_env(root, argparse.Namespace(
+                               port_resolved=1, isolate_home=True,
+                               plugin_startup_timeout=60.0), quiet=True))
+        if r.returncode != 0:
+            tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            die(f"{py} 里 import fastapi/uvicorn 失败：{tail[-1] if tail else r.returncode}；"
+                f"先跑 install", 11)
+        return {"interpreter": str(py)}
+
+    try:
+        step("install", _install, attribution="dependency")
+    except SystemExit as e:
+        ev.emit("run", "fail", attribution="dependency", exit_code=int(e.code or 11),
+                detail=_LAST_ERROR["msg"], duration_ms=(time.monotonic() - t_all) * 1000)
+        return int(e.code or 11)
+
+    # 4) dry_load —— 装载不起来就没有「调入口」这回事
+    dry_script = Path(__file__).resolve().parent / "dry_load.py"
+
+    def _dry():
+        if not dry_script.is_file():
+            die(f"找不到 {dry_script}", 13)
+        r = subprocess.run([sys.executable, str(dry_script), str(plugin_dir), "--root", str(root)],
+                           capture_output=True, timeout=300)
+        out = (r.stdout or b"").decode("utf-8", "replace")
+        mode = next((ln for ln in out.splitlines() if "模式" in ln), "")
+        if r.returncode == 0:
+            return {"mode": _short(mode, 120)}
+        dep = "ModuleNotFoundError" in out or "No module named" in out
+        tail = " | ".join(out.strip().splitlines()[-6:])
+        die("干装载失败：" + _short(tail, 400), EXIT_ATTRIBUTION["dependency" if dep else "plugin"])
+
+    try:
+        step("dry_load", _dry)
+    except SystemExit as e:
+        code = int(e.code or EXIT_ATTRIBUTION["plugin"])
+        who = "dependency" if code == EXIT_ATTRIBUTION["dependency"] else "plugin"
+        ev.emit("run", "fail", attribution=who, exit_code=code, detail=_LAST_ERROR["msg"],
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return code
+
+    # 5) 能力扫描 —— 写盘 / 联网 / 起进程先亮红字
+    report, scan_err = scan_capabilities(root, repo, py, plugin_dir)
+    risks = guard_risks(report)
+    if scan_err or report is None:
+        ev.emit("guard", "warn", attribution="sandbox",
+                detail=f"能力扫描没跑成：{scan_err}。按「扫不了」处理，需 --yes 才执行")
+        if not args.yes:
+            ev.emit("run", "confirm_required", attribution="sandbox", exit_code=EXIT_CONFIRM,
+                    detail="试运行保护：能力扫描不可用，先确认再执行",
+                    data={"risks": [], "scanned": False},
+                    duration_ms=(time.monotonic() - t_all) * 1000)
+            return EXIT_CONFIRM
+        ev.emit("guard", "skip", detail="已用 --yes 跳过确认")
+    elif risks and not args.yes:
+        ev.emit("guard", "confirm_required", detail="入口涉及：" + "、".join(risks),
+                data={"risks": risks, "scanned": True})
+        ev.emit("run", "confirm_required", attribution=None, exit_code=EXIT_CONFIRM,
+                detail="试运行保护：入口涉及 " + "、".join(risks) + "，确认后带 --yes 重跑",
+                data={"risks": risks, "scanned": True},
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_CONFIRM
+    else:
+        ev.emit("guard", "ok", data={"risks": risks, "scanned": True},
+                detail=("入口涉及：" + "、".join(risks) + "（已 --yes 放行）") if risks else "未发现写盘/联网/起进程")
+
+    # 6) start —— 复用已在跑的服务，没有就起一个
+    t_start = time.monotonic()
+    port, log_path, fresh = _ensure_server(
+        root, repo, py, port=args.port, timeout=args.start_timeout,
+        plugin_startup_timeout=args.plugin_startup_timeout,
+        isolate_home=not args.no_isolate_home)
+    if port is None:
+        tail = _log_tail(log_path)
+        attribution = "dependency" if ("ModuleNotFoundError" in tail or "No module named" in tail) else "sandbox"
+        ev.emit("start", "fail", duration_ms=(time.monotonic() - t_start) * 1000,
+                attribution=attribution,
+                exit_code=EXIT_ATTRIBUTION[attribution], log_path=log_path,
+                detail="宿主没起来：" + _short(tail.splitlines()[-1] if tail else "无日志", 200))
+        ev.emit("run", "fail", attribution=attribution, exit_code=EXIT_ATTRIBUTION[attribution],
+                log_path=log_path, duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_ATTRIBUTION[attribution]
+    state = _plugin_state(port, args.plugin)
+    ev.emit("start", "ok", duration_ms=(time.monotonic() - t_start) * 1000,
+            http_status=200, log_path=log_path,
+            detail=f"port={port} {'新起' if fresh else '复用'} · 插件状态={state or '未列出'}")
+    if state is None or str(state).lower() in {"failed", "error", "stopped", "not_loaded"}:
+        tail = _log_tail(log_path)
+        attribution = "dependency" if ("ModuleNotFoundError" in tail or "No module named" in tail) else "plugin"
+        ev.emit("run", "fail", attribution=attribution, exit_code=EXIT_ATTRIBUTION[attribution],
+                log_path=log_path, http_status=200,
+                detail=f"插件 {args.plugin} 在宿主里的状态是 {state or '未列出'}，入口调不通。"
+                       f"先看 /plugin/status 与日志（坑 #6/#7）",
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_ATTRIBUTION[attribution]
+
+    # 7) run —— 真调
+    t0 = time.monotonic()
+    out = run_over_http(port=port, plugin_id=args.plugin, entry=args.entry,
+                        run_args=args.args_parsed, timeout=args.timeout)
+    dur = (time.monotonic() - t0) * 1000
+    tail = _log_tail(log_path)
+    # 宿主返回的 error.code 有时只说 PLUGIN_ERROR，真正的 ModuleNotFoundError 只在日志里。
+    # 只看「插件代码缺陷」这一类要不要改判，别的归因（版本/鉴权/环境）不动。
+    if out["exit"] not in (0, EXIT_TIMEOUT) and out.get("attribution") == "plugin":
+        who, why = classify_run_failure(out.get("record"), log_tail=tail)
+        if who != "plugin":
+            out["attribution"] = who
+            out["exit"] = EXIT_ATTRIBUTION[who]
+            out["reason"] = why
+    summary = export_summary(out.get("items"))
+    run_id = (out.get("record") or {}).get("run_id") or f"no-run-{int(time.time())}"
+    art = write_run_artifacts(root, str(run_id), {
+        "schema": RUN_EVENT_SCHEMA, "created_at": _utc_now(),
+        "request": {"plugin_id": args.plugin, "entry_id": args.entry,
+                    "args": args.args_parsed, "timeout": args.timeout},
+        "repro": ev.repro, "http": out.get("http"), "record": out.get("record"),
+        "items": out.get("items"), "exit": out["exit"], "reason": out.get("reason"),
+        "attribution": out.get("attribution"), "detail": out.get("detail"),
+    })
+    if args.keep:
+        try:
+            (art / RUN_MARKER).write_text(json.dumps(
+                {"schema": RUN_EVENT_SCHEMA, "created_at": time.time(), "keep": True},
+                ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        removed = cleanup_run_dirs(root, args.keep_days, keep=str(run_id))
+        if removed:
+            log(f"清理了 {len(removed)} 个超过 {args.keep_days:g} 天的 run 目录")
+    ev.emit("run", "ok" if out["exit"] == 0 else "fail",
+            duration_ms=dur, http_status=out["http"].get("export") or out["http"].get("create"),
+            attribution=out.get("attribution"), exit_code=out["exit"], log_path=log_path,
+            detail=out.get("detail") or out.get("reason"),
+            data={"run_id": run_id, "status": (out.get("record") or {}).get("status"),
+                  "reason": out.get("reason"), "http": out["http"], "export": summary,
+                  "artifact_dir": str(art), "canceled": out.get("canceled", False),
+                  "risks": risks})
+    return out["exit"]
+
+
 # ---------------------------------------------------------------- main
 def _symlink_cases(bad):
     """检查 classify_plugin_path 对四种安装形态的判断，返回实际跑掉的用例数。
@@ -1276,6 +2133,255 @@ def _junction_cases(bad):
         print("  SKIP: junction 用例没跑成（%s）" % type(e).__name__)
     finally:
         shutil.rmtree(td, ignore_errors=True)
+    return n
+
+
+def _mock_runs_host(plan):
+    """起一个只回放脚本的 loopback HTTP 服务，演宿主的 /runs 面（不 import 宿主）。
+
+    plan: {(method, path): [(status, body), ...]}，按调用顺序取，取完重复最后一条。
+    返回 (server, calls)；端口由系统分配（bind 0），不会和真实宿主撞。
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    calls = []
+    idx = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):  # 自检不要访问日志
+            return
+
+        def _send(self, status, body):
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _play(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = self.rfile.read(length) if length else b""
+            calls.append((method, self.path, payload))
+            path = self.path.split("?")[0]
+            seq = plan.get((method, path))
+            if not seq:
+                self._send(404, {"detail": "Not Found"})
+                return
+            i = idx.get((method, path), 0)
+            idx[(method, path)] = i + 1
+            status, body = seq[min(i, len(seq) - 1)]
+            self._send(status, body)
+
+        def do_GET(self):
+            self._play("GET")
+
+        def do_POST(self):
+            self._play("POST")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, calls
+
+
+def _run_cases(bad):
+    """run 的 HTTP 层回归：成功 / 入口报错 / 超时取消 / 鉴权错 / 版本不符（工单 W20）。
+
+    全部走真实的 loopback 请求，不 mock urllib：代理绕过、头、状态码解析都在测到的范围内。
+    """
+    import contextlib
+    import io
+    import tempfile
+    n = 0
+
+    def drive(plan, **kw):
+        srv, calls = _mock_runs_host(plan)
+        try:
+            out = run_over_http(port=srv.server_address[1], plugin_id="demo_plugin",
+                                entry="hello", run_args={"x": 1}, poll=0.01,
+                                cancel_wait=0.2, **kw)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        return out, calls
+
+    record = {"run_id": "run-1", "plugin_id": "demo_plugin", "entry_id": "hello",
+              "status": "succeeded", "created_at": 0.0, "updated_at": 0.0,
+              "result_refs": ["e1"]}
+    export_ok = {"items": [{"export_item_id": "e1", "run_id": "run-1", "type": "json",
+                            "category": "system", "created_at": 0.0, "label": "trigger_response",
+                            "json": {"success": True, "data": {"echo": 1}}}], "next_after": None}
+
+    # ① 成功
+    out, calls = drive({
+        ("POST", "/runs"): [(200, {"run_id": "run-1", "status": "queued"})],
+        ("GET", "/runs/run-1"): [(200, dict(record, status="running")), (200, record)],
+        ("GET", "/runs/run-1/export"): [(200, export_ok)],
+    })
+    n += 1
+    if out["exit"] != 0 or out["attribution"] is not None:
+        bad.append("run 成功用例退出码/归因不对：%r" % (out,))
+    n += 1
+    if export_summary(out["items"]).get("count") != 1:
+        bad.append("run 成功用例没把 export 带回来")
+    n += 1
+    if len(calls) != 4 or calls[0][0] != "POST":
+        bad.append("run 成功用例的调用序列不对：%r" % ([(c[0], c[1]) for c in calls],))
+    n += 1
+    sent = json.loads(calls[0][2].decode("utf-8")) if calls and calls[0][2] else {}
+    if sent.get("plugin_id") != "demo_plugin" or sent.get("entry_id") != "hello" \
+            or sent.get("args") != {"x": 1}:
+        bad.append("POST /runs 的请求体字段不对：%r" % (sent,))
+
+    # ② 入口报错：宿主 200 建 run，终态 failed
+    failed = dict(record, status="failed", result_refs=["e1"],
+                  error={"code": "PLUGIN_ERROR", "message": "boom"})
+    out, _ = drive({
+        ("POST", "/runs"): [(200, {"run_id": "run-1", "status": "queued"})],
+        ("GET", "/runs/run-1"): [(200, failed)],
+        ("GET", "/runs/run-1/export"): [(200, {"items": [
+            {"export_item_id": "e1", "type": "json", "category": "system",
+             "created_at": 0.0, "label": "trigger_response",
+             "json": {"success": False, "error": {"code": "PLUGIN_ERROR", "message": "boom"}}}]})],
+    })
+    n += 1
+    if out["exit"] != 10 or out["attribution"] != "plugin":
+        bad.append("入口报错应归「插件代码缺陷」(10)，实得 %r" % (out["exit"],))
+    n += 1
+    if "boom" not in str(out.get("detail") or ""):
+        bad.append("入口报错没把宿主的错误信息带出来：%r" % (out.get("detail"),))
+
+    # ③ 超时：一直 running，必须 POST cancel 再走
+    out, calls = drive({
+        ("POST", "/runs"): [(200, {"run_id": "run-1", "status": "queued"})],
+        ("GET", "/runs/run-1"): [(200, dict(record, status="running"))],
+        ("POST", "/runs/run-1/cancel"): [(200, dict(record, status="cancel_requested"))],
+    }, timeout=0.15)
+    n += 1
+    if out["exit"] != 16 or not out["canceled"]:
+        bad.append("超时用例应退 %d 且 canceled=True，实得 %r / %r"
+                   % (EXIT_TIMEOUT, out["exit"], out["canceled"]))
+    n += 1
+    if not any(c[0] == "POST" and c[1].endswith("/cancel") for c in calls):
+        bad.append("超时用例没有发 cancel：%r" % ([(c[0], c[1]) for c in calls],))
+
+    # ④ 鉴权错：宿主 403（CSRF/origin 拒绝）→ 环境配置错，不是插件问题
+    out, _ = drive({
+        ("POST", "/runs"): [(403, {"error_code": "csrf_validation_failed",
+                                   "csrf_failure": "origin",
+                                   "detail": "Request could not be verified"})],
+    })
+    n += 1
+    if out["exit"] != 13 or out["reason"] != "auth":
+        bad.append("鉴权错用例应归环境(13)/auth，实得 %r/%r" % (out["exit"], out["reason"]))
+
+    # ⑤ 版本不符：状态路由起得来，但 POST /runs 是 404
+    out, _ = drive({
+        ("POST", "/runs"): [(404, {"detail": "Not Found"})],
+    })
+    n += 1
+    if out["exit"] != 14 or out["reason"] != "runs_route_missing":
+        bad.append("版本不符（/runs 404）应归 14，实得 %r/%r" % (out["exit"], out["reason"]))
+    # ⑤b 字段对不上：返回了没见过的状态字符串
+    out, _ = drive({
+        ("POST", "/runs"): [(200, {"run_id": "run-1", "status": "queued"})],
+        ("GET", "/runs/run-1"): [(200, {"run_id": "run-1", "status": "sideways"})],
+    })
+    n += 1
+    if out["exit"] != 14:
+        bad.append("未识别的 run 状态应归版本不符(14)，实得 %r" % (out["exit"],))
+
+    # ⑥ 五类归因本身：依赖缺失 / 平台限制 / 认不出来时的兜底
+    for rec, want, label in (
+        ({"status": "failed", "error": {"code": "DEPENDENCY_MISSING"}}, "dependency", "依赖缺失"),
+        ({"status": "failed", "error": {"code": "PLUGIN_PERMISSION_DENIED"}}, "platform", "平台限制"),
+        ({"status": "failed", "error": {"code": "SOMETHING_NEW"}}, "plugin", "未知错误码"),
+        ({"status": "failed", "error": {}}, "plugin", "空错误"),
+    ):
+        n += 1
+        got = classify_run_failure(rec)[0]
+        if got != want:
+            bad.append("%s 应归 %s，实得 %s" % (label, want, got))
+    n += 1
+    if classify_run_failure({"status": "failed", "error": {"code": "INTERNAL"}},
+                            log_tail="ModuleNotFoundError: No module named 'numpy'")[0] != "dependency":
+        bad.append("日志里有 ModuleNotFoundError 时没改判成依赖缺失")
+
+    # ⑦ 试运行保护：写盘/联网/起进程才亮红字，声明过的也算
+    n += 1
+    risks = guard_risks({"permissions": {
+        "system.fs:write": {"declared": "user"},
+        "system.network:connect": {"findings": [{"file": "a.py", "line": 1}]},
+        "system.fs:read": {"declared": "user"},
+    }})
+    if risks != ["写盘", "联网"]:
+        bad.append("guard_risks 挑错了风险面：%r" % (risks,))
+    n += 1
+    if guard_risks(None) != [] or guard_risks({"permissions": {"system.process:spawn": {}}}) != []:
+        bad.append("guard_risks 对「无报告」「只声明未使用」不该报风险")
+
+    # ⑧ 产物目录与 7 天清理：只删自己建的那一级
+    td = Path(tempfile.mkdtemp(prefix="sb-runs-"))
+    try:
+        base = td / "runs"
+        base.mkdir()
+        old = base / "old-run"
+        old.mkdir()
+        (old / RUN_MARKER).write_text(json.dumps({"created_at": time.time() - 9 * 86400}),
+                                      encoding="utf-8")
+        (old / "export.json").write_text("{}", encoding="utf-8")
+        fresh = base / "fresh-run"
+        fresh.mkdir()
+        (fresh / RUN_MARKER).write_text(json.dumps({"created_at": time.time()}), encoding="utf-8")
+        bare = base / "no-marker"
+        bare.mkdir()
+        (bare / "keep.txt").write_text("x", encoding="utf-8")
+        kept = base / "keep-run"
+        kept.mkdir()
+        (kept / RUN_MARKER).write_text(json.dumps({"created_at": time.time() - 9 * 86400,
+                                                   "keep": True}), encoding="utf-8")
+        outside = td / "outside"
+        outside.mkdir()
+        (outside / RUN_MARKER).write_text(json.dumps({"created_at": 0}), encoding="utf-8")
+        removed = cleanup_run_dirs(td, 7)
+        n += 1
+        if removed != ["old-run"]:
+            bad.append("清理只该删 old-run，实删 %r" % (removed,))
+        n += 1
+        if old.exists() or not (fresh.exists() and bare.exists() and kept.exists()):
+            bad.append("清理把不该删的删了（fresh=%s bare=%s keep=%s）"
+                       % (fresh.exists(), bare.exists(), kept.exists()))
+        n += 1
+        if not outside.exists():
+            bad.append("清理动到了 runs 之外的目录")
+        # 保留天数设 0 时，--keep 指定的这次 run 仍不许删
+        removed2 = cleanup_run_dirs(td, 0, keep="fresh-run")
+        n += 1
+        if removed2 or not fresh.exists():
+            bad.append("--keep 指定的 run 被清理了：removed=%r fresh=%s"
+                       % (removed2, fresh.exists()))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    # ⑨ 事件形状：第一条与 run 事件带 repro，中间不带；一条一行
+    ev = _EventLog(True)
+    ev.repro = {"host": {"version": "0.0.0"}, "plugin": {"version": "1.0.0"}}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ev.emit("doctor", "ok")
+        ev.emit("start", "ok")
+        ev.emit("run", "ok", exit_code=0)
+    lines = [json.loads(x) for x in buf.getvalue().strip().splitlines() if x.strip()]
+    n += 1
+    if len(lines) != 3 or any(ln.get("schema") != RUN_EVENT_SCHEMA for ln in lines):
+        bad.append("事件行数或 schema 不对：%r" % (lines,))
+    n += 1
+    if "repro" not in lines[0] or "repro" in lines[1] or "repro" not in lines[2]:
+        bad.append("repro 只该出现在第一条与 run 事件上：%r"
+                   % (["repro" in ln for ln in lines],))
     return n
 
 
@@ -1829,7 +2935,8 @@ def _self_test():
         shutil.rmtree(pa_root, ignore_errors=True)
     cf_n = _casefold_cases(bad)
     jc_n = _junction_cases(bad)
-    total = cf_n + jc_n + (len(keep) + len(drop) + len(bad_ids) + len(good_ids) + len(stop_cases)
+    run_n = _run_cases(bad)
+    total = cf_n + jc_n + run_n + (len(keep) + len(drop) + len(bad_ids) + len(good_ids) + len(stop_cases)
              + len(verdict_cases) + len(posix_cases) + len(no_ps_cases)
              + len(stat_cases) + len(alive_cases) + wg_n + len(x_tomls) + len(x_flags)
              + len(x_rows) + x_n + hw_n + ra_n + len(kill_cases) + kill_extra_n
@@ -1840,30 +2947,70 @@ def _self_test():
     return 0 if not bad else 1
 
 
+def _run_with_events(name, fn, args):
+    """给非 run 的子命令补一条 --json 事件：一命令一行，形状与 run 的步骤事件一致。
+
+    只在 --json 下生效；人读模式保持原样，不多打一行。
+    """
+    if not getattr(args, "json", False):
+        return fn(args)
+    _JSON_MODE["on"] = True
+    ev = _EventLog(True)
+    root = getattr(args, "root", None)
+    if root:
+        try:
+            ev.repro = collect_repro(repo_dir(Path(root).expanduser().resolve()), "")
+        except OSError:
+            ev.repro = None
+    _LAST_ERROR["msg"] = ""
+    t0 = time.monotonic()
+    # 命令自己的打印（doctor 的检查表、status 的 JSON）改走 stderr，
+    # stdout 只留事件行——前端按行解析不会被半截文本打断。
+    import contextlib
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            out = fn(args)
+    except SystemExit as e:
+        code = int(e.code or 0)
+        ev.emit(name, "ok" if code == 0 else "fail", duration_ms=(time.monotonic() - t0) * 1000,
+                exit_code=code, detail=_LAST_ERROR["msg"])
+        raise
+    ev.emit(name, "ok", duration_ms=(time.monotonic() - t0) * 1000, exit_code=0)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="N.E.K.O 插件运行时沙箱")
     ap.add_argument("--self-test", action="store_true",
                    help="内置自检（CI 用），不需要 --root")
+    ap.add_argument("--json", action="store_true", default=False,
+                   help="每一步输出一行 JSON 事件（工坊前端对接用；子命令后也能写）")
     if "--self-test" in sys.argv:
         return _self_test()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("doctor", help="检查环境前置条件")
+    def j(p):
+        """子命令上也接受 --json，且不覆盖全局那个（SUPPRESS 才不打架）。"""
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                       help="每一步输出一行 JSON 事件")
+        return p
+
+    d = j(sub.add_parser("doctor", help="检查环境前置条件"))
     d.add_argument("--root", default=None)
     d.add_argument("--port", type=int, default=DEFAULT_PORT)
     d.set_defaults(func=cmd_doctor)
 
-    p = sub.add_parser("prepare", help="挂载已有源码或克隆官方仓库，并建隔离目录")
+    p = j(sub.add_parser("prepare", help="挂载已有源码或克隆官方仓库，并建隔离目录"))
     p.add_argument("--root", required=True)
     p.add_argument("--repo", default=None, help="已有的 N.E.K.O 源码目录（推荐，免克隆）；fork 与钉版本也走这条路")
     p.set_defaults(func=cmd_prepare)
 
-    y = sub.add_parser("sync", help="拉取官方最新源码（官方迭代快，跑前先同步）")
+    y = j(sub.add_parser("sync", help="拉取官方最新源码（官方迭代快，跑前先同步）"))
     y.add_argument("--root", required=True)
     y.add_argument("--hard", action="store_true", help="本地有改动时强制对齐 origin（会丢改动）")
     y.set_defaults(func=cmd_sync)
 
-    i = sub.add_parser("install", help="安装依赖到沙箱 venv")
+    i = j(sub.add_parser("install", help="安装依赖到沙箱 venv"))
     i.add_argument("--root", required=True)
     i.add_argument("--python", default=None,
                    help="建 venv 用的解释器路径。给了就用它。没给时 uv 走 --py-version（默认 3.11），"
@@ -1875,19 +3022,19 @@ def main():
     i.add_argument("--py-version", default="3.11", help="uv 建 venv 时的 Python 版本（默认 3.11）")
     i.set_defaults(func=cmd_install)
 
-    a = sub.add_parser("plugin-add", help="把待测插件放进沙箱")
+    a = j(sub.add_parser("plugin-add", help="把待测插件放进沙箱"))
     a.add_argument("--root", required=True)
     a.add_argument("--src", required=True)
     a.add_argument("--link", action="store_true", help="软链而非复制（仅类 Unix）")
     a.set_defaults(func=cmd_plugin_add)
 
-    r = sub.add_parser("plugin-rm", help="移除 plugin-add 放进源码目录的插件")
+    r = j(sub.add_parser("plugin-rm", help="移除 plugin-add 放进源码目录的插件"))
     r.add_argument("--root", required=True)
     r.add_argument("--id", required=True, help="插件 id（= plugin.toml 里的 name）")
     r.add_argument("--dry-run", action="store_true")
     r.set_defaults(func=cmd_plugin_rm)
 
-    v = sub.add_parser("serve", help="前台运行服务（配合受管后台任务，进程常驻）")
+    v = j(sub.add_parser("serve", help="前台运行服务（配合受管后台任务，进程常驻）"))
     v.add_argument("--root", required=True)
     v.add_argument("--port", type=int, default=DEFAULT_PORT)
     v.add_argument("--python", default=None)
@@ -1895,7 +3042,7 @@ def main():
     v.add_argument("--no-isolate-home", dest="isolate_home", action="store_false", default=True)
     v.set_defaults(func=cmd_serve)
 
-    s = sub.add_parser("start", help="启动插件服务器并等待 /health")
+    s = j(sub.add_parser("start", help="启动插件服务器并等待 /health"))
     s.add_argument("--root", required=True)
     s.add_argument("--port", type=int, default=DEFAULT_PORT)
     s.add_argument("--timeout", type=int, default=300, help="等待 /health 就绪的秒数（首启较慢）")
@@ -1907,18 +3054,56 @@ def main():
                    help="不重定向 HOME（默认重定向到 <root>/state/home）")
     s.set_defaults(func=cmd_start)
 
-    t = sub.add_parser("status", help="查看运行状态与基础路由")
+    t = j(sub.add_parser("status", help="查看运行状态与基础路由"))
     t.add_argument("--root", required=True)
     t.set_defaults(func=cmd_status)
 
-    x = sub.add_parser("stop", help="停止沙箱服务")
+    x = j(sub.add_parser("stop", help="停止沙箱服务"))
     x.add_argument("--root", required=True)
     x.add_argument("--force", action="store_true",
                    help="读不到 pid 命令行时也照杀。只在确认 pid 仍属于沙箱服务后用")
     x.set_defaults(func=cmd_stop)
 
+    rn = j(sub.add_parser("run", help="真调一次入口：POST /runs → 轮询 → export"))
+    rn.add_argument("plugin", help="插件 id（= plugin.toml 的 [plugin].id，也是目录名）")
+    rn.add_argument("entry", help="入口 id（@plugin_entry(id=...) 里的那个）")
+    rn.add_argument("--root", required=True)
+    rn.add_argument("--args", dest="args_json", default=None,
+                    help="入口参数，JSON 对象（默认 {}）")
+    rn.add_argument("--timeout", type=float, default=60.0,
+                    help="客户端等 run 到终态的秒数（默认 60）；到点先 POST cancel 再退出")
+    rn.add_argument("--port", type=int, default=DEFAULT_PORT, help="没在跑时新起服务的端口")
+    rn.add_argument("--python", default=None, help="指定解释器（默认 <root>/.venv）")
+    rn.add_argument("--start-timeout", type=float, default=300.0,
+                    help="新起宿主时等 /health 的秒数（默认 300，首启较慢）")
+    rn.add_argument("--plugin-startup-timeout", type=float, default=60.0,
+                    help="透传 NEKO_PLUGIN_STARTUP_TIMEOUT（默认 60；上游 >300 直接 ValueError）")
+    rn.add_argument("--no-isolate-home", dest="no_isolate_home", action="store_true",
+                    help="不重定向 HOME（默认重定向；会读到真实 %%LOCALAPPDATA%%\\N.E.K.O）")
+    rn.add_argument("--yes", action="store_true",
+                    help="试运行保护已确认：入口涉及写盘/联网/起进程时也照跑")
+    rn.add_argument("--keep", action="store_true",
+                    help="本次 run 的产物不参与 7 天清理")
+    rn.add_argument("--keep-days", type=float, default=RUN_KEEP_DAYS,
+                    help=f"产物保留天数（默认 {RUN_KEEP_DAYS}）；到点只删 <root>/runs 下自己建的那级")
+    rn.set_defaults(func=cmd_run)
+
     args = ap.parse_args()
-    args.func(args)
+    if getattr(args, "cmd", "") == "run":
+        raw = getattr(args, "args_json", None)
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError as e:
+                die(f"--args 不是合法 JSON：{e}")
+            if not isinstance(parsed, dict):
+                die("--args 必须是 JSON 对象，例如 --args '{\"x\": 1}'")
+            args.args_parsed = parsed
+        else:
+            args.args_parsed = {}
+        # run 自己按步骤发事件，不再套一层（否则会多出一条同名的 run 事件）
+        return cmd_run(args)
+    return _run_with_events(args.cmd, getattr(args, "func"), args)
 
 
 if __name__ == "__main__":

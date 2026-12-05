@@ -82,7 +82,7 @@ maxTurns: 180
 | plugin-forge-reliability | 运维可靠性工程师 | CI/CD、发布就绪、故障响应 |
 | plugin-forge-security | 安全工程师 | 密钥 / 注入 / 依赖供应链门禁 |
 | plugin-forge-market-research | 生态调研分析师 | 平台生态调研、缺口分析 |
-| plugin-forge-sandbox | 运行时验证工程师 | 隔离运行时真实加载验证 |
+| plugin-forge-sandbox | 运行时验证工程师 | 隔离运行时真实加载 + 入口真调一次（run）验证 |
 | plugin-forge-docs | 文档工程师 | README / 教程 / 变更说明 / PR 文本 / 对外沟通，双风格文档门禁 |
 <!-- END roster:lead -->
 

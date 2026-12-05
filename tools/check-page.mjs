@@ -812,14 +812,14 @@ result = await evalJs(`(async () => {
     shown && visible && /^v\\d+\\.\\d+\\.\\d+/.test(curTxt) && hasBtn
       ? pass('更新页签 面板/版本号/按钮', curTxt + ' h=' + Math.round(upRect.height))
       : fail('更新页签 面板/版本号/按钮', 'shown=' + shown + ' visible=' + visible + ' rect=' + Math.round(upRect.width) + 'x' + Math.round(upRect.height) + ' cur=' + curTxt + ' btn=' + hasBtn);
-    // 七个页签面板都必须是 #setpanel 的直接子级(防 HTML 嵌套错位重演,v1.2.49)
-    const parentBad = ['api', 'look', 'base', 'run', 'mem', 'expert', 'update']
+    // 每个页签面板都必须是 #setpanel 的直接子级(防 HTML 嵌套错位重演,v1.2.49)
+    const parentBad = ['api', 'look', 'base', 'run', 'mem', 'expert', 'update', 'sandbox']
       .map((t) => ({ t, el: document.getElementById('tab-' + t) }))
       .filter((x) => !x.el || !x.el.parentElement || x.el.parentElement.id !== 'setpanel')
       .map((x) => x.t + '(parent=' + ((x.el && x.el.parentElement && x.el.parentElement.id) || 'none') + ')');
     parentBad.length === 0
-      ? pass('设置面板七个页签均为 setpanel 直接子级')
-      : fail('设置面板七个页签均为 setpanel 直接子级', parentBad.join('; '));
+      ? pass('设置面板各页签均为 setpanel 直接子级')
+      : fail('设置面板各页签均为 setpanel 直接子级', parentBad.join('; '));
 
     // 11.8) 点「检查更新」必须弹窗:探针脚本自带 fetch stub,返回逐项结果
     try {
@@ -976,8 +976,10 @@ ${AP_PROBE_SRC}
     const docEl = document.scrollingElement || document.documentElement;
     const hOverflow = docEl.scrollWidth - window.innerWidth;
     const vOverflow = docEl.scrollHeight - window.innerHeight;
+    // 量的是聊天输入框,按 id 取:设置面板里的「试运行沙箱」页签也有一个 textarea(#sbArgs),在文档里排在输入框前面,
+    // 面板关着时量度为 0 —— 按「第一个 textarea」找会量到它(实测:这一项因此由过变不过)
     const composerIn = (() => {
-      const t = document.querySelector('textarea');
+      const t = document.querySelector('#t') || document.querySelector('textarea');
       if (!t) return null;
       const r = t.getBoundingClientRect();
       return r.width > 0 && r.bottom <= window.innerHeight + 2;
@@ -1450,7 +1452,8 @@ if (SHOT) {
     } else {
     // 侧边栏用例会把聊天区重渲染成服务端历史(里面没有 mock 的 modifiedFiles),
     // 所以截图前先补发一条(仍走桩,不落库),让改动列表重新出现在最新一条回复里
-    await evalJs(`(() => { const t=document.querySelector('textarea'); if(!t) return false; t.value='截图用:做个喝水提醒插件'; const f=document.querySelector('form'); if(!f) return false; f.requestSubmit(); return true })()`)
+    // 输入框按 id 取(文档里第一个 textarea 是设置面板里的 #sbArgs,不是它)
+    await evalJs(`(() => { const t=document.querySelector('#t')||document.querySelector('textarea'); if(!t) return false; t.value='截图用:做个喝水提醒插件'; const f=document.querySelector('form'); if(!f) return false; f.requestSubmit(); return true })()`)
     await sleep(1500)
     const box = await evalJs(`(() => {
       const c = [...document.querySelectorAll('.fchg')].pop();

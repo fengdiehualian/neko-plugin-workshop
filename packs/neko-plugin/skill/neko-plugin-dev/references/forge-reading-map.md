@@ -26,7 +26,7 @@
 | 进程模型 | 插件在独立进程，靠 ZMQ IPC 与宿主通信；插件内不做长阻塞同步 IO | `src/skills/plugin-forge/references/profile-neko.md` |
 | 已移除 API | `type=script/extension`、`plugin._types.result`、`plugin.sdk.extension`、`self.memory`、push_message v1 字段等 | 同上「黑名单」段 |
 
-> 这些结论都钉在 v2.8.0 / `722529a`。上游改了之后要重抓语料；本文件不承担「永远正确」，
+> 这些结论都钉在 main 上的 `4bdf1ce1`（版本 2.9.0；试运行的 `run` 子命令在 v2.9.0 标签之后）。上游改了之后要重抓语料；本文件不承担「永远正确」，
 > 只承担「告诉你去哪核」。
 
 ## 要拉哪些文件（依赖关系）

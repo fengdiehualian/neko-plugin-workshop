@@ -460,6 +460,11 @@ export async function driveAgent(opts) {
               const plan = classifyPermission(p, typeof opts.confirmPermission === "function")
               ;(async () => {
                 let reply = plan.reply
+                if (plan.sandbox) {
+                  // 试运行沙箱的脚本:直接拒绝,也记一条让用户在对话里看得见「这条被拦下了(没执行)」
+                  status.approvals.push({ id: pid, kind: "permission", what: plan.sandbox.why, detail: plan.sandbox.evidence, reply: "reject", sandbox: true, at: Date.now() })
+                  console.warn("[wb-agent] 试运行沙箱的脚本被判定层拦下(没执行):" + plan.sandbox.evidence.slice(0, 160))
+                }
                 if (reply === "confirm") {
                   // 等用户点头期间要给看门狗「有进展」信号:她在那儿想,不是模型没响应
                   const ans = await withHeartbeat(askUser(opts.confirmPermission, {
@@ -472,8 +477,9 @@ export async function driveAgent(opts) {
                 }
                 for (let round = 0; round < 3; round++) {
                   try {
+                    // 拒绝时把原因回给 Agent:试运行沙箱那条要告诉它去面板点按钮,外发写沿用原来那句
                     const body = reply === "reject"
-                      ? { reply, message: "工坊规则:往仓库外发布/推送的动作需要用户在页面上逐次确认,已拒绝。请改为在回答里说明需要用户确认,并继续其余工作。" }
+                      ? { reply, message: plan.message || "工坊规则:往仓库外发布/推送的动作需要用户在页面上逐次确认,已拒绝。请改为在回答里说明需要用户确认,并继续其余工作。" }
                       : { reply }
                     const r = await client.call(`/session/${sessionID}/permission/${pid}/reply`, {
                       method: "POST",
@@ -1567,6 +1573,8 @@ const OUTWARD_ASK_GLOBS = [
   // 解释器内联代码(脚本里发 HTTP)
   "*python* -c *", "*python* -e *", "*node -e *", "*deno eval *", "*pwsh -Command *", "*powershell -Command *",
   "*bash -c *curl*", "*sh -c *curl*", "*bash -c *git push*", "*sh -c *git push*",
+  // 试运行沙箱的脚本(纵深防御:通配万一被改回 allow,这几条也让引擎先问工坊;判定见 detectSandboxRun)
+  "sandbox.py*", "*sandbox.py*", "*python* -m sandbox *",
 ]
 
 /**
@@ -1653,9 +1661,85 @@ export function detectOutwardWrite(evt) {
   return why ? { outward: true, why, evidence: (p.patterns ? String(p.patterns) : all).slice(0, 400) } : { outward: false, why: "", evidence: "" }
 }
 
+// ---------- 试运行沙箱的脚本不许 Agent 自己跑 ----------
+// forge 的 sandbox.py 是试运行沙箱的入口:run 子命令会真的执行插件代码,--yes 会在用户没逐项确认的情况下
+// 把 forge 试运行保护里能自动放行的项直接放行。决定:试运行只许用户本人在设置面板的「试运行沙箱」里
+// 点按钮触发 —— 面板后端自己起进程,不经过这里;Agent 发起的命令里只要出现 sandbox.py 且带 run 或 --yes,
+// 一律不自动放行:直接拒绝,并在应答里告诉它去面板点按钮(有界面也不进确认队列:逐项确认的地方是面板那张确认卡)。
+// doctor / status / prepare / sync / plugin-add 等子命令不在此列,行为不变。
+// 判法是两层:先看整条命令文本里有没有这个脚本(文件名写法,或 python -m sandbox 的模块写法);有,再在
+// 整条文本里找 run 和 --yes 两个词 —— 不按 && / | / 换行分段,也不要求它们和脚本在同一句里。按段判会漏:
+// 脚本路径先存进变量再用(`set SB=…\sandbox.py` 换行 `python %SB% run demo`)、行尾反斜杠续行、
+// 词旁紧贴着重定向符(`run>out.txt`、`--yes>ack.txt`),这几种写法里脚本和词不在同一段,会被自动放行。
+// 代价是宁可多拦:命令里别处出现 run 这个词(比如路径里有个叫 run 的文件夹)也会被拒,回给 Agent 的
+// 那句话会告诉它这一步交给用户。
+// 豁免一种:包管理器 / 运行器自己的 run 子命令(npm / pnpm / yarn / bun / node / uv / cargo / docker / go /
+// deno / poetry / pipenv 紧跟的 run,中间可以夹选项)先从文本里抹掉再找,所以 `sandbox.py doctor && npm run build`、
+// `python sandbox.py status && uv run pytest` 照旧放行;`bun run sandbox.py` 这种 run 后面紧跟脚本的写法不豁免
+// (那是真的在点名叫它)。脚本在 run 前面的更不放行:`uv run python sandbox.py run demo` 抹掉的是 uv run,
+// 后面那个 run 照样找得到。
+// 这是按命令文本判的启发式,不假装能覆盖一切。拦不住的(前三条 test/outward-gate.test.ts 里有用例钉着现状:自动放行):
+//   把脚本改名再跑(try.py)、或者写进一个包装脚本再去跑它(try.cmd,文本里只有包装脚本的名字);
+//   把调用写进 package.json 的脚本、再用 npm run <脚本名> 跑(文本里不出现 sandbox.py);
+//   分两步拼出来的变量(set R=ru 换行 set R=%R%n 换行 python sandbox.py %R% demo %Y%,文本里没有完整的 run / --yes);
+//   换 CLI / ZCode 底座(不发 permission.asked,这段判定根本不会被调用)。
+// 这些写法在这一层都是自动放行的,之后只剩 forge 的试运行保护兜着 —— 它只保证「不带 --yes 就不执行」,
+// 所以上面每一种带上 --yes 就真的跑了。规则文字、面板和说明里照实写了这一层,不把这段判定说成拦得住。
+const SANDBOX_SCRIPT_RE = /\bsandbox\.py\b/i                          // 脚本文件名(Windows 下文件名不分大小写)
+// python -m sandbox:同一个脚本的模块写法。-m 可以和别的短选项合着写(-Omsandbox、-Bm'sandbox'),所以是「一个横杠、
+// 若干个字母、m」,后面可带引号;模块名后面不能紧跟字母数字、点、下划线、横线(sandbox2 / sandbox.pyd 不算)
+const SANDBOX_MODULE_RE = /(?:^|\s)-[A-Za-z]*m\s*["']?sandbox(?![A-Za-z0-9_.\-])/i
+// run 必须是单独一个词:前后不能是字母、数字、下划线、点、连字符 —— 所以 --dry-run(plugin-rm 的选项)、
+// run-x、x.run 都不算;重定向符、管道符、括号、引号、逗号紧贴着算(`run>`、`run|`、`(run`、`"run"`、`run,`)
+const SANDBOX_RUN_TOKEN_RE = /(?:^|[^A-Za-z0-9_.\-])run(?![A-Za-z0-9_.\-])/
+// argparse 认选项前缀缩写:--y / --ye / --yes 都是 --yes;--yaml 这种别的选项不算
+const SANDBOX_YES_RE = /(?:^|[^A-Za-z0-9_])--y(?:es?)?(?![A-Za-z0-9_])/
+// 运行器自己的 run 子命令:先从文本里抹掉再找。中间可以夹选项和它的值(npm --prefix ./web run build、
+// pnpm -C packages/a run build):选项以 - 开头;值不以 - 开头、而且得带一个字母数字下划线以外的字符(像路径或包名);
+// 光由字母数字组成的词不算,所以 `npm exec -- python sandbox.py run` 抹不掉(exec 不是选项,python 不是值)。
+// 分隔符 & | ; 也断开。run 后面紧跟 sandbox.py 的不抹。
+// 选项和值两路都不许含 sandbox.py(各带一次前瞻,只往前看、不吃字符):值本来就能是任何带点的词,
+// 不挡的话 `node ./tools/run.mjs sandbox.py run demo`、`yarn node_modules/.bin/python sandbox.py run demo`
+// 会让脚本和 run 一起被抹掉,判成「没有 run」而自动放行。
+// 写法上两个备选按首字符互斥、每个词只有一种切法:同一段文本没有第二种切法,不会被一长串选项拖着回溯
+const PM_RUN_RE = /\b(?:npm|pnpm|yarn|bun|node|uv|cargo|docker|go|deno|poetry|pipenv)(?:\s+(?:-(?![^\s&|;]*sandbox\.py\b)[^\s&|;]+|(?![^\s&|;]*sandbox\.py\b)(?![A-Za-z0-9_-]+(?:[\s&|;]|$))[^\s&|;-][^\s&|;]*))*\s+run(?![A-Za-z0-9_.\-])(?!\s+[^\s"']*sandbox\.py\b)/gi
+// 拒绝时回给 Agent 的那句话:要说清去哪儿触发,免得它换个写法再试
+const SANDBOX_RUN_MESSAGE = "工坊规则:试运行沙箱的脚本(sandbox.py 的 run 子命令、或带 --yes)会真的执行插件代码,只许用户本人在面板上触发,Agent 不自己跑,已拒绝。试运行请在设置里的『试运行沙箱』面板点按钮触发;请把这一步交还给用户,并继续其余工作。"
+
+// 命令文本 → 试运行沙箱原因(空串=不是)
+function sandboxRunEvidence(text) {
+  const whole = String(text || "")
+  if (!whole) return ""
+  // 第一层:整条文本里有没有这个脚本
+  if (!SANDBOX_SCRIPT_RE.test(whole) && !SANDBOX_MODULE_RE.test(whole)) return ""
+  // 第二层:抹掉包管理器的 run,在整条文本里找 run 和 --yes
+  const rest = whole.replace(PM_RUN_RE, " ")
+  const how = SANDBOX_RUN_TOKEN_RE.test(rest) ? "run" : SANDBOX_YES_RE.test(rest) ? "--yes" : ""
+  return how ? "试运行沙箱的脚本 sandbox.py(带 " + how + ")" : ""
+}
+
+// 从权限/提问事件里认出「Agent 自己要跑试运行」:挖命令文本的方式与 detectOutwardWrite 相同
+export function detectSandboxRun(evt) {
+  const p = evt || {}
+  const named = [p.patterns, p.pattern, p.command, p.cmd, p.text, p.input?.command, p.metadata?.command, p.args, p.title, p.description]
+  for (const v of named) {
+    const t = Array.isArray(v) ? v.join(" ") : String((v && typeof v === "object" && v.text) || v || "")
+    if (!t) continue
+    const why = sandboxRunEvidence(t)
+    if (why) return { sandbox: true, why, evidence: t.slice(0, 400) }
+  }
+  const all = (() => { try { return JSON.stringify(p) } catch { return "" } })()
+  const why = sandboxRunEvidence(all)
+  return why ? { sandbox: true, why, evidence: all.slice(0, 400) } : { sandbox: false, why: "", evidence: "" }
+}
+
 // 权限应答判定:纯函数,方便单测。
 // reply="confirm" 表示「要真人点头」,由调用方去问界面;界面不可用时(纯 CLI/无人值守)直接 reject。
-export function classifyPermission(p, hasApprover) {  const ow = detectOutwardWrite(p)
+export function classifyPermission(p, hasApprover) {
+  // 试运行沙箱的脚本最先判:run / --yes 一律直接拒绝(有没有界面都一样),message 是回给 Agent 的那句话
+  const sb = detectSandboxRun(p)
+  if (sb.sandbox) return { reply: "reject", outward: null, sandbox: sb, message: SANDBOX_RUN_MESSAGE }
+  const ow = detectOutwardWrite(p)
   if (!ow.outward) {
     // 读写工作区外目录(external_directory)是无人值守建插件的常态,持久放行避免反复弹权限
     return { reply: p && p.action === "external_directory" ? "always" : "once", outward: null }

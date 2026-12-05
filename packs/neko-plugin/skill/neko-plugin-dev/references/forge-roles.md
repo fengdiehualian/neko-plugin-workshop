@@ -19,7 +19,7 @@
 | `plugin-forge-reliability` | 运维可靠性工程师 | CI/CD、发布就绪、故障响应 |
 | `plugin-forge-security` | 安全工程师 | 交付前安全门禁（密钥 / 注入 / 依赖） |
 | `plugin-forge-market-research` | 生态调研分析师 | 生态 / 市场缺口；Workflow A 第 1a 步（rbb 门禁） |
-| `plugin-forge-sandbox` | 运行时验证工程师 | 「宿主里到底跑不跑」/ 交付前真实冒烟 |
+| `plugin-forge-sandbox` | 运行时验证工程师 | 「宿主里到底跑不跑」/「入口能不能被调起来」（`run` 子命令真调一次）/ 交付前真实冒烟 |
 | `plugin-forge-docs` | 文档工程师 | Workflow G 主力：README / 教程 / 变更说明 / PR 文本 |
 
 ## 常见组合（按工作流）
