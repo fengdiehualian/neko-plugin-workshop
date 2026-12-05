@@ -652,33 +652,132 @@ emit({
 
 describe("冒烟目录:start.sh 的临时目录守卫", () => {
   pyTest("落在 /tmp、/var/tmp 或 $TMPDIR 之下要判出来(连符号链接过去的、恰好等于根的都算);$HOME 之下的默认位置不算", () => {
+    // 「$TMPDIR 之下」的正负例必须放在固定临时根(/tmp、/var/tmp)之外,否则什么都没验到:
+    // ubuntu 上 tempfile 就在 /tmp 里,「从 .. 出去的同级目录」(/tmp/别的)仍落在固定根之下,判出来是 True 才对——
+    // 拿它当负例是夹具放错了地方,不是函数错了(ubuntu 首跑红的正是这一条;Windows 上 tempfile 在 %TEMP% 下,碰巧没露出来)。
+    // 所以 POSIX 上这个根建在 $HOME 下(冒烟自己也解到那里),Windows 上仍用 %TEMP%;并让用例自己核对「这个根不在固定临时根之下」。
     const r = py(String.raw`
-tmp = tempfile.mkdtemp(prefix="neko_tmpdir_")
+posix = os.name == "posix"
+base = os.path.expanduser("~") if posix else None
+tmp = tempfile.mkdtemp(prefix="neko_tmpdir_", dir=base)
+root_link, link = "", ""
 try:
     inside = os.path.join(tmp, "run-1")
     os.makedirs(inside)
-    link = ""
-    if os.name == "posix":
-        link = os.path.join(tmp, "via-link")
+    os.makedirs(os.path.join(tmp, "sub"))
+    if posix:
+        link = os.path.join(tmp, "via-link")            # 指进 tmp 里的一个链接:经它进去的路径也算在 tmp 之下
         os.symlink(inside, link)
+        root_link = tmp + "-link"                       # 根自己是个链接:按它指向的真实目录算
+        os.symlink(tmp, root_link)
     emit({
+        "root": tmp,
         "fixed": [chk.under_temp(p) for p in ("/tmp", "/tmp/x", "/var/tmp/y",
                                              "/home/runner/work/_temp/neko-smoke/run-1",
                                              "/home/runner/neko-linux-smoke/run-1", "/tmpdir-lookalike/x")],
         "tmpdir": [chk.under_temp(p, t) for p, t in ((inside, tmp), (tmp, tmp + "/"),
                                                      (os.path.join(tmp, "..", "other"), tmp), (tmp + "x", tmp))],
+        "tmpdir_more": [chk.under_temp(os.path.join(inside, "a", "b"), tmp),          # 更深一级
+                        chk.under_temp(inside, os.path.join(tmp, "sub", ".."))],     # 根自己带着 ..:先归一再比
+        # 夹具自检:不传 $TMPDIR 时这个根不算临时目录。若夹具又落回 /tmp 之下,上面两个正例就成了空验,这里先红
+        "root_not_temp": chk.under_temp(tmp),
         "no_tmpdir": chk.under_temp("/opt/data"),
-        "via_link": chk.under_temp(link, tmp) if link else "skipped",
+        "via_link": chk.under_temp(link, tmp) if posix else "skipped",
+        "via_link_root": chk.under_temp(inside, root_link) if posix else "skipped",
+        "dotdot_in_tmp": chk.under_temp("/tmp/a/../b") if posix else "skipped",      # 归一后是 /tmp/b:仍在 /tmp 之下
         "home_default": not chk.under_temp(os.path.join(os.path.expanduser("~"), "neko-linux-smoke"), os.environ.get("TMPDIR")),
     })
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
+    if root_link and os.path.lexists(root_link):
+        os.remove(root_link)
 `)
+    expect(r.root_not_temp, "夹具自检:这个根不在固定临时根之下,否则 $TMPDIR 的正例是空验的").toBe(false)
     expect(r.fixed).toEqual([true, true, true, false, false, false])
-    expect(r.tmpdir, "$TMPDIR 之下(含恰好等于它)算;只共前缀名字的不算").toEqual([true, true, false, false])
+    expect(r.tmpdir, "$TMPDIR 之下(含恰好等于它)算;只共前缀名字的不算;从 .. 出去的同级目录不算").toEqual([true, true, false, false])
+    expect(r.tmpdir_more, "更深一级算;根自己带 .. 也先归一再比").toEqual([true, true])
     expect(r.no_tmpdir).toBe(false)
-    if (POSIX) expect(r.via_link, "符号链接到临时目录里的路径也算").toBe(true)
+    if (POSIX) {
+      expect(r.via_link, "符号链接到临时目录里的路径也算").toBe(true)
+      expect(r.via_link_root, "根本身是个符号链接:按它指向的真实目录算").toBe(true)
+      expect(r.dotdot_in_tmp, "/tmp/a/../b 归一后是 /tmp/b,仍在 /tmp 之下:要判出来").toBe(true)
+    } else {
+      expect(r.via_link).toBe("skipped")
+      expect(r.via_link_root).toBe("skipped")
+      expect(r.dotdot_in_tmp).toBe("skipped")
+    }
     expect(r.home_default, "默认的 $HOME/neko-linux-smoke 不能被判成临时目录").toBe(true)
+  }, 60_000)
+})
+
+describe("冒烟(--smoke)里两个平台上都能验的部分", () => {
+  pyTest("冒烟开头那一行与结果 JSON 里的 sha256 是真的哈希,不是字节数(ubuntu 首跑的日志里「sha256=」那一栏印的是字节数)", () => {
+    const r = py(String.raw`
+work = tempfile.mkdtemp(prefix="neko_smoke_")
+try:
+    p = os.path.join(work, "pkg.tar.gz")
+    data = b"not really a tar.gz, just known bytes: " + bytes(range(256)) * 61
+    with open(p, "wb") as f:
+        f.write(data)
+    facts = chk.package_facts(p)
+    emit({"path": p, "facts": facts, "line": chk.smoke_object_line(facts),
+          "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+          "stream_order": list(bl.sha256_stream(io.BytesIO(data))), "file_order": list(bl.sha256_file(p)),
+          "file_facts": bl.file_facts(p)})
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+`)
+    // bl.sha256_stream / sha256_file 返回 (哈希, 字节数),哈希在前:下面一切都以这一对顺序为前提,先钉住
+    expect(r.stream_order).toEqual([r.sha256, r.size])
+    expect(r.file_order).toEqual([r.sha256, r.size])
+    expect(r.file_facts).toEqual({ size: r.size, sha256: r.sha256 })
+    expect(r.facts).toEqual({ path: r.path, size: r.size, sha256: r.sha256 })
+    expect(r.facts.sha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(r.facts.sha256, "接反了就会把字节数当成哈希").not.toBe(String(r.facts.size))
+    expect(r.line).toBe("冒烟对象:" + r.path + "(" + Number(r.size).toLocaleString("en-US") + " 字节,sha256=" + r.sha256 + ")")
+    expect(r.line, "那一栏不许再是字节数").not.toContain("sha256=" + r.size)
+  }, 60_000)
+
+  pyTest("两个脚本里每一处接 sha256_file() 的返回值都是「哈希在前、字节数在后」,冒烟只经 package_facts() 取哈希;文件里没有无效的反斜杠转义(Python 3.12 起每次运行都会刷一行 SyntaxWarning)", () => {
+    const r = py(String.raw`
+import ast, warnings
+out = {"unpack": [], "escapes": [], "smoke_calls": None}
+for rel in ("workbench/build_linux.py", "tools/check_linux_package.py"):
+    path = os.path.join(ROOT, *rel.split("/"))
+    with open(path, "rb") as f:
+        src = f.read()
+    text = src.decode("utf-8")
+    with warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter("always")
+        compile(text, rel, "exec")            # 只编译,不执行、不写 .pyc:无效转义在这里报(3.11 及以前是 DeprecationWarning,之后是 SyntaxWarning)
+    out["escapes"] += [rel + ": " + str(w.message) for w in ws
+                       if issubclass(w.category, SyntaxWarning) or "invalid escape" in str(w.message).lower()]
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        # a, b = sha256_file(…):a 必须是「哈希名」,b 必须是「字节数名」(接反了不会报错,只会悄悄把字节数当哈希用)
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and not node.value.keywords \
+                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple) \
+                and all(isinstance(e, ast.Name) for e in node.targets[0].elts):
+            fn = node.value.func
+            if (fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")) == "sha256_file":
+                out["unpack"].append([rel, node.lineno, [e.id for e in node.targets[0].elts]])
+        if isinstance(node, ast.FunctionDef) and node.name == "smoke":
+            calls = {(n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", ""))
+                     for n in ast.walk(node) if isinstance(n, ast.Call)}
+            out["smoke_calls"] = {"package_facts": "package_facts" in calls, "smoke_object_line": "smoke_object_line" in calls,
+                                  "sha256_file": "sha256_file" in calls}
+emit(out)
+`)
+    const HASH = ["h", "sha", "digest"], SIZE = ["n", "size"]
+    expect(r.unpack.length, "两个脚本里这种解元组的地方本来有 6 处;一条都找不到说明这条用例自己失效了").toBeGreaterThanOrEqual(6)
+    for (const [file, line, names] of r.unpack as [string, number, string[]][]) {
+      expect(names, file + ":" + line).toHaveLength(2)
+      expect(HASH, file + ":" + line + " 接 sha256_file() 的返回值,第一个名字应是哈希名(h / sha / digest),现在是「" + names[0] + "」:接反了?").toContain(names[0])
+      expect(SIZE, file + ":" + line + " 的第二个名字应是字节数名(n / size),现在是「" + names[1] + "」").toContain(names[1])
+    }
+    expect(r.escapes, "文件里有无效的反斜杠转义(非原始字符串里的 \\T 之类)").toEqual([])
+    expect(r.smoke_calls, "smoke() 只经 package_facts() 取身份、经 smoke_object_line() 打印,不自己解 sha256_file() 的元组")
+      .toEqual({ package_facts: true, smoke_object_line: true, sha256_file: false })
   }, 60_000)
 })
 
@@ -1708,7 +1807,8 @@ try:
            "executables": res["executables"], "links": res["links"],
            "hashes_ok": {k: v["ok"] for k, v in res["hashes"].items()},
            "required_bad": [x["path"] for x in res["required"] if not x["ok"]],
-           "render_last": chk.render(res)[-1]}
+           "render_last": chk.render(res)[-1],
+           "link_names": sorted(n[len(TOP) + 1:] for n, e in bl.inspect_tar(tar)[0].items() if e["kind"] == "link")}
     def variant(plan_fn=None, tree_fn=None):
         w2 = tempfile.mkdtemp(dir=work)
         stage, top, bundle, zb, plan, _tar, kw = fake_package(w2)
@@ -1784,6 +1884,18 @@ try:
     bl.write_tar(plan3, t3, EPOCH)
     r3 = chk.check(t3, b3, z3, PAYLOAD_SRC)
     out["variants"]["python3_as_file"] = [r3["problems"], r3["ok"]]
+    # 真符号链接才能做的变体(POSIX):把夹具里那条 _py/lib/libtcl.so 改成指向一个不存在的名字 → check() 要把它列进 dangling 并点名
+    if os.name == "posix":
+        w4 = tempfile.mkdtemp(dir=work)
+        _s, top4, b4, z4, plan4, _t, _k = fake_package(w4)
+        os.remove(os.path.join(top4, "_py", "lib", "libtcl.so"))
+        os.symlink("libnope.so", os.path.join(top4, "_py", "lib", "libtcl.so"))
+        t4 = os.path.join(w4, "dangling.tar.gz")
+        bl.write_tar(plan_of(_s), t4, EPOCH)
+        r4 = chk.check(t4, b4, z4, PAYLOAD_SRC)
+        out["dangling"] = {"names": r4["links"]["dangling"], "ok": r4["ok"], "problems": r4["problems"]}
+    else:
+        out["dangling"] = "skipped"
     out["good_licenses"] = res["licenses"]
     out["good_rows"] = res["site_licenses"]
     out["good_libs"] = res["py_shared_libs"]
@@ -1795,7 +1907,21 @@ emit(out)
     expect(r.problems).toEqual([])
     expect(r.counts.entries).toBeGreaterThan(20)
     expect(r.counts.other).toBe(0)
-    expect(r.counts.links, "_py/bin/python3 必须是符号链接条目(Windows 上是手搓进条目表的)").toBe(1)
+    // 符号链接条目:名字与条数都要对上。POSIX 上夹具真建了两条——python3 → python3.11(必查的那一条),与 _py/lib/libtcl.so → libtcl9.0.so
+    // (用来验「共享库清单只算普通文件,不算符号链接」);Windows 上建不了符号链接,只有手搓进条目表的 python3 一条。
+    // ubuntu 首跑时这里写死了 1:条数跟着平台走,但每个平台上是几条、叫什么名字,都写死
+    const linkNames = POSIX ? ["_py/bin/python3", "_py/lib/libtcl.so"] : ["_py/bin/python3"]
+    expect(r.link_names, "tar 里实际的符号链接条目").toEqual(linkNames)
+    expect(r.counts.links, "check() 数出来的符号链接条数,要与 tar 里实际的逐条对得上").toBe(linkNames.length)
+    expect(r.links.absolute_or_outside, "没有指向包外或绝对路径的链接").toEqual([])
+    expect(r.links.dangling, "没有指不到东西的链接").toEqual([])
+    if (POSIX) {
+      expect(r.dangling.names).toEqual([P("_py/lib/libtcl.so")])
+      expect(r.dangling.ok).toBe(false)
+      expect(joined(r.dangling.problems)).toContain("符号链接指不到包里的任何条目:_py/lib/libtcl.so -> libnope.so")
+    } else {
+      expect(r.dangling).toBe("skipped")
+    }
     expect(r.required_bad).toEqual([])
     expect(Object.values(r.hashes_ok as Record<string, boolean>).every(Boolean)).toBe(true)
     expect(Object.keys(r.hashes_ok), "三件运行时 + 四份许可全文 + zcode 两件").toHaveLength(9)

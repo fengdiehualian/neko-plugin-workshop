@@ -31,10 +31,11 @@
   → 写一份 wb-studio.config.json(随机端口、openBrowser:false、engineMode:"cli"、engineCmd:[])
   和 runtime/apis.json(假的测试号)→ ./start.sh → 最多 30 秒等 /api/health 回 200 且 workspace 指向该目录 → 底座是随包 ZCode
   → 首页是主页 → _zcode/node _zcode/zcode.cjs --version 退 0 且输出里有登记的版本 → _py/bin/python3 -c "import pydantic, fastapi, httpx, psutil" 退 0
-  → _bin/bun --version → 收尾:停掉工坊进程、打印 runtime/studio.log 末尾、删掉冒烟目录。每一步的输出都进日志。
+  → _bin/bun --version → 收尾:停掉工坊进程、打印 runtime/studio.log 末尾(runtime/launcher-error.log 有内容时一并打印)、删掉冒烟目录。每一步的输出都进日志。
   为什么不解到 /tmp 或 mktemp:start.sh 有「临时目录守卫」——安装目录位于 /tmp/、/var/tmp/ 或 $TMPDIR 之下时它拒绝启动
-  (对应 start.cmd 的 \Temp\ 守卫:防止用户在压缩包预览里直接运行),没有也不该有绕过开关。所以这里解到 $HOME 之下,
+  (对应 start.cmd 的 \\Temp\\ 守卫:防止用户在压缩包预览里直接运行),没有也不该有绕过开关。所以这里解到 $HOME 之下,
   并且开头自己先查一遍:目录落在临时目录之下就停手并说明原因(--smoke-base 可换位置),不让它表现成一句莫名其妙的 start.sh 拒绝。
+  (这个文件头不是原始字符串:反斜杠要写成两个。少写一个,Python 3.12 起每次运行都会在日志里刷一行 SyntaxWarning。)
 """
 import argparse
 import json
@@ -64,6 +65,20 @@ SMOKE_WAIT_SEC = 30
 SMOKE_HTTP_TIMEOUT = 8
 
 
+# ---------------------------------------------------------------- 两个入口共用的小件
+
+def package_facts(tar_path):
+    """一个包文件的身份:{path(绝对路径), size(字节数), sha256}。离线复核的结果与冒烟开头那一行用的都是这一份。
+    别自己写 `_, sha = bl.sha256_file(…)`:sha256_file 返回的是 (哈希, 字节数),接反了不报错,只会悄悄把字节数当成哈希
+    (ubuntu 首跑的冒烟日志里「sha256=」那一栏印的就是字节数)。"""
+    return dict({"path": os.path.abspath(tar_path)}, **bl.file_facts(tar_path))
+
+
+def smoke_object_line(facts):
+    """冒烟开头那一行(人看的):路径、字节数、sha256。与离线复核报告第一段、SHA256SUMS-linux.txt 里的是同一个哈希,便于对着看。"""
+    return "冒烟对象:%s(%s 字节,sha256=%s)" % (facts["path"], format(facts["size"], ","), facts["sha256"])
+
+
 # ---------------------------------------------------------------- 离线复核
 
 def check(tar_path, bundle, zb, payload_source):
@@ -85,8 +100,7 @@ def check(tar_path, bundle, zb, payload_source):
     if not os.path.isfile(tar_path):
         bad.append("找不到这个文件:%s" % tar_path)
         return res
-    sha, size = bl.sha256_file(tar_path)
-    res["package"] = {"path": os.path.abspath(tar_path), "size": size, "sha256": sha}
+    res["package"] = package_facts(tar_path)
     # site_meta_match:_site 各 dist-info 的 METADATA 与 RECORD 顺手读出来(许可表与 RECORD 指纹要核)
     try:
         entries, hashes, blobs, _pax = bl.inspect_tar(tar_path, expect, bl.READ_NAMES, bl.site_meta_match)
@@ -419,9 +433,11 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
         steps.append({"step": name, "ok": True, "detail": detail, "seconds": round(time.time() - t, 1)})
         log("[冒烟 %02d] 通过  %s%s(%.1f 秒)" % (n, name, " — " + detail if detail else "", time.time() - t))
 
+    # 冒烟对象的身份只在这一处算:开头那一行给人看,结果 JSON 里的 package 给机器看,两处必须是同一个真哈希
+    # (冒烟流程里没有任何一步拿它去比对:包的完整性与登记核对是离线复核的事,那一步在同一次运行里先于冒烟跑)
     tar_path = os.path.abspath(tar_path)
-    _, sha = bl.sha256_file(tar_path)
-    log("冒烟对象:%s(%s 字节,sha256=%s)" % (tar_path, format(os.path.getsize(tar_path), ","), sha))
+    facts = package_facts(tar_path)
+    log(smoke_object_line(facts))
     home = os.environ.get("HOME") or os.path.expanduser("~")
     base = os.path.realpath(base_dir or os.path.join(home, "neko-linux-smoke"))
     # start.sh 的临时目录守卫:安装在 /tmp/、/var/tmp/、$TMPDIR 之下时它拒绝启动(没有也不该有绕过开关)。
@@ -445,7 +461,7 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
         if not os.path.isdir(root):
             raise bl.BuildError("解开后没有 %s/ 目录" % bl.TOP)
         n = sum(len(files) for _c, _d, files in os.walk(root))
-        return "GNU tar 解出 %d 个文件" % n
+        return "GNU tar 解出 %d 个文件与符号链接" % n
 
     def s_exec_bits():
         lost = [p for p in ("start.sh", "_bin/bun", "_zcode/node", "_py/bin/python3")
@@ -560,6 +576,9 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
         env = dict(os.environ, PYTHONPATH=os.path.join(root, "_site"))
         py = os.path.join(root, "_py", "bin", "python3")
         r = subprocess.run([py, "-c", SMOKE_IMPORT], cwd=root, env=env, capture_output=True, text=True, timeout=180)
+        if (r.stderr or "").strip():
+            # 通过也得让人看见它在错误输出上写了什么(告警之类只走 stderr,不看就等于被吞了)
+            log("    python -c \"import …\" 的 stderr(原样):\n    " + r.stderr.strip()[-1500:].replace("\n", "\n    "))
         if r.returncode != 0:
             raise bl.BuildError("退出码 %s:%s" % (r.returncode, (r.stderr or "").strip()[-400:]))
         r2 = subprocess.run([py, "-c", "import sys, pydantic, fastapi, httpx, psutil; "
@@ -567,6 +586,8 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
                                          "'| fastapi', fastapi.__version__, '| httpx', httpx.__version__, "
                                          "'| psutil', psutil.__version__)"],
                             cwd=root, env=env, capture_output=True, text=True, timeout=180)
+        if (r2.stderr or "").strip():
+            log("    打印版本那次的 stderr(原样):\n    " + r2.stderr.strip()[-1500:].replace("\n", "\n    "))
         return "退出码 0;%s" % (r2.stdout.strip() or SMOKE_IMPORT)
 
     def s_bun():
@@ -586,6 +607,17 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
             trouble.append(str(e))
         log("    runtime/studio.log 末尾:")
         tail_file(os.path.join(root, "runtime", "studio.log"), log)
+        # start.sh 把工坊的错误输出(没接住的异常、崩溃时的堆栈)追加到 launcher-error.log:有内容就原样打出来,不留在被删掉的目录里
+        err_log = os.path.join(root, "runtime", "launcher-error.log")
+        try:
+            err_size = os.path.getsize(err_log)
+        except OSError:
+            err_size = None
+        if not err_size:
+            log("    runtime/launcher-error.log:%s" % ("是空的(工坊没往错误输出写东西)" if err_size == 0 else "(没有这个文件)"))
+        else:
+            log("    runtime/launcher-error.log 有 %s 字节,末尾:" % format(err_size, ","))
+            tail_file(err_log, log)
         if keep:
             log("    冒烟目录保留:%s" % run_dir)
             tail = "冒烟目录保留在 %s" % run_dir
@@ -634,7 +666,7 @@ def smoke(tar_path, bundle, zb, log=print, keep=False, base_dir=""):
         except Exception as e:
             steps.append({"step": "收尾:停进程、打印日志、清理目录", "ok": False, "error": str(e), "seconds": round(time.time() - t, 1)})
             log("[冒烟 收尾] 失败:%s" % e)
-    return {"ok": all(s["ok"] for s in steps), "package": {"path": tar_path, "sha256": sha}, "dir": run_dir if keep else None,
+    return {"ok": all(s["ok"] for s in steps), "package": facts, "dir": run_dir if keep else None,
             "steps": steps}
 
 

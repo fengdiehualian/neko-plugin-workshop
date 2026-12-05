@@ -152,8 +152,17 @@ def sha256_stream(f):
 
 
 def sha256_file(path):
+    """返回 (十六进制哈希, 字节数)——哈希在前。接它的时候一律写 `h, n = sha256_file(…)`(或 `sha, size = …`):
+    顺序接反了不会报错,只会悄悄把字节数当成哈希用(ubuntu 首跑的冒烟日志里就印错过一次;单测按这个写法逐处核对)。
+    要的是「{size, sha256}」这种字典时用下面的 file_facts(),别自己解元组。"""
     with open(path, "rb") as f:
         return sha256_stream(f)
+
+
+def file_facts(path):
+    """{size, sha256}:一个文件的字节数与哈希,写法与 BUILD_INFO.json、linux_bundle.json 里的登记同形。"""
+    h, n = sha256_file(path)
+    return {"size": n, "sha256": h}
 
 
 def expected_mode(rel, kind):
