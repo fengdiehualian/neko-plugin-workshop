@@ -415,15 +415,16 @@ describe("workflow .github/workflows/linux-package.yml", () => {
     }
     return out
   }
-  test("两个触发入口:推到 linux-pkg 分支自动跑(迭代期用,把要试的提交推到这条分支上)+ 手动触发(发版用);权限只给读", () => {
-    // workflow_dispatch 的 workflow 文件必须在默认分支上才点得到(评审 H2):只靠手动触发,功能分支上第一次真跑起不来。
-    // push 触发没有这个限制,所以加了它(2026-12-06 临时:合并回 main 之前删掉 push 入口);手动触发留给发版时用
-    expect(yml).toMatch(/^on:\s*\n\s*push:\s*\n\s+branches:\s*\[linux-pkg\]\s*\n\s+workflow_dispatch:/m)
-    expect(yml).not.toMatch(/^\s*(pull_request|schedule):/m)
+  test("触发入口只有手动触发(发版用):推分支、推标签都不自动跑;权限只给读", () => {
+    // 2026-12-06 迭代期临时加过「推到 linux-pkg 分支就自动跑」(功能分支上点不到手动触发),合并回 main 之前已删掉。
+    // 不做成推标签自动跑:包里的 zcode 两件取自已发布的 Windows 安装包,要等发布完成之后再触发
+    expect(yml).toMatch(/^on:\s*\n\s+workflow_dispatch:/m)
+    expect(yml).not.toMatch(/^\s*(push|pull_request|schedule):/m)
+    expect(yml).not.toMatch(/linux-pkg/)
     expect(yml).toMatch(/\n\s+ref:\s*\n/)
     expect(yml).toMatch(/^permissions:\s*\n\s+contents: read\s*$/m)
   })
-  test("zcode_release 的默认值是 latest(不写死某个版本);push 触发时 ref 取触发的那个提交", () => {
+  test("zcode_release 的默认值是 latest(不写死某个版本);ref 留空时取触发的那个提交", () => {
     // 评审 M1:写死 v1.2.84 的话,它还没发的那几天按默认值跑就是白等一轮 404;之后它也不是「最新」
     expect(yml).toMatch(/zcode_release:\s*\n(?:\s+[^\n]*\n)*?\s+default: "latest"/)
     expect(yml).not.toMatch(/default:\s*"v\d+\.\d+\.\d+"/)
