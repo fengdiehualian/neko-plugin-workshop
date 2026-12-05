@@ -415,10 +415,10 @@ describe("workflow .github/workflows/linux-package.yml", () => {
     }
     return out
   }
-  test("两个触发入口:推到 linux-port 自动跑(在这条分支上迭代)+ 手动触发(发版用);权限只给读", () => {
-    // workflow_dispatch 的 workflow 文件必须在默认分支上才点得到(评审 H2):只靠手动触发,linux-port 上第一次真跑起不来。
-    // push 触发没有这个限制,所以加了它;手动触发留给发版时用
-    expect(yml).toMatch(/^on:\s*\n\s*push:\s*\n\s+branches:\s*\[linux-port\]\s*\n\s+workflow_dispatch:/m)
+  test("两个触发入口:推到 linux-pkg 分支自动跑(迭代期用,把要试的提交推到这条分支上)+ 手动触发(发版用);权限只给读", () => {
+    // workflow_dispatch 的 workflow 文件必须在默认分支上才点得到(评审 H2):只靠手动触发,功能分支上第一次真跑起不来。
+    // push 触发没有这个限制,所以加了它(2026-12-06 临时:合并回 main 之前删掉 push 入口);手动触发留给发版时用
+    expect(yml).toMatch(/^on:\s*\n\s*push:\s*\n\s+branches:\s*\[linux-pkg\]\s*\n\s+workflow_dispatch:/m)
     expect(yml).not.toMatch(/^\s*(pull_request|schedule):/m)
     expect(yml).toMatch(/\n\s+ref:\s*\n/)
     expect(yml).toMatch(/^permissions:\s*\n\s+contents: read\s*$/m)

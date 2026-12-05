@@ -3,15 +3,16 @@ name: Linux 首装包
 # Linux 首装包的组装与冒烟:workbench/build_linux.py 组装 → tools/check_linux_package.py 离线复核 → 真机冒烟。
 #
 # 两个触发入口:
-#   · 推到 linux-port 就自动跑一遍——在这条分支上迭代用。手动触发(workflow_dispatch)的 workflow 文件必须在默认分支上
-#     才点得到,而这套改动先落在 linux-port 上,只靠手动触发第一次真跑根本起不来(评审 H2)。push 触发没有这个限制。
+#   · 推到 linux-pkg 分支就自动跑一遍——迭代期用:把要试的那个提交推到这条分支上即可(2026-12-06 临时;合并回 main
+#     之前这一条要删掉,发版只留手动触发)。手动触发(workflow_dispatch)的 workflow 文件必须在默认分支上才点得到,
+#     而这套改动先落在功能分支上,只靠手动触发第一次真跑根本起不来(评审 H2)。push 触发没有这个限制。
 #   · 发版时用手动触发:自己指定打哪个提交、从哪个 release 取 zcode 两件。
 #
 # 产物不在这里发布:上传为 artifact,复核无误后再由发布流程挂到 release 上。
 # 这个 workflow 不需要任何写权限(不推代码、不建 release),所以 permissions 只给 contents: read。
 on:
   push:
-    branches: [linux-port]
+    branches: [linux-pkg]
   workflow_dispatch:
     inputs:
       ref:
@@ -25,6 +26,11 @@ on:
 
 permissions:
   contents: read
+
+# 同一个引用上连推两次时只跑最新的一次(一次组装要十几分钟,旧的那次结果没人要)
+concurrency:
+  group: linux-package-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   PKG_NAME: N.E.K.O.PluginWorkshop-linux-x64.tar.gz
