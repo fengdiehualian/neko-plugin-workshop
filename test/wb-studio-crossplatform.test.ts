@@ -58,8 +58,8 @@ type StartOpts = {
   prepare?: (dir: string) => void
   /** 并进 wb-studio.config.json 的键 */
   config?: Record<string, unknown> | ((dir: string) => Record<string, unknown>)
-  /** 并进子进程的环境变量 */
-  env?: Record<string, string>
+  /** 并进子进程的环境变量;要限制 PATH 之类「prepare 里才定下来的值」时写成函数(拿到工坊目录,prepare 之后才取值) */
+  env?: Record<string, string> | ((dir: string) => Record<string, string>)
   /** 缺省 true:注 WB_STUDIO_NOWINDOW,不去开窗口 */
   nowindow?: boolean
 }
@@ -104,7 +104,14 @@ async function startStudio(opts: StartOpts = {}): Promise<Studio> {
       ...extra,
     }, null, 2) + "\n", "utf8")
 
-    const env: Record<string, string | undefined> = { ...process.env, ...(opts.env || {}) }
+    // env 可以写成函数:拿到工坊目录、在 prepare 之后才取值。假程序是 prepare 里才放进目录的,写死成对象的话取值发生在
+    // prepare 之前 —— 「env: { PATH: bin }」里的 bin 那时还是空串,工坊拿到的 PATH 是空的,假程序根本不在 PATH 上,用例跑的
+    // 其实是这台机器上真的 chromium / xdg-open(第一次上 ubuntu 时「开窗口」那三条就是这么红的,其中一条还碰巧是绿的)
+    const extraEnv = typeof opts.env === "function" ? opts.env(dir) : (opts.env || {})
+    if (extraEnv.PATH !== undefined && !extraEnv.PATH) {
+      throw new Error("startStudio:env 里的 PATH 是空的。要限制 PATH 就写成函数:(dir) => ({ PATH: <prepare 里建的那个目录> })")
+    }
+    const env: Record<string, string | undefined> = { ...process.env, ...extraEnv }
     if (opts.nowindow !== false) env.WB_STUDIO_NOWINDOW = "1"
     else delete env.WB_STUDIO_NOWINDOW
     const proc = spawn(process.execPath, [join(dir, "wb-studio.mjs")], {
@@ -340,14 +347,15 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
     mkdirSync(bin, { recursive: true })
     return bin
   }
+  /** 让工坊只认 fake-bin 里的程序。必须是函数:对象写法 { PATH: bin } 在 prepare 之前就取值,bin 那时是空串(见 startStudio) */
+  const onlyFakeBin = (dir: string) => ({ PATH: join(dir, "fake-bin") })
 
   test.skipIf(WIN)("找不到浏览器也找不到 xdg-open(精简桌面/WSL):日志里说一声,服务照常活着,锁文件不写浏览器路径", async () => {
-    let bin = ""
     const s = await startStudio({
-      prepare: (dir) => { bin = emptyBin(dir) },
+      prepare: (dir) => { emptyBin(dir) },
       // openMode browser:不管机器上装没装浏览器都走「系统浏览器」这条回退
       config: { openBrowser: true, openMode: "browser" },
-      env: { PATH: bin },
+      env: onlyFakeBin,
       nowindow: false,
     })
     try {
@@ -355,7 +363,9 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       await sleep(4000)
       expect(s.alive(), "找不到打开命令不该让服务退出。输出:\n" + s.out().slice(-1500)).toBe(true)
       expect((await fetch(s.base + "/api/health")).status).toBe(200)
-      expect(s.out()).toContain("没能打开系统浏览器")
+      // 走的是「找不到命令」那条路(error 事件),不是「命令在、退出码非 0」那条:PATH 上只有那个空目录
+      expect(s.out()).toContain("没能打开系统浏览器(找不到 xdg-open,或这个桌面没设默认浏览器)")
+      expect(s.out()).not.toContain("没能打开系统浏览器(xdg-open 退出码")
       expect(s.out()).toContain(`请在终端里执行 xdg-open "${s.base}"`)
       // 锁文件照写(没准是上次异常退出留下的),但浏览器路径只在真找到时才写
       const lock = readFileSync(join(s.dir, "runtime", "studio.lock"), "utf8")
@@ -383,7 +393,7 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
         chmodSync(xdg, 0o755)
       },
       config: { openBrowser: true, openMode: "app" },
-      env: { PATH: bin },
+      env: onlyFakeBin,
       nowindow: false,
     })
     try {
@@ -418,7 +428,7 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
         writeFileSync(join(d, "workspace", "hello.txt"), "hi", "utf8")
       },
       config: { openBrowser: true, openMode: "browser" },
-      env: { PATH: bin },
+      env: onlyFakeBin,
       nowindow: false,
     })
     try {
@@ -465,7 +475,7 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
         chmodSync(join(bin, "chromium"), 0o755)
       },
       config: { openBrowser: true, openMode: "app" },
-      env: { PATH: bin },
+      env: onlyFakeBin,
       nowindow: false,
     })
     try {
