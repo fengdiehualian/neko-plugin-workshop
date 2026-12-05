@@ -508,6 +508,40 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
   }, 90000)
 })
 
+// ---------------------------------------------------------------- 帮助卡片:只在一个平台上成立的话跟着平台走
+
+// ❓ 帮助卡片(HELP_DOC)里有两句是只对 Windows 成立的:Windows 包自带的 Python 没有 venv;双击 start.cmd 之后窗口没出现要看记事本、查杀毒软件。
+// 服务端按所在平台取值(页面脚本自己不判断)。这条在两个平台上都跑:Windows 上验原句一个字没变,别的平台上验换成那边成立的说法
+describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着平台走", () => {
+  test("真的起一个实例,看它发出来的页面里那两句", async () => {
+    // 没配模型服务时首页是引导页(SETUP_PAGE),帮助卡片在正式页面(PAGE)里:先种一套 API
+    const s = await startStudio({ prepare: (dir) => seedApis(dir) })
+    try {
+      const html = await (await fetch(s.base + "/")).text()
+      const i = html.indexOf("const HELP_DOC=[")
+      expect(i, "页面里找不到 HELP_DOC").toBeGreaterThanOrEqual(0)
+      const help = html.slice(i, html.indexOf("const helpModal=", i))
+      if (WIN) {
+        // Windows:两句原句逐字都在(连页面脚本里 runtime\\studio.log 的转义一起)
+        expect(help).toContain("工坊自带的 Python 没有 venv,这一步要完整版的 Python 或者 uv,装好后在 wb-studio.config.json 的 sandboxPython 里填它的路径。")
+        expect(help).toContain("'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。'")
+        expect(help).not.toContain("./start.sh")
+        expect(help).not.toContain("Linux 首装包")
+      } else {
+        // 别的平台:首装包自带的 Python 带 venv,以面板的探测为准(不说死);启动脚本是在终端里运行的 ./start.sh
+        expect(help).toContain("Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。")
+        expect(help).toContain("'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,")
+        // 只在 Windows 上成立的三样不许出现:「用记事本打开」、杀毒软件、「自带的 Python 没有 venv」
+        expect(help).not.toContain("用记事本打开")
+        expect(help).not.toContain("杀毒软件")
+        expect(help).not.toContain("没有 venv")
+      }
+    } finally {
+      await s.stop()
+    }
+  }, 60000)
+})
+
 // ---------------------------------------------------------------- 源码断言:Windows 的分支原样,别的平台各就各位
 
 describe("源码断言:每处改动在 Windows 上走的还是原来的分支", () => {
@@ -651,5 +685,15 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
   test("规格 8:导出 Markdown 的产物名同时按 / 和 \\\\ 拆;端口被占的提示按平台点名启动脚本", () => {
     expect(src).toContain("String(a).split(/[\\\\/]/).pop()")
     expect(src).toContain('用 ${process.platform === "win32" ? "start.cmd" : "start.sh"} 或浏览器直接打开')
+  })
+
+  test("规格 9:帮助卡片里两句只在 Windows 上成立的话由服务端按平台取值;Windows 的原句逐字不变", () => {
+    const help = between("const HELP_DOC=[", "const helpModal=")
+    // 「试运行沙箱」里关于 venv 的那半句:Windows 原句;别的平台说首装包自带的 Python 带 venv,并以面板的探测为准,不说死
+    expect(help).toContain('装依赖要联网;${process.platform === "win32" ? "工坊自带的 Python 没有 venv,这一步要完整版的 Python 或者 uv,装好后在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}\',')
+    // 「排查指引」的第一句:Windows 原句(连页面脚本里 runtime\\studio.log 的转义一起逐字);别的平台换成在终端里运行 ./start.sh
+    expect(help).toContain('${process.platform === "win32" ? "\'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。\'" : "\'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,翻到最后几行——有报错就照着改(常见:这台机器没有图形桌面、或桌面没设默认浏览器;N.E.K.O 路径不对)。\'"},')
+    // 是服务端按平台取值,不是页面前端自己判断
+    expect(help).not.toContain("navigator.platform")
   })
 })

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset } from "../wb-agent-lib.mjs"
+import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, planUpdateTarget } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #6:自动更新必须校验包完整性,且不允许被环境变量指到远端「换包」
 const HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -27,6 +27,100 @@ describe("expectedSha256:从源里取发布时登记的校验值", () => {
   })
   test("正文只提到 SHA256 却没有 64 位串 → 空串", () => {
     expect(expectedSha256({ assets: [], notes: "SHA256:略" })).toBe("")
+  })
+})
+
+// 纵深防御:资产里的校验值只认这次真的会下载的那一份,挑法和 resolveReleaseSources 是同一套(pickReleaseAsset)。
+// studio 的两个通道传进来的资产列表本来就只有选中的那一个(GitHub 只留 pickReleaseAsset 选中的;码云是选中的那一个,
+// 或者没有单文件时的分卷),所以这不是现在的故障点;防的是「哪天有人把整份资产列表原样传进来」—— Linux 的包带着校验值
+// 排在前面时,不能拿它的哈希去和签名清单比。下面 (a)(b)(c) 是调用处的三种真实形状:新结果必须与改之前逐字相同,不更严也不更松
+describe("expectedSha256:资产里的校验值只认这次真的会下载的那一份", () => {
+  type Src = { source?: string; version?: string; notes: string; assets: Array<{ name?: string; url?: string; size?: number; digest?: string; sha256?: string }> }
+  /** 改之前的写法(按顺序取第一个带校验值的资产,再退回正文),留在用例里当对照 */
+  const before = (src: Src | null) => {
+    for (const a of (src && src.assets) || []) {
+      for (const raw of [a && a.digest, a && a.sha256]) {
+        const m = String(raw || "").match(/([0-9a-f]{64})/i)
+        if (m) return m[1].toLowerCase()
+      }
+    }
+    const m = String((src && src.notes) || "").match(/SHA256[^0-9a-f]{0,16}([0-9a-f]{64})/i)
+    return m ? m[1].toLowerCase() : ""
+  }
+  const setup = (digest: string) => ({ name: "N.E.K.O.PluginWorkshop-Setup.exe", url: "u", size: 71670272, digest })
+  /** 发布说明里的「## 校验」段(大写 hex + 反引号),和真实发布一个样子 */
+  const NOTES = "更新内容\n\n## 校验\n\n- 大小:71,670,272 字节\n- SHA256:`" + HEX.toUpperCase() + "`\n"
+
+  test("(a) 资产带 digest(GitHub 通道的形状):核对用的就是它的 digest;和签名清单对不上照样拒", () => {
+    const src: Src = { source: "github", version: "1.3.0", assets: [setup("sha256:" + HEX)], notes: NOTES.replace(HEX.toUpperCase(), OTHER) }
+    expect(expectedSha256(src)).toBe(HEX)
+    expect(expectedSha256(src)).toBe(before(src))
+    expect(verifyUpdateIntegrity(src, HEX).ok).toBe(true)
+    expect(verifyUpdateIntegrity(src, OTHER).ok).toBe(false)
+    const two = [src, { ...src, source: "gitee" }]
+    expect(planUpdateTarget(two, { sha: HEX }).ok).toBe(true)
+    expect(planUpdateTarget(two, { sha: OTHER }).ok).toBe(false)
+  })
+
+  test("(b) 资产不带 digest(码云通道的形状)、正文里有 SHA256:退回正文的「## 校验」段;分卷也一样", () => {
+    const src: Src = { source: "gitee", version: "1.3.0", assets: [setup("")], notes: NOTES }
+    expect(expectedSha256(src)).toBe(HEX)
+    expect(expectedSha256(src)).toBe(before(src))
+    expect(verifyUpdateIntegrity(src, HEX).ok).toBe(true)
+    expect(verifyUpdateIntegrity(src, OTHER).ok).toBe(false)
+    const parts: Src = { source: "gitee", version: "1.3.0", notes: NOTES, assets: [
+      { name: "N.E.K.O.PluginWorkshop-Setup.exe.part1", url: "u", size: 1, digest: "" },
+      { name: "N.E.K.O.PluginWorkshop-Setup.exe.part2", url: "u", size: 1, digest: "" },
+    ] }
+    expect(expectedSha256(parts)).toBe(HEX)
+    expect(expectedSha256(parts)).toBe(before(parts))
+  })
+
+  test("(c) 资产不带 digest、正文里也没有:给空串 → 有签名清单就按清单核对,没有就拒装(不是静默跳过)", () => {
+    const src: Src = { source: "gitee", version: "1.3.0", assets: [setup("")], notes: "本版修复若干问题" }
+    expect(expectedSha256(src)).toBe("")
+    expect(expectedSha256(src)).toBe(before(src))
+    // 有验签过的清单:按清单的哈希核对下载下来的包
+    expect(verifyUpdateIntegrity(src, HEX, HEX).ok).toBe(true)
+    expect(verifyUpdateIntegrity(src, OTHER, HEX).ok).toBe(false)
+    const two = [src, { ...src, source: "github" }]
+    const withManifest = planUpdateTarget(two, { sha: HEX }) as { ok: boolean; sha: string; trustRoot: string }
+    expect(withManifest.ok).toBe(true)
+    expect(withManifest.sha).toBe(HEX)
+    expect(withManifest.trustRoot).toBe("manifest")
+    // 没有清单:单渠道直接拒;两个渠道说法一致可以走到下载,但下完拿不到校验值,照样不装
+    expect(planUpdateTarget([src], {}).ok).toBe(false)
+    const noManifest = planUpdateTarget(two, {}) as { ok: boolean; sha: string; trustRoot: string }
+    expect(noManifest.ok).toBe(true)
+    expect(noManifest.sha).toBe("")
+    const refuse = verifyUpdateIntegrity(src, HEX, noManifest.sha)
+    expect(refuse.ok).toBe(false)
+    expect(refuse.reason).toContain("没有登记校验值")
+  })
+
+  test("防的是这种形状:整份资产列表原样传进来,Linux 的 tar.gz 带着校验值排在最前面 —— 取的仍是 Setup.exe 的", () => {
+    const assets = [
+      { name: "N.E.K.O.PluginWorkshop-1.3.0-linux-x64.tar.gz", url: "u", size: 1, digest: "sha256:" + OTHER },
+      { name: "N.E.K.O.PluginWorkshop-Setup-1.3.0.exe", url: "u", size: 1, digest: "sha256:" + HEX },
+    ]
+    expect(expectedSha256({ assets, notes: "" })).toBe(HEX)
+    expect(before({ assets, notes: "" })).toBe(OTHER) // 改之前拿的是排在前面的 Linux 包的哈希
+    const sources: Src[] = [
+      { source: "github", version: "1.3.0", notes: "", assets },
+      { source: "gitee", version: "1.3.0", notes: "", assets },
+    ]
+    const p = planUpdateTarget(sources, { sha: HEX }) as { ok: boolean; sha: string; channels: string[]; reason: string }
+    expect(p.ok, p.reason).toBe(true)
+    expect(p.sha).toBe(HEX)
+    expect(p.channels).toEqual(["github", "gitee"])
+  })
+
+  test("挑不出目标资产时(分卷、没有名字的自制源)照老规矩:本平台的资产里谁带校验值用谁;只有别的平台的资产带校验值就不认它", () => {
+    expect(expectedSha256({ assets: [{ name: "a.part1" }, { name: "a.part2", sha256: HEX }], notes: "" })).toBe(HEX)
+    expect(expectedSha256({ assets: [{ digest: "sha256:" + HEX }], notes: "" })).toBe(HEX)
+    const linuxOnly = [{ name: "N.E.K.O.PluginWorkshop-1.3.0-linux-x64.tar.gz", url: "u", size: 1, digest: "sha256:" + OTHER }]
+    expect(expectedSha256({ assets: linuxOnly, notes: NOTES })).toBe(HEX)
+    expect(expectedSha256({ assets: linuxOnly, notes: "没有校验信息" })).toBe("")
   })
 })
 

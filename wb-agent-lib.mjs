@@ -1304,7 +1304,13 @@ export function formatExpertBlock(pack, leadText = "", maxChars = 2200, disabled
 // GitHub 资产另有 digest 字段;两边都取一遍,谁有用谁。
 export function expectedSha256(src) {
   const assets = (src && src.assets) || []
-  for (const a of assets) {
+  // 资产里的校验值只认「这次真的会下载的那一份」,挑法和 resolveReleaseSources 是同一套(pickReleaseAsset)。
+  // 同一个 release 以后会同时挂 Windows 与 Linux 的包:按「谁排前面用谁」的话,别的平台的包排在前头就会拿它的哈希去和
+  // 签名清单比,明明对得上也判成对不上。挑不出目标资产时(分卷、没有名字的自制源)照老规矩:本平台的资产里谁带校验值用谁;
+  // 都没有再退回正文的「## 校验」段
+  const picked = pickReleaseAsset(assets)
+  const candidates = picked ? [picked] : assets.filter((a) => a && !isOtherPlatformAsset(a.name))
+  for (const a of candidates) {
     for (const raw of [a && a.digest, a && a.sha256]) {
       const m = String(raw || "").match(/([0-9a-f]{64})/i)
       if (m) return m[1].toLowerCase()
