@@ -31,6 +31,9 @@ import {
 //   · 杀树先 taskkill /T /F,不先 child.kill()(case.tree 的孙进程是 detached 起的)
 //   · 工坊退出时在 process.on("exit") 里同步杀树(「工坊退出时同步杀树」那一组)
 //   · spawn 当场抛出(ENAMETOOLONG)与 error 事件(ENOENT)两种起不来都要接
+// 非 Windows 上杀树是另一套写法(先沿 /proc 把后代收集齐,再一起发信号;见 runner 的「非 Windows:按进程树收」):
+// case.tree 那两条在 ubuntu 上同样要绿 —— POSIX 上 detached 起的孙进程另起了一个会话,光给进程组发信号到不了它。
+// 另有两组只在别的平台上有意义的断言(退出码 128 + 信号号、阶段进程退了之后的补刀),Windows 上走 taskkill 也一样要绿。
 // 全部在临时目录里跑,不碰任何工坊实例。会挂着的剧本由用例收尾:先 stop,再按 pid 兜底。
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -215,6 +218,10 @@ function sweep(...pids: unknown[]) {
     else { try { process.kill(p as number, "SIGKILL") } catch { /* 已经没了 */ } }
   }
 }
+
+/** 删掉一个链接本身,不碰它指向的东西。symlinkSync(…, "junction") 在 Windows 上建的是目录联接(reparse point),要用 rmdir;
+ *  在 POSIX 上类型参数不起作用,建出来的就是符号链接 —— 对它 rmdir 报 ENOTDIR,得用 unlink。 */
+const removeLink = (p: string) => (WIN ? rmdirSync : unlinkSync)(p)
 
 /** 收掉一次还在跑的试运行:先走 runner 的停止,再同步杀树,最后按 pid 兜底。 */
 async function settle(state: Rec, ...extraPids: unknown[]) {
@@ -616,12 +623,62 @@ describe("runner:按 PID 停止与杀树(方案 6.6)", () => {
       expect(run.stopFailed).toBe("")
       expect(run.spawnError).toBe("")
       expect(run.endedAt).not.toBe(null)
-      // 这两条是关键:孙进程是 detached 起的(照 forge 起宿主的方式),
-      // 只有「父进程还活着时 taskkill /T」收得到它;先 child.kill() 的话它就成孤儿了
+      // 这两条是关键:孙进程是 detached 起的(照 forge 起宿主的方式)。Windows 上只有「父进程还活着时 taskkill /T」
+      // 收得到它(先 child.kill() 的话它就成孤儿了);POSIX 上它另起了一个会话,光给进程组发信号到不了 ——
+      // runner 先沿 /proc 的父子关系把后代收集齐再一起发,所以这边同样收得到
       expect(await waitDead(pids.parent)).toBe(true)
       expect(await waitDead(pids.grand)).toBe(true)
     } finally {
       await settle(state, pids.parent, pids.grand)
+    }
+  }, 60_000)
+
+  test("阶段进程收到 SIGTERM 就退了、它的子进程不理:3 秒后补的 SIGKILL 把留下的子进程也收掉(和 taskkill /T 一样,不留孤儿)", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const r = start(shop, state, { entry: "case.treeStubborn" })
+    let pids: Rec = { parent: null, grand: null }
+    try {
+      expect(r.ok).toBe(true)
+      // 等子进程把「不理 SIGTERM」的处理器挂上(它挂好之后写 <ROOT>/fake-ready),不然下面证明不了是补刀收掉的
+      const ready = join(shop.root, "fake-ready")
+      const deadline = Date.now() + 15_000
+      while (!existsSync(ready) && state.cur.alive && Date.now() < deadline) await sleep(25)
+      expect(existsSync(ready), "假脚本没有把不理 SIGTERM 的子进程起起来。已有的事件行:" + textsOf(state).join(" | ")).toBe(true)
+      pids = JSON.parse(readFileSync(join(shop.root, "fake-tree.json"), "utf8"))
+      const res = (await stopSandboxRun(state, r.run.id)) as Rec
+      expect(res).toMatchObject({ ok: true, stopped: true, stopFailed: "" })
+      expect(await waitDead(pids.parent)).toBe(true)
+      if (!WIN) expect(pidAlive(pids.grand), "子进程不理 SIGTERM,这时应当还活着").toBe(true)
+      // 关键:补刀不能因为阶段进程自己已经退了就不发。只对阶段进程那一个句柄动手、或者补刀前先看它退没退的,收不到它
+      expect(await waitDead(pids.grand, 8000)).toBe(true)
+    } finally {
+      await settle(state, pids.parent, pids.grand)
+    }
+  }, 60_000)
+
+  test("被信号结束的阶段进程也记下退出码,不给页面留 null:别的平台是 128 + 信号号(不理 SIGTERM 的等 SIGKILL,记 137),Windows 是 1", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const r = start(shop, state, { entry: "case.stubborn" })
+    try {
+      expect(r.ok).toBe(true)
+      // 等它挂好 SIGTERM 处理器并发出第二条事件:之后收掉它的一定是 SIGKILL,退出码才是确定的
+      const deadline = Date.now() + 15_000
+      while (textsOf(state).length < 2 && state.cur.alive && Date.now() < deadline) await sleep(25)
+      expect(textsOf(state).length).toBe(2)
+      const res = (await stopSandboxRun(state, r.run.id)) as Rec
+      expect(res).toMatchObject({ ok: true, stopped: true, stopFailed: "" })
+      const run = await waitEnd(state)
+      expect(run.stopped).toBe(true)
+      expect(run.exitCode, "按停止结束的进程要有退出码").toBe(WIN ? 1 : 137)
+      expect(state.cur.stages[0].exitCode).toBe(WIN ? 1 : 137)
+    } finally {
+      await settle(state)
     }
   }, 60_000)
 
@@ -1648,7 +1705,7 @@ describe("runner:插件源码摘要", () => {
       expect(digestPluginDir(a)).toBe(viaLink)
     }
     // 和「把链接换成它指向的那份内容」是同一个摘要:copytree 复制出来的正是这个样子
-    rmdirSync(join(a, "linked_dir"))
+    removeLink(join(a, "linked_dir"))
     if (fileLinked) unlinkSync(join(a, "linked_file.py"))
     touch(join(a, "linked_dir", "v.py"), "x = 1\n")
     if (fileLinked) touch(join(a, "linked_file.py"), "y = 1\n")
@@ -1663,7 +1720,7 @@ describe("runner:插件源码摘要", () => {
       expect(await digestPluginDirAsync(a)).toBe(withLoop)
     } finally {
       // 收尾时只删链接本身:afterAll 的 rmSync 不该碰到一个绕回自己的 junction
-      for (const j of ["dangling", "loop"]) { try { rmdirSync(join(a, j)) } catch { /* 已经不在了 */ } }
+      for (const j of ["dangling", "loop"]) { try { removeLink(join(a, j)) } catch { /* 已经不在了 */ } }
     }
   })
 })
@@ -1833,9 +1890,11 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
 
 // ---------------------------------------------------------------- Linux 版:整组一起收(方案 6.6 在非 Windows 上的对应)
 
-// case.tree 的孙进程是 detached 起的:Windows 上 taskkill /T 照样收得到,POSIX 上 detached 是另起一个会话,按进程组发信号
-// 到不了它。这一组用的是另一份最小的假 forge:子进程**不带 detached**(和阶段进程同一个进程组),这是非 Windows 上
-// 「杀树」承诺得到的范围。Windows 上这两条走原来的 taskkill /T,一样要绿 —— 顺手钉住那边的写法没被改坏。
+// case.tree 的孙进程是 detached 起的:Windows 上 taskkill /T 照样收得到;POSIX 上 detached 是另起一个会话,光给进程组发信号
+// 到不了它 —— runner 先沿 /proc 的父子关系把后代收集齐再一起发信号,所以上面「停止本次试运行」「工坊退出时同步杀树」
+// 那两条在 ubuntu 上同样要绿。这一组钉的是另一种形态,也是 forge 在 POSIX 上的真实起法:子进程**不带 detached**、和阶段进程
+// 同一个进程组(sandbox.py:711-717 不加任何旗标),靠的是「阶段进程 detached 起 + 给整组发信号」。
+// Windows 上这两条走原来的 taskkill /T,一样要绿 —— 顺手钉住那边的写法没被改坏。
 
 /** 最小的假 forge:run 时发一条事件,再起一个不带 detached 的长命子进程,把两个 pid 写进 <ROOT>/fake-group.json,自己挂着。 */
 const GROUP_FAKE = `

@@ -768,6 +768,34 @@ export async function driveAgent(opts) {
   }
 }
 
+// ---------- 用户给的文件名的越界判定(纯逻辑,便于单测;调用方 wb-studio.mjs 的 /api/upload) ----------
+// 「这个名字算不算绝对路径、算不算往上走」不能看当前平台。node:path 的 resolve()/isAbsolute() 是按当前平台解释路径的:
+// Windows 上 C:\evil.txt、\\server\share\evil.txt、..\evil.txt 一眼就是越界;Linux 上它们只是带反斜杠的普通文件名,
+// resolve() 看不出任何问题,于是同一个名字在 Windows 上被拒、在 Linux 上被当成普通文件名收下。
+// 两边的口径要一致:不管在哪个平台上跑,这些写法一律不当普通文件名。判的是**原始名字**,两种分隔符(/ 和 \)都认。
+
+/** 原始文件名按「任一平台的规矩」会不会离开它该待的目录。返回 "absolute"(绝对路径)/ "up"(有往上走的 ..)/ ""(不会)。
+ *  绝对路径:POSIX 的 /…;Windows 的盘符路径(C:\…、C:/…,单独一个 C:,以及 C:evil.txt 这种不带分隔符的「盘符相对」写法 ——
+ *  Windows 上它相对的是那个盘的当前目录,同样不在 uploads 里)、UNC 与设备路径(\\server\share、\\?\C:\…,斜杠写成 / 的
+ *  也一样)、不带盘符的根相对路径(\Windows\…)。
+ *  往上走:逐段走一遍,.. 抵掉一段,抵到头上(已经没有可抵的又来一个 ..)就是越界 —— 和 resolve() 是同一个算法,
+ *  a/../b 这种走完还在目录里的不算。 */
+export function pathEscapeKind(raw) {
+  const s = String(raw ?? "")
+  if (/^[\\/]/.test(s) || /^[A-Za-z]:/.test(s)) return "absolute"
+  let depth = 0
+  for (const seg of s.split(/[\\/]+/)) {
+    if (seg === "" || seg === ".") continue
+    if (seg === "..") {
+      if (depth === 0) return "up"
+      depth--
+    } else {
+      depth++
+    }
+  }
+  return ""
+}
+
 /**
  * CLI 底座驱动(engineMode:"cli",任意 Agent CLI 可插拔引擎)
  *

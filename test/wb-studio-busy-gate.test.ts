@@ -16,8 +16,9 @@ import { fileURLToPath } from "node:url"
 //   · POST /api/task(再来一个)→ 429「上一个任务还没完成」(同一 busy 家族的既有门禁,顺带钉住)
 //
 // 怎么让 busy 确定为 true:engineMode "cli" + engineCmd 指向一个会挂 ~60 秒的本机命令
-// (cmd /c ping -n 60 127.0.0.1;{stdin} 占位符满足 cliEngineReady 的要求,任务文本走管道,
-//  ping 不读 stdin 照常跑)。POST /api/task 发出后轮询 GET /api/health 的 busy 字段,
+// (Windows 是 cmd /c ping -n 60 127.0.0.1;别的平台没有 cmd,换成 sh -c "sleep 60"。两个都是裸命令,
+//  由 driveAgentCli 在 PATH 上找到;{stdin} 占位符满足 cliEngineReady 的要求,任务文本走管道,它们都不读 stdin 照常跑)。
+// POST /api/task 发出后轮询 GET /api/health 的 busy 字段,
 // 看到 busy=true 才打 429 断言——保证「任务真的在跑」,不拿竞态当通过。
 //
 // 起实例惯例照抄 wb-studio-model-switch.test.ts:临时目录 + 随机端口 + 预写 runtime/apis.json
@@ -26,6 +27,7 @@ import { fileURLToPath } from "node:url"
 // 不覆盖:idle 状态下 /api/update start 的真实下载链(会发网络请求,归 check-page/发版手测)。
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const WIN = process.platform === "win32"
 
 /** 拿一个空闲端口:先让 OS 分配,立刻释放,再交给被测进程。 */
 function freePort(): Promise<number> {
@@ -58,7 +60,7 @@ const seedApis = () => ({
   ],
 })
 
-/** 在临时目录起一个实例(CLI 底座=挂 60 秒的 ping),等到 /api/health 能回话。 */
+/** 在临时目录起一个实例(CLI 底座=挂 60 秒的 ping / sleep),等到 /api/health 能回话。 */
 async function startStudio(): Promise<Studio> {
   const dir = mkdtempSync(join(tmpdir(), "wbstudio-busy-"))
   let child: ReturnType<typeof spawn> | null = null
@@ -87,9 +89,10 @@ async function startStudio(): Promise<Studio> {
     writeFileSync(join(dir, "wb-studio.config.json"), JSON.stringify({
       port,
       engineMode: "cli",
-      // 会挂 ~60 秒的底座命令:任务文本经 {stdin} 管道进去(ping 不读,照常跑),
-      // busy 在任务结束前保持 true——正好是 429 门禁要的「任务进行中」
-      engineCmd: ["cmd", "/c", "ping -n 60 127.0.0.1", "{stdin}"],
+      // 会挂 ~60 秒的底座命令:任务文本经 {stdin} 管道进去(ping / sleep 都不读,照常跑),
+      // busy 在任务结束前保持 true——正好是 429 门禁要的「任务进行中」。
+      // Windows 是 cmd /c ping;别的平台没有 cmd(Linux 上起不来,任务立刻结束,busy 一闪就复位),换 sh -c "sleep 60"
+      engineCmd: WIN ? ["cmd", "/c", "ping -n 60 127.0.0.1", "{stdin}"] : ["sh", "-c", "sleep 60", "{stdin}"],
       openBrowser: false,
       openMode: "browser",
       workspace: "./workspace",

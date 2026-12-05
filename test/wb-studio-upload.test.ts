@@ -5,6 +5,8 @@ import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+// @ts-expect-error js 模块无类型声明
+import { pathEscapeKind } from "../wb-agent-lib.mjs"
 
 // /api/upload 的端到端:真的起一个实例(临时 workspace + 随机端口),按真实 HTTP 打上传接口。
 // 起实例的惯例照抄同目录 wb-studio-smoke.test.ts:主文件 + wb-agent-lib.mjs + src/ 复制进临时目录,
@@ -169,7 +171,8 @@ describe("wb-studio /api/upload", () => {
   test("name 含 ../ 穿越 → 400,且任何位置都不落盘", async () => {
     const s = await startStudio()
     try {
-      for (const name of ["../evil.txt", "..\\evil.txt", "..", "a/../../evil.txt"]) {
+      // 反斜杠的写法在两个平台上都要拒:Linux 上 node:path 不把它当分隔符,光靠 resolve() 会当成普通文件名放行
+      for (const name of ["../evil.txt", "..\\evil.txt", "..", "a/../../evil.txt", "a\\..\\..\\evil.txt", "..\\..\\evil.txt", "a/..\\..\\evil.txt"]) {
         const r = await post(s, JSON.stringify({ name, b64: b64("x") }))
         expect(r.status, name + " 应被拒").toBe(400)
         const j = await r.json() as Record<string, unknown>
@@ -187,8 +190,14 @@ describe("wb-studio /api/upload", () => {
   test("绝对路径名 → 400;0 字节文件(b64 为空)→ 400", async () => {
     const s = await startStudio()
     try {
-      // 绝对路径(Windows 与 POSIX 风格)不得借 resolve 逃出 uploads
-      for (const name of ["C:\\evil.txt", "/etc/passwd"]) {
+      // 绝对路径(Windows 与 POSIX 风格)不得借 resolve 逃出 uploads。Windows 的写法在 Linux 上同样一律拒:
+      // node:path 在那边看不懂 C:\evil.txt、\\server\share\x,不先按「任一平台的规矩」判一遍原始名,就会被当成
+      // 普通文件名收下(以前 Linux 上就是回 200)。斜杠写成 / 的也一样算
+      for (const name of [
+        "C:\\evil.txt", "C:/evil.txt", "C:", "C:evil.txt",
+        "\\\\server\\share\\evil.txt", "\\\\?\\C:\\evil.txt", "\\Windows\\evil.txt",
+        "/etc/passwd", "//server/share/evil.txt",
+      ]) {
         const r = await post(s, JSON.stringify({ name, b64: b64("x") }))
         expect(r.status, name + " 应被拒").toBe(400)
         const j = await r.json() as Record<string, unknown>
@@ -283,4 +292,36 @@ describe("wb-studio /api/upload", () => {
       await s.stop()
     }
   }, 60000)
+})
+
+describe("pathEscapeKind:原始文件名按「任一平台的规矩」判越界(两个平台同一个口径)", () => {
+  test("绝对路径:POSIX 的、Windows 盘符的(含 C:evil.txt 这种不带分隔符的)、UNC 与设备路径、不带盘符的根相对路径;斜杠反斜杠都算", () => {
+    for (const name of [
+      "/etc/passwd", "//server/share/evil.txt",
+      "C:\\evil.txt", "C:/evil.txt", "c:/evil.txt", "C:", "C:evil.txt",
+      "\\\\server\\share\\evil.txt", "\\\\?\\C:\\evil.txt", "\\\\./nul", "\\Windows\\evil.txt",
+    ]) {
+      expect(pathEscapeKind(name), name).toBe("absolute")
+    }
+  })
+
+  test("往上走:.. 把前面的段抵光之后又来一个才算;a/../b 走完还在目录里的不算;两种分隔符、混着写都认", () => {
+    for (const name of [
+      "..", "../evil.txt", "..\\evil.txt", "a/../../evil.txt", "a\\..\\..\\evil.txt", "..\\..\\evil.txt",
+      "a/..\\..\\evil.txt", "./../evil.txt", "a/b/../../../evil.txt",
+    ]) {
+      expect(pathEscapeKind(name), name).toBe("up")
+    }
+    // 普通文件名:带点的、带反斜杠的、带冒号的(不是「一个字母加冒号」开头)都不越界
+    for (const name of [
+      "evil.txt", "a/../evil.txt", "a\\..\\evil.txt", "dir/sub/evil.txt", "dir\\sub\\evil.txt", "a/b/../c/../../d.txt",
+      "..hidden.txt", "...", "my..file.txt", "ab:cd.txt", "1:\\evil.txt", "笔记(1).txt",
+    ]) {
+      expect(pathEscapeKind(name), name).toBe("")
+    }
+  })
+
+  test("缺名字、空的:不越界(缺名字的 400 由路由自己判)", () => {
+    for (const name of [undefined, null, "", "   "]) expect(pathEscapeKind(name)).toBe("")
+  })
 })

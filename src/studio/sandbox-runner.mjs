@@ -28,9 +28,10 @@
 //   6. 事件行里有 export:只存在内存里的当前记录中,不解析、不改写、不落盘。这个模块不调用 console.*,
 //      log 钩子只会收到阶段名、pid、退出码、耗时这类元信息,不会收到事件行、stderr 或命令行参数。
 //
-// 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组),杀树是给整组发信号 —— 先 SIGTERM、3 秒没退
-// SIGKILL,工坊退出那条路直接 SIGKILL。这一段照 POSIX 的通用语义写,没有在真机上测过;自己另起会话(detached)的孙进程
-// 不在这一组里,收不到。
+// 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组)。杀树是「先沿 /proc/<pid>/stat 的 PPid 把后代
+// 收集齐,再一起发信号」:阶段进程那一组整组发,自己换过组的后代(setsid / setpgid 出去的)按组或逐个发 ——
+// 和 Windows 上 taskkill /T 一样是按父子关系收整棵树。先 SIGTERM、3 秒没退 SIGKILL;工坊退出那条路直接 SIGKILL。
+// /proc 读不到时退回「只给进程组发信号」(那时另起会话的孙进程收不到)。见下面「非 Windows:按进程树收」一节。
 
 import { spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
@@ -39,6 +40,7 @@ import {
 } from "node:fs"
 import { promises as fsp } from "node:fs"
 import { createRequire } from "node:module"
+import { constants as osConstants } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
   SANDBOX_EVENT_SCHEMA, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS, SANDBOX_RUN_STAGE_LIMIT_MIN,
@@ -79,6 +81,20 @@ const STDERR_TAIL_CHARS = 4000
 const PLUGIN_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/ // 与 forge 的 plugin-add 同规则(sandbox.py:430)
 const WS_DIR_RE = /^[A-Za-z0-9_.\-]{1,64}$/
 const ENTRY_ID_RE = /^[\p{L}\p{N}_.\-]{1,128}$/u
+
+/** 信号名 → 信号号(如 SIGTERM: 15)。取不到就当一张空表。 */
+const SIGNAL_NUMBERS = (osConstants && osConstants.signals) || {}
+
+/** 进程结束时的退出码。非 Windows 上被信号结束的进程没有退出码(close 给的是 code=null 加信号名):照 shell 的惯例
+ *  记成 128 + 信号号(SIGTERM → 143、SIGKILL → 137)。不记的话后端给页面的是 null,页面分不清「进程还没退」和
+ *  「已经被信号收掉了」—— 按停止、脚本自己崩掉的那几次,结果卡上就成了「后端没记到」。Windows 上阶段进程是被
+ *  taskkill /F 结束的,退出码是 1,不走这里。 */
+function exitStatusOf(code, signal) {
+  if (code !== null && code !== undefined) return code
+  if (process.platform === "win32") return null
+  const signo = signal ? SIGNAL_NUMBERS[signal] : undefined
+  return Number.isInteger(signo) ? 128 + signo : null
+}
 
 // ---------------------------------------------------------------- 小工具
 
@@ -928,7 +944,8 @@ function startNextStage(run) {
   try {
     child = spawn(run._python, stageArgv(run, name), {
       cwd: run._root, stdio: ["ignore", "pipe", "pipe"], env: run._env, windowsHide: true,
-      // 非 Windows 上让阶段进程自己当一个进程组的组长:killTree 才能按 -pid 把它和它拉起的子进程(宿主)一起收。
+      // 非 Windows 上让阶段进程自己当一个进程组的组长:杀树时它和没换过组的子进程(宿主)按 -pid 整组一起收,
+      // 换了组的后代另按 /proc 的父子关系收(见 killTree)。
       // Windows 的进程树靠 taskkill /T 按父子关系收,不分离(那里恒为 false,行为不变)
       detached: process.platform !== "win32",
     })
@@ -944,8 +961,9 @@ function startNextStage(run) {
     run.stderrTail = (run.stderrTail + cur.errDecoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS)
   })
   child.on("error", (e) => onChildError(run, cur, e))
-  // 以 close 收尾,不以 exit:close 要等进程结束且 stdio 都关了,exit 时流里可能还有没读完的行
-  child.on("close", (code) => onStageClose(run, cur, code))
+  // 以 close 收尾,不以 exit:close 要等进程结束且 stdio 都关了,exit 时流里可能还有没读完的行。
+  // 非 Windows 上被信号结束的进程 code 是 null、信号名在第二个参数上:折算成 128+信号号(见 exitStatusOf)
+  child.on("close", (code, signal) => onStageClose(run, cur, exitStatusOf(code, signal)))
   const ms = name === "plugin-add" ? run._limits.pluginAddMs : run._limits[`${name}Ms`]
   cur.timer = setTimeout(() => onStageTimeout(run, cur), ms)
   cur.timer.unref?.()
@@ -1069,7 +1087,88 @@ function armWait(run, cur, why) {
   cur.waitTimer.unref?.()
 }
 
-/** 非 Windows:给阶段进程所在的进程组发信号(见 killTree)。组发不出去(已经没了、这个进程不是组长)就退回只发给它自己。 */
+// ---------------------------------------------------------------- 非 Windows:按进程树收
+
+// 阶段进程是 detached 起的:自己一个会话、一个进程组。给整组发信号收得到它,也收得到没换过组的后代(forge 在 POSIX 上
+// 起宿主不加任何旗标,宿主就在这一组里);自己 setsid / setpgid 出去的后代(守护进程、nohup 起的服务)不在这一组里,
+// 按组发信号到不了。所以动手之前先沿 /proc/<pid>/stat 的 PPid 把后代收集齐,再一起发 —— 和 Windows 上 taskkill /T
+// 一样是「按父子关系收整棵树」,也只收得到祖先链还在的:父进程已经退了的孤儿(sandbox-runner.test.ts 的
+// case.sticky 攥着管道的那一个)两边都找不到。
+// 数字 pid 只发给此刻从 /proc 里查到、祖先链一路核到阶段进程的;3 秒后的补刀只认名单上启动时刻没变的(pid 被别的进程
+// 复用之后启动时刻会变),并从它们往下重新收一遍。
+
+/** /proc/<pid>/stat 里用得上的三项:ppid(父进程号)、pgrp(进程组号)、start(启动时刻,开机以来的 tick 数;
+ *  同一个 pid 被别的进程复用之后它会变)。comm 字段里可能有空格和括号,所以从最后一个 ')' 之后开始切。
+ *  进程已经没了、或者读不到,给 null。 */
+function procInfo(pid) {
+  let text
+  try { text = readFileSync(`/proc/${pid}/stat`, "utf8") } catch { return null }
+  const end = text.lastIndexOf(")")
+  if (end < 0) return null
+  // ')' 之后依次是第 3 项 state、第 4 项 ppid、第 5 项 pgrp …… 第 22 项 starttime
+  const f = text.slice(end + 2).split(" ")
+  const ppid = Number(f[1])
+  const pgrp = Number(f[2])
+  const start = Number(f[19])
+  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !Number.isInteger(start)) return null
+  return { ppid, pgrp, start }
+}
+
+/** 从 anchors 出发沿 PPid 一层层往下收(anchors 自己也在里面;已经不在 /proc 里的不含):pid → { ppid, pgrp, start }。
+ *  /proc 读不到(不是 Linux、被挂成 hidepid 之类)给 null,调用方退回「只给进程组发信号」。同步读,退出门禁里也能用;
+ *  一台机器几百个进程,读一遍 /proc 是几毫秒的事。 */
+function procTree(anchors) {
+  let names
+  try { names = readdirSync("/proc") } catch { return null }
+  const table = new Map()
+  for (const name of names) {
+    const pid = Number(name)
+    if (!Number.isInteger(pid) || pid <= 0) continue // self、thread-self、sys、acpi 这些不是进程
+    const info = procInfo(pid)
+    if (info) table.set(pid, info)
+  }
+  const kids = new Map()
+  for (const [pid, info] of table) {
+    if (!kids.has(info.ppid)) kids.set(info.ppid, [])
+    kids.get(info.ppid).push(pid)
+  }
+  const tree = new Map()
+  const stack = [...anchors]
+  while (stack.length) {
+    const pid = stack.pop()
+    if (tree.has(pid)) continue
+    const info = table.get(pid)
+    if (!info) continue
+    tree.set(pid, info)
+    for (const kid of kids.get(pid) || []) stack.push(kid)
+  }
+  return tree
+}
+
+/** 这个 pid 现在还是不是名单上的那个进程(启动时刻相同就是;退出后被别的进程复用了就不是)。 */
+function sameProc(pid, start) {
+  const info = procInfo(pid)
+  return !!info && info.start === start
+}
+
+/** 给名单里的进程发信号,能整组发的整组发(名单之后才 fork 出来的同组成员也到得到),一个组只发一次:
+ *  进程自己装的 SIGTERM 处理函数不会被同一轮叫两遍。
+ *   · 阶段进程那一组(pgrp 等于它的 pid):整组发。这个组是它 setsid 出来的,组里只会有它的后代
+ *   · 自己换过组的后代:组长也在名单里的(setsid / setpgid 出去的那个自己当组长),同样整组发;
+ *     并进了别的组的只发它自己,不碰同组里不相干的进程 */
+function signalTree(rootPid, tree, sig) {
+  const groups = new Set()
+  const singles = []
+  for (const [pid, info] of tree) {
+    if (info.pgrp === rootPid || tree.has(info.pgrp)) groups.add(info.pgrp)
+    else singles.push(pid)
+  }
+  for (const g of groups) { try { process.kill(-g, sig) } catch { /* 组已经没了 */ } }
+  for (const pid of singles) { try { process.kill(pid, sig) } catch { /* 已经没了,或者没权限 */ } }
+}
+
+/** 非 Windows 上 /proc 读不到时的退路:给阶段进程所在的进程组发信号。组发不出去(已经没了、这个进程不是组长)
+ *  就退回只发给它自己。这时另起会话的孙进程收不到。 */
 function signalGroup(child, sig) {
   try { process.kill(-child.pid, sig) } catch { try { child.kill(sig) } catch { /* 杀不动由调用方按「没等到结束」处理 */ } }
 }
@@ -1077,9 +1176,8 @@ function signalGroup(child, sig) {
 /**
  * 杀整棵进程树。Windows 上先 taskkill /T /F,再核对:父进程活着时它把子孙进程全部收掉,连 detached 起的宿主也收。
  * 先 child.kill() 再 taskkill 就收不到 —— 父进程一死 taskkill 报「process not found」、退 128,子进程成了孤儿。
- * 别处只剩 child 一个句柄,所以这里只对它动手;数字 pid 永远不单独拿去杀。
- * 非 Windows:阶段进程是 detached 起的(自己一个进程组),按 -pid 给整组发信号,它拉起的子进程跟着一起收;
- * 先 SIGTERM,3 秒没退再 SIGKILL。
+ * 别处只剩 child 一个句柄,所以 Windows 上只对它动手,不拿别处的数字 pid 去杀。
+ * 非 Windows:先沿 /proc 把后代收集齐(见「非 Windows:按进程树收」),再一起发 SIGTERM,3 秒后还在的补 SIGKILL。
  */
 function killTree(child) {
   if (!child || typeof child.pid !== "number") return
@@ -1091,9 +1189,28 @@ function killTree(child) {
     } catch { /* 杀不动由调用方按「没等到结束」处理 */ }
     return
   }
-  signalGroup(child, "SIGTERM")
+  // 先收集,再一起发 SIGTERM。收集到的名单留给 3 秒后的补刀
+  const first = procTree([child.pid])
+  if (first && first.size) signalTree(child.pid, first, "SIGTERM")
+  else signalGroup(child, "SIGTERM")
   const t = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) signalGroup(child, "SIGKILL")
+    if (!first || !first.size) {
+      if (child.exitCode === null && child.signalCode === null) signalGroup(child, "SIGKILL")
+      return
+    }
+    // 3 秒后还在的补 SIGKILL。阶段进程自己退了也补:它拉起的子进程未必跟着退(taskkill /T 是一次把整棵树收掉,
+    // 这边要走到这一步才等价)。名单上的 pid 先核对启动时刻 —— 退出之后被别的进程复用了的不算,不打到别人;
+    // 再从还活着的这些往下重新收一遍,这 3 秒里新拉起的也在内
+    const alive = []
+    for (const [pid, info] of first) {
+      if (pid !== child.pid && sameProc(pid, info.start)) alive.push(pid)
+    }
+    const rootAlive = child.exitCode === null && child.signalCode === null
+    const anchors = rootAlive ? [child.pid, ...alive] : alive
+    if (!anchors.length) return
+    const again = procTree(anchors)
+    if (again && again.size) signalTree(child.pid, again, "SIGKILL")
+    else for (const pid of anchors) { try { process.kill(pid, "SIGKILL") } catch { /* 已经没了 */ } }
   }, 3000)
   t.unref?.()
 }
@@ -1155,7 +1272,8 @@ export function stopSandboxRun(state, runId) {
  * 工坊退出时的同步杀树:给 process.on("exit") 和窗口关闭的退出路径用,避免留下没人管的 sandbox.py run。
  * 只做同步的事(Windows 上 taskkill 是同步的);不等 close,那时事件循环已经不转了。
  * 非 Windows 不走 killTree 那条「SIGTERM → 3 秒后 SIGKILL」:退出门禁跑的时候定时器不会再触发,
- * 那个 3 秒的宽限等于永远等不到,所以直接给整组 SIGKILL。
+ * 那个 3 秒的宽限等于永远等不到,所以直接给整棵树 SIGKILL —— 同样先沿 /proc 把后代收集齐(另起会话的孙进程
+ * 按组发信号到不了,得点名),读 /proc 是同步的,退出门禁里做得完。
  * 返回这次请它收掉的 pid(没有在跑的阶段就是空数组),给调用方写日志用。
  * 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到,页面上的停止按钮才是主要手段。
  */
@@ -1166,7 +1284,11 @@ export function killSandboxTreeSync(state) {
   if (!isLive(cur)) return []
   const pid = cur.child.pid
   if (process.platform === "win32") killTree(cur.child)
-  else signalGroup(cur.child, "SIGKILL")
+  else {
+    const tree = procTree([pid])
+    if (tree && tree.size) signalTree(pid, tree, "SIGKILL")
+    else signalGroup(cur.child, "SIGKILL")
+  }
   return [pid]
 }
 

@@ -20,7 +20,7 @@ import { join, dirname, basename, normalize, resolve, relative, isAbsolute, deli
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST, pathEscapeKind } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -7726,6 +7726,12 @@ async function runUpdate() {
       // 不能让后面的 basename 把「../evil.txt」洗白成「evil.txt」混进来。(锚 uploads 而不是
       // workspace:「../evil.txt」逃出 uploads 后仍落在 workspace 里,相对 workspace 判断不出来)
       // resolve/relative/startsWith("..") 的模式照抄 /api/reveal;那边是「定位」回 403,这里是上传,按约定回 400
+      // node:path 是按当前平台解释路径的:下面那道探测在 Linux 上看不懂 Windows 的写法(C:\evil.txt、..\evil.txt、
+      // \\server\share\x 都只是带反斜杠的普通文件名),同一个名字 Windows 上拒、Linux 上收。所以先按「任一平台的规矩」
+      // 判一遍原始名(pathEscapeKind),再按本平台的规矩探测一次 —— 只多拒不少拒,Windows 上的结果不变
+      if (pathEscapeKind(rawName)) {
+        return json(400, { ok: false, error: "文件名不合法:不允许路径穿越" })
+      }
       const ws = resolve(config.workspace)
       const upProbe = join(ws, "uploads")
       const probe = resolve(upProbe, rawName)

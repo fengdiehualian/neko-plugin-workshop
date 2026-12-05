@@ -113,6 +113,28 @@ const CASES = {
     return 0
   },
 
+  // 不理 SIGTERM 的阶段进程:只有 SIGKILL 收得掉它(Windows 上 taskkill /F 本来就是强杀)。挂 SIGTERM 处理器在先、
+  // 发事件在后:看到第二条事件就可以确定它已经不理 SIGTERM 了
+  stubborn: async (o) => {
+    process.on("SIGTERM", () => {})
+    okLine("doctor")
+    okLine("prepare")
+    await sleep(LIFE_MS)
+    return 0
+  },
+
+  // 自己收到 SIGTERM 就退;起一个**不带 detached** 的子进程(同一个进程组),它不理 SIGTERM。父进程退了之后,
+  // 留下的子进程只有「3 秒后补的 SIGKILL」收得掉。两个 pid 写进 <ROOT>/fake-tree.json(和 case.tree 同一个文件名);
+  // 子进程挂好 SIGTERM 处理器之后写 <ROOT>/fake-ready,免得用例在它还没挂上的时候就按停止
+  treeStubborn: async (o) => {
+    const g = spawn(process.execPath, [SELF, "grandchild-stubborn", "--root", o.root], { stdio: "ignore" })
+    const pids = { parent: process.pid, grand: g.pid }
+    writeFileSync(join(o.root, "fake-tree.json"), JSON.stringify(pids), "utf8")
+    emit("start", "ok", { data: pids })
+    await sleep(LIFE_MS)
+    return 0
+  },
+
   // 杀了父进程,流也未必立刻关:子进程 relay 继承 stdout,再起一个 detached 的孙进程(也继承 stdout)后立刻退出;
   // 父进程被 taskkill /T 收掉时那个孙进程已经不在这棵树里(relay 没了),它会攥着管道的写端再活 4 秒。
   // 给「杀了但没等到结束 → stopFailed」的用例用。relay 与孙进程的 pid 写进 <ROOT>/fake-sticky.json
@@ -221,6 +243,11 @@ function cmdPluginAdd(o) {
 async function main() {
   const o = parse(process.argv)
   if (o.cmd === "grandchild") return sleep(LIFE_MS).then(() => 0) // 长命的孙进程,等别人来收
+  if (o.cmd === "grandchild-stubborn") {
+    process.on("SIGTERM", () => {})
+    writeFileSync(join(o.root, "fake-ready"), String(process.pid), "utf8")
+    return sleep(LIFE_MS).then(() => 0) // 不理 SIGTERM 的子进程,只有 SIGKILL 收得掉
+  }
   if (o.cmd === "late-line") {
     await sleep(900)
     emit("run", "ok", { late: true })
