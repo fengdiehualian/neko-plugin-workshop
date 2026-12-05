@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -104,5 +104,43 @@ describe("resolvePath", () => {
     expect(resolvePath("C:/x/y", "/r")).toBe("C:/x/y")
     expect(resolvePath("", "/r")).toBe("")
     expect(resolvePath(null, "/r")).toBe(null)
+  })
+})
+
+// Linux 版:包里没有 .exe(_bin/bun、_zcode/node、_py/bin/python3),三个随包运行时的默认值按平台取。
+// 写死 .exe 的话,Linux 上默认配置全指向不存在的文件:随包底座认不出、便携 Python 进不了 PATH。
+// Windows 这边一个字都不能变,所以两边都钉:本平台的取值 + Windows 那三个字面量。
+describe("随包运行时的默认值按平台取(Linux 版)", () => {
+  const WIN = process.platform === "win32"
+
+  test("默认值:Windows 带 .exe,别的平台没有扩展名、Python 在 _py/bin 下", () => {
+    expect(defaultConfig.engineExe).toBe(WIN ? "./_engine/opencode-cli.exe" : "./_engine/opencode-cli")
+    expect(defaultConfig.bunPath).toBe(WIN ? "./_bin/bun.exe" : "./_bin/bun")
+    expect(defaultConfig.pythonPath).toBe(WIN ? "./_py/python.exe" : "./_py/bin/python3")
+    // 都得以 ./ 开头:loadConfig 靠这个认出「相对包根」
+    for (const k of ["engineExe", "bunPath", "pythonPath"]) expect(defaultConfig[k].startsWith("./")).toBe(true)
+  })
+
+  test("loadConfig 没有配置文件时,三个值解析到包根下;配置文件里写了就以文件为准", () => {
+    withRoot(null, (root) => {
+      const c = loadConfig(root)
+      const ext = WIN ? ".exe" : ""
+      expect(c.engineExe).toBe(join(root, "_engine", "opencode-cli" + ext))
+      expect(c.bunPath).toBe(join(root, "_bin", "bun" + ext))
+      expect(c.pythonPath).toBe(WIN ? join(root, "_py", "python.exe") : join(root, "_py", "bin", "python3"))
+    })
+    withRoot({ engineExe: "./_engine/my-opencode", pythonPath: "/opt/py/bin/python3", bunPath: "/opt/bun" }, (root) => {
+      const c = loadConfig(root)
+      expect(c.engineExe).toBe(join(root, "_engine", "my-opencode"))
+      expect(c.pythonPath).toBe("/opt/py/bin/python3")
+      expect(c.bunPath).toBe("/opt/bun")
+    })
+  })
+
+  test("Windows 的三个默认值原样不动(源码断言:这是现有 Windows 用户实际在用的路径)", () => {
+    const src = readFileSync(new URL("../src/studio/config.mjs", import.meta.url), "utf8")
+    expect(src).toContain('process.platform === "win32" ? "./_engine/opencode-cli.exe" : "./_engine/opencode-cli"')
+    expect(src).toContain('process.platform === "win32" ? "./_bin/bun.exe" : "./_bin/bun"')
+    expect(src).toContain('process.platform === "win32" ? "./_py/python.exe" : "./_py/bin/python3"')
   })
 })

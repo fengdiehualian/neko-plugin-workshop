@@ -1804,9 +1804,147 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     expect(ok.prepareExternal).toContain('--repo "<N.E.K.O 源码文件夹>"')
   })
 
+  test("整行命令里的随包运行时按平台取:Windows 是 node.exe / bun.exe,Linux 没有扩展名;另一个平台的文件名不算数", () => {
+    const shop = makeShop()
+    const paths = { python: "python", script: shop.forgeScript, root: shop.root }
+    const ext = WIN ? ".exe" : ""
+    const pull = () => sandboxCommandLines(shop.workshopRoot, paths, null).pullForge
+    const quoted = (rel: string) => `"${join(shop.workshopRoot, rel)}"`
+    // 两个都不在:命令里写的是 _bin 下那一个的名字
+    expect(pull().startsWith(quoted(join("_bin", "bun" + ext)))).toBe(true)
+    // 只有另一个平台的文件在:不认(写死 .exe 的话 Linux 上拼出来的就是一条指向不存在文件的命令,反过来同理)
+    touch(join(shop.workshopRoot, "_zcode", WIN ? "node" : "node.exe"))
+    touch(join(shop.workshopRoot, "_bin", WIN ? "bun" : "bun.exe"))
+    expect(pull().startsWith(quoted(join("_bin", "bun" + ext)))).toBe(true)
+    expect(pull()).not.toContain(`${join("_zcode", WIN ? "node" : "node.exe")}"`)
+    // 本平台的 bun 在:用它;_zcode 的 node 也在:优先 node
+    touch(join(shop.workshopRoot, "_bin", "bun" + ext))
+    expect(pull().startsWith(quoted(join("_bin", "bun" + ext)))).toBe(true)
+    touch(join(shop.workshopRoot, "_zcode", "node" + ext))
+    expect(pull().startsWith(quoted(join("_zcode", "node" + ext)))).toBe(true)
+  })
+
   test("子进程环境变量:设三个、去一个,别的不动", () => {
     const env = sandboxChildEnv({ PATH: "x", PYTHONPATH: "leak", PYTHONUTF8: "0", OTHER: "1" } as NodeJS.ProcessEnv)
     expect(env).toEqual({ PATH: "x", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1", OTHER: "1" })
     expect("PYTHONPATH" in env).toBe(false)
   })
+})
+
+// ---------------------------------------------------------------- Linux 版:整组一起收(方案 6.6 在非 Windows 上的对应)
+
+// case.tree 的孙进程是 detached 起的:Windows 上 taskkill /T 照样收得到,POSIX 上 detached 是另起一个会话,按进程组发信号
+// 到不了它。这一组用的是另一份最小的假 forge:子进程**不带 detached**(和阶段进程同一个进程组),这是非 Windows 上
+// 「杀树」承诺得到的范围。Windows 上这两条走原来的 taskkill /T,一样要绿 —— 顺手钉住那边的写法没被改坏。
+
+/** 最小的假 forge:run 时发一条事件,再起一个不带 detached 的长命子进程,把两个 pid 写进 <ROOT>/fake-group.json,自己挂着。 */
+const GROUP_FAKE = `
+import { spawn } from "node:child_process"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+const SELF = fileURLToPath(import.meta.url)
+const LIFE_MS = 60_000 // 用例没收住时也不长期占着进程
+if (process.argv[2] === "kid") {
+  setTimeout(() => process.exit(0), LIFE_MS)
+} else {
+  const root = process.argv[process.argv.indexOf("--root") + 1]
+  const kid = spawn(process.execPath, [SELF, "kid"], { stdio: "ignore" })
+  writeFileSync(join(root, "fake-group.json"), JSON.stringify({ parent: process.pid, kid: kid.pid }), "utf8")
+  process.stdout.write(JSON.stringify({ schema: "neko-sandbox/run-event@1", step: "start", status: "ok" }) + "\\n")
+  setTimeout(() => process.exit(0), LIFE_MS)
+}
+`
+
+describe("runner:整组一起收(Linux 版;Windows 上仍是 taskkill /T)", () => {
+  /** 等假脚本把子进程起好,返回 { parent, kid }。alive():还要不要继续等。 */
+  const waitGroup = async (shop: Shop, alive: () => boolean): Promise<Rec> => {
+    const file = join(shop.root, "fake-group.json")
+    const deadline = Date.now() + 15_000
+    while (!existsSync(file) && alive() && Date.now() < deadline) await sleep(25)
+    expect(existsSync(file), "假脚本没把子进程起起来").toBe(true)
+    return JSON.parse(readFileSync(file, "utf8")) as Rec
+  }
+
+  test("按 PID 停止:阶段进程和它拉起的子进程(同一个进程组)一起被收掉,记 stopped", async () => {
+    const shop = makeShop({ forge: GROUP_FAKE })
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const r = start(shop, state)
+    let pids: Rec = { parent: null, kid: null }
+    try {
+      expect(r.ok).toBe(true)
+      pids = await waitGroup(shop, () => state.cur.alive)
+      expect(r.run.pid).toBe(pids.parent)
+      expect(pidAlive(pids.parent)).toBe(true)
+      expect(pidAlive(pids.kid)).toBe(true)
+      const res = (await stopSandboxRun(state, r.run.id)) as Rec
+      expect(res).toEqual({ ok: true, stopped: true, pid: pids.parent, stopFailed: "" })
+      const run = await waitEnd(state)
+      expect(run.stopped).toBe(true)
+      expect(run.timedOut).toBe(false)
+      expect(run.stopFailed).toBe("")
+      // 关键:子进程也不在了。非 Windows 上靠的是「阶段进程 detached 起 + 给整组发信号」,
+      // 少任何一半都只会收掉阶段进程自己,子进程成了没人管的孤儿
+      expect(await waitDead(pids.parent)).toBe(true)
+      expect(await waitDead(pids.kid)).toBe(true)
+    } finally {
+      await settle(state, pids.parent, pids.kid)
+    }
+  }, 60_000)
+
+  test("工坊进程退出时在 process.on(\"exit\") 里同步收掉整组:阶段进程与它的子进程都没了", async () => {
+    const shop = makeShop({ forge: GROUP_FAKE })
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const hostFile = join(shop.dir, "fake-host.mjs")
+    const goFile = join(shop.dir, "go-exit")
+    // 最小的宿主:起 runner → 等测试放行 → process.exit()。退出门禁只有同步的份:那时事件循环已经不转了,
+    // 非 Windows 上不能等「SIGTERM 后 3 秒再 SIGKILL」那个定时器,得当场把整组收掉
+    const hostSrc = `
+import { existsSync } from "node:fs"
+import { createSandboxState, killSandboxTreeSync, startSandboxRun } from ${JSON.stringify(pathToFileURL(RUNNER).href)}
+const [workshopRoot, corpusRoot, workspace, sandboxRoot, goFile] = process.argv.slice(2)
+const state = createSandboxState()
+process.on("exit", () => { killSandboxTreeSync(state) })
+const r = startSandboxRun(state, { pluginRef: "ws:demo", entry: "case.group", stages: ["run"] }, {
+  workshopRoot,
+  config: { workspace, pythonPath: process.execPath, sandboxRoot },
+  env: { ...process.env, NEKO_CORPUS_DIR: corpusRoot },
+})
+if (!r.ok) { process.stderr.write("START_FAILED " + r.error + "\\n"); process.exit(1) }
+const tick = setInterval(() => {
+  if (!existsSync(goFile)) return
+  clearInterval(tick)
+  process.exit(0)
+}, 20)
+`
+    writeFileSync(hostFile, hostSrc, "utf8")
+
+    const host = spawn(process.execPath, [hostFile, shop.workshopRoot, shop.corpusRoot, shop.wsRoot, shop.root, goFile],
+      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+    let out = ""
+    host.stdout.on("data", (b) => { out += b.toString() })
+    host.stderr.on("data", (b) => { out += b.toString() })
+    const hostClosed = new Promise((res) => host.on("close", res))
+    let pids: Rec = { parent: null, kid: null }
+    try {
+      pids = await waitGroup(shop, () => host.exitCode === null)
+      expect(host.exitCode).toBe(null)
+      expect(pidAlive(pids.parent)).toBe(true)
+      expect(pidAlive(pids.kid)).toBe(true)
+      writeFileSync(goFile, "", "utf8")
+      await hostClosed
+      expect(host.exitCode, "宿主输出:" + out).toBe(0)
+      expect(await waitDead(pids.parent)).toBe(true)
+      expect(await waitDead(pids.kid)).toBe(true)
+    } finally {
+      if (host.exitCode === null) {
+        try { host.kill() } catch { /* 已经没了 */ }
+        await hostClosed
+      }
+      sweep(pids.parent, pids.kid)
+    }
+  }, 60_000)
 })

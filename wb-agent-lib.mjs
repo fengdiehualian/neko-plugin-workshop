@@ -11,7 +11,7 @@
  * server 传 "http://host:port" → v1;传 {server, auth} 对象 → v2。
  */
 
-import { join, dirname } from "node:path"
+import { join, dirname, delimiter } from "node:path"
 import { readdirSync, statSync, existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs"
 import { spawn } from "node:child_process"
 
@@ -781,12 +781,16 @@ export async function driveAgent(opts) {
  */
 ;// ---------- CLI 底座(engineMode:"cli")的解析与驱动 ----------
 
-/** 按 PATHEXT 在 PATH(或显式路径)上定位命令;返回 {path, isScript} 或 null */
+/** 在 PATH(或显式路径)上定位命令;返回 {path, isScript} 或 null。
+ *  Windows 按 PATHEXT 逐个扩展名找(缺省 .COM;.EXE;.BAT;.CMD);其它平台没有 PATHEXT,按原名找。
+ *  PATH 的分隔符跟着平台走(Windows 是 ;,Linux/macOS 是 :):写死 ; 的话,Linux 上整条 PATH 会被当成
+ *  一个目录,裸命令(claude、codex、omp、opencode 这几个预设都是)一律找不到,CLI 底座整个用不了。 */
 function findOnPath(name) {
-  const exts = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").map((e) => e.toLowerCase())
+  const win = process.platform === "win32"
+  const exts = win ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(delimiter).map((e) => e.toLowerCase()) : []
   const hasDir = /[\\/]/.test(name)
   const rawExts = [""].concat(/\.(exe|com|cmd|bat)$/i.test(name) ? [] : exts)
-  const bases = hasDir ? [name] : (process.env.PATH || "").split(";").filter(Boolean).map((d) => join(d, name))
+  const bases = hasDir ? [name] : (process.env.PATH || "").split(delimiter).filter(Boolean).map((d) => join(d, name))
   for (const base of bases) {
     for (const ext of rawExts) {
       const p = base + ext
@@ -872,6 +876,46 @@ function resolveCliBase(name) {
   return parseCmdShim(found.path)
 }
 
+// 底座进程怎么起、怎么收,CLI 底座与 ZCode 底座两处共用。
+// 非 Windows 上 detached 起进程 = 让它自己当一个进程组的组长,它再拉起的子进程(工具调用、shell)都留在这一组里,
+// 停止、超时的时候整组一起收;Windows 的进程树靠 taskkill /T 按父子关系收,不分离(那里这个值恒为 false)
+const AGENT_DETACHED = process.platform !== "win32"
+
+/** 这个底座进程还要不要收:没起来(pid 不是数字)或已经退出过就不用了。
+ *  pid 在进程退出后会被系统回收、再分给别的进程 —— 那时再按这个数字杀,杀到的是别人。 */
+function agentTreeGone(child) {
+  return !child || typeof child.pid !== "number" || child.exitCode !== null || child.signalCode !== null
+}
+
+/** 收掉底座进程和它的子进程(超时、看门狗、用户点停止都会调)。没起来或已经退出过的不动手,返回 false;动了手返回 true。
+ *  Windows:taskkill /T 连树一起收;taskkill 自己起不来时只发 error 事件,没人接是个未捕获异常,所以挂着。
+ *  其它平台:给底座所在的进程组发 SIGTERM;组发不出去(已经没了/不是组长)就退回只结束这个进程本身。
+ *  3 秒后它还在,再给整组发 SIGKILL(写法同 sandbox-runner 的 killTree):底座是单独一个会话,工坊退了它也不会跟着走,
+ *  不理 SIGTERM 的进程不能就这么留着 —— Windows 的 taskkill /F 本来就是强杀,那边不需要。 */
+export function killAgentTree(child) {
+  if (agentTreeGone(child)) return false
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/F", "/PID", String(child.pid), "/T"], { stdio: "ignore" })
+        .on("error", (e) => console.warn("[wb-agent-lib] 结束底座进程失败:", e?.message || e))
+    } catch {}
+    return true
+  }
+  signalGroup(child, "SIGTERM")
+  const t = setTimeout(() => {
+    // 这 3 秒里底座自己已经退了就不再动手(防 PID 复用打到别人)
+    if (agentTreeGone(child)) return
+    signalGroup(child, "SIGKILL")
+  }, 3000)
+  t.unref?.()
+  return true
+}
+
+/** 给底座所在的进程组发信号;组发不出去(已经没了、这个进程不是组长)就退回只发给它自己。 */
+function signalGroup(child, sig) {
+  try { process.kill(-child.pid, sig) } catch { try { child.kill(sig) } catch { /* 杀不动也只能这样了 */ } }
+}
+
 /**
  * CLI 底座驱动(engineMode:"cli",任意 Agent CLI 可插拔引擎)
  *
@@ -895,7 +939,11 @@ export async function driveAgentCli(opts) {
   }
   const resolved = resolveCliBase(template[0])
   if (!resolved && hasText) {
-    return { ok: false, sessionId: opts.sessionID || `cli_${Date.now()}`, idle: true, error: `无法把底座 "${template[0]}" 解析为可执行文件(.cmd shim 解析失败)。请改用真实 exe/node 脚本形式,或改用 {textFile}/{stdin} 占位符`, stats: { permissions: 0, questions: 0 }, reply: null, artifacts: [] }
+    // 非 Windows 上没有 .cmd shim 这一说,找不到就是 PATH 上没有这个命令,报错别提 Windows 的东西
+    const why = process.platform === "win32"
+      ? `无法把底座 "${template[0]}" 解析为可执行文件(.cmd shim 解析失败)。请改用真实 exe/node 脚本形式,或改用 {textFile}/{stdin} 占位符`
+      : `PATH 上找不到底座命令 "${template[0]}"。请先安装它,或到设置里把命令改成它的完整路径`
+    return { ok: false, sessionId: opts.sessionID || `cli_${Date.now()}`, idle: true, error: why, stats: { permissions: 0, questions: 0 }, reply: null, artifacts: [] }
   }
   const startedAt = Date.now()
   const timeoutSec = opts.timeoutSec ?? 1500
@@ -922,6 +970,7 @@ export async function driveAgentCli(opts) {
         },
         stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: AGENT_DETACHED,
       })
     } catch (e) {
       if (textFile) try { unlinkSync(textFile) } catch {}
@@ -938,11 +987,14 @@ export async function driveAgentCli(opts) {
     child.stdout.on("data", (c) => { if (out.length < CAP) out += c })
     child.stderr.on("data", (c) => { if (errText.length < CAP) errText += c })
     const cleanup = () => { if (textFile) try { unlinkSync(textFile) } catch {} }
-    const killTree = () => { try { spawn("taskkill", ["/F", "/PID", String(child.pid), "/T"], { stdio: "ignore" }) } catch {} }
+    const killTree = () => killAgentTree(child)
     const timer = setTimeout(() => { killTree(); finish({ kind: "timeout" }) }, timeoutSec * 1000)
+    // 同一条 signal 可能先后给好几轮底座调用用(ZCode 的退避重试就是这样),每一轮结束都要把自己的监听摘掉:
+    // 不然越挂越多 —— 用户点一次停止,早就退出的那几轮还各跟着杀一遍
+    const onAbort = () => { killTree(); finish({ kind: "stopped" }) }
     if (opts.signal) {
       if (opts.signal.aborted) { killTree(); finish({ kind: "stopped" }) }
-      else opts.signal.addEventListener("abort", () => { killTree(); finish({ kind: "stopped" }) }, { once: true })
+      else opts.signal.addEventListener("abort", onAbort, { once: true })
     }
     child.on("error", (e) => finish({ kind: "spawn", message: `无法启动 CLI 底座:${e?.message || e}` }))
     child.on("close", (code) => finish({ kind: "close", code }))
@@ -950,6 +1002,7 @@ export async function driveAgentCli(opts) {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      opts.signal?.removeEventListener?.("abort", onAbort)
       cleanup()
       const artifacts = scanArtifacts(opts.dir || process.cwd(), startedAt)
       const modifiedFiles = scanModifiedFiles(opts.dir || process.cwd(), startedAt)
@@ -1090,6 +1143,7 @@ async function runZcodeOnce(opts = {}) {
         env: { ...process.env, ...(opts.env || {}), WB_PROJECTS_DIR: opts.dir || "", WB_NEKO_REPO: opts.nekoRepo || process.env.WB_NEKO_REPO || "" },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: AGENT_DETACHED,
       })
     } catch (e) {
       resolve({ ok: false, sessionId: opts.sessionID || `zcode_${startedAt}`, idle: true, error: `无法启动 ZCode 底座:${e?.message || e}`, stats: { permissions: 0, questions: 0 }, reply: null, artifacts: [] })
@@ -1099,16 +1153,18 @@ async function runZcodeOnce(opts = {}) {
     let out = "", errText = ""
     child.stdout.on("data", (c) => { if (out.length < CAP) out += c; heartbeat() })
     child.stderr.on("data", (c) => { if (errText.length < CAP) errText += c; heartbeat() })
-    const killTree = () => { try { spawn("taskkill", ["/F", "/PID", String(child.pid), "/T"], { stdio: "ignore" }) } catch {} }
+    const killTree = () => killAgentTree(child)
     const timer = setTimeout(() => { killTree(); finish({ kind: "timeout" }) }, timeoutSec * 1000)
     // 无输出看门狗:verbose 心跳一断就说明真挂死了(而不是"任务大、干得久"),到点杀树
     const stallSec = Math.max(60, Math.floor(Number(opts.stallTimeoutSec) || 360))
     let stallTimer = setTimeout(stallFire, stallSec * 1000)
     function heartbeat() { clearTimeout(stallTimer); stallTimer = setTimeout(stallFire, stallSec * 1000) }
     function stallFire() { killTree(); finish({ kind: "timeout", stall: true, stallSec }) }
+    // 同一条 signal 会被 driveZcode 的每一轮重试复用,这一轮结束时把自己的监听摘掉(理由同 driveAgentCli)
+    const onAbort = () => { killTree(); finish({ kind: "stopped" }) }
     if (opts.signal) {
       if (opts.signal.aborted) { killTree(); finish({ kind: "stopped" }) }
-      else opts.signal.addEventListener("abort", () => { killTree(); finish({ kind: "stopped" }) }, { once: true })
+      else opts.signal.addEventListener("abort", onAbort, { once: true })
     }
     child.on("error", (e) => finish({ kind: "spawn", message: `无法启动 ZCode 底座:${e?.message || e}` }))
     child.on("close", (code) => finish({ kind: "close", code }))
@@ -1117,6 +1173,7 @@ async function runZcodeOnce(opts = {}) {
       settled = true
       clearTimeout(timer)
       clearTimeout(stallTimer)
+      opts.signal?.removeEventListener?.("abort", onAbort)
       const parsed = parseZcodeOutput(out)
       if (!parsed.sessionId) {
         // 诊断:输出里没有可用的会话 id 时留一份原始样本(截断),便于定位字段形态
@@ -1247,6 +1304,26 @@ export function isLocalUpdateFeed(url) {
   return /^127\./.test(h) // 127/8 整段都是回环
 }
 
+// ---------- 更新资产挑选(纯逻辑,便于单测;调用方 wb-studio.mjs resolveReleaseSources) ----------
+// 同一个 release 以后会同时放 Windows 与 Linux 两个平台的包。资产名里带这些字样的一律不选:
+// 客户端「zip 优先」,名字里带 workshop 的 Linux zip 会被它第一个选中,随后签名清单里的资产名对不上 →
+// 判「清单不可信」→ 现有 Windows 用户反而更新不了。Linux 首装包是 .tar.gz,两边的正则本来就不认;
+// 这一道挡的是「万一哪天出了 zip」和分卷(.partN)
+const OTHER_PLATFORM_RE = /linux|darwin|macos|arm64|aarch64/i
+
+/** 这份资产是不是别的平台/架构的包(只看名字)。 */
+export function isOtherPlatformAsset(name) {
+  return OTHER_PLATFORM_RE.test(String(name || ""))
+}
+
+/** 从一个 release 的资产里挑要装的那一份:优先绿色包 zip(解压即更新),没有 zip 再用自解压 exe,
+ *  别的平台/架构的包跳过。挑不到返回 undefined。GitHub 与码云两个通道共用(以前两处各写一遍)。 */
+export function pickReleaseAsset(assets) {
+  const mine = (Array.isArray(assets) ? assets : []).filter((a) => a && !isOtherPlatformAsset(a.name))
+  const zip = mine.find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name))
+  return zip || mine.find((a) => /\.exe$/i.test(a.name))
+}
+
 // 校验判定:缺校验值一律不许装(宁让人手动安装,也不静默跳过校验)。
 // wantSha(issue #7):上层已经决定了「这次以什么为准」(签名清单 > 资产 digest > 正文声明),
 // 这里必须用那个值比对;自己再算一遍 expectedSha256(src) 会把清单依据丢掉,
@@ -1254,7 +1331,10 @@ export function isLocalUpdateFeed(url) {
 export function verifyUpdateIntegrity(src, actualSha, wantSha) {
   const want = String(wantSha || "").toLowerCase() || expectedSha256(src)
   const got = String(actualSha || "").toLowerCase()
-  if (!want) return { ok: false, want, got, reason: "更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载 setup.exe 双击安装" }
+  // 引导手动安装的说法按平台出:setup.exe 双击安装只适用于 Windows,别的平台是下载压缩包解压覆盖
+  if (!want) return { ok: false, want, got, reason: process.platform === "win32"
+    ? "更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载 setup.exe 双击安装"
+    : "更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)" }
   if (!/^[0-9a-f]{64}$/.test(got)) return { ok: false, want, got, reason: "更新包校验值算不出来(文件可能已被占用或损坏),已取消安装" }
   if (got !== want) return { ok: false, want, got, reason: "更新包校验不通过(SHA256 不一致,可能被供应商/镜像改包),已放弃此通道;期望 " + want.slice(0, 12) + "… 实算 " + got.slice(0, 12) + "…" }
   return { ok: true, want, got, reason: "" }

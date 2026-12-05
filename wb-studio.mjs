@@ -16,11 +16,11 @@
 
 import { createServer } from "node:http"
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
-import { join, dirname, basename, normalize, resolve, relative, isAbsolute } from "node:path"
+import { join, dirname, basename, normalize, resolve, relative, isAbsolute, delimiter } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -66,7 +66,10 @@ const config = loadConfig(__dirname)
 // ---------- Agent 底座:opencode(内置引擎) / zcode(外部 CLI) ----------
 // 只影响「谁来干活」;会话、上下文压缩、产物扫描、停止按钮都由上层统一处理。
 const ZCODE_DIR = join(__dirname, "_zcode")
-const BUNDLED_ZCODE = existsSync(join(ZCODE_DIR, "node.exe")) && existsSync(join(ZCODE_DIR, "zcode.cjs"))
+// 随包 node 的文件名按平台取:Windows 包里是 node.exe,Linux 包里是 node(_bin/bun、_py/bin/python3 同理)。
+// 写死 node.exe 的话 Linux 上永远认不出随包底座,默认模式会退回 opencode,去拉一个并不存在的引擎
+const ZCODE_NODE = join(ZCODE_DIR, process.platform === "win32" ? "node.exe" : "node")
+const BUNDLED_ZCODE = existsSync(ZCODE_NODE) && existsSync(join(ZCODE_DIR, "zcode.cjs"))
 const BACKEND_PATH = join(__dirname, "runtime", "backend.json")
 // 安装包自带 ZCode(_zcode/)时默认就用它;用户主动选过就以用户的选择为准
 const BACKEND_DEFAULT = { mode: BUNDLED_ZCODE ? "zcode" : "opencode", zcodeCmd: [], zcodeMode: "yolo", userPicked: false }
@@ -118,7 +121,7 @@ function detectZcode() {
 
 // ---------- 随包 ZCode(_zcode/):一键包内置 node + zcode.cjs,免安装、免配置 ----------
 function bundledZcode() {
-  const exe = join(ZCODE_DIR, "node.exe")
+  const exe = ZCODE_NODE
   const cjs = join(ZCODE_DIR, "zcode.cjs")
   return existsSync(exe) && existsSync(cjs) ? { exe, cjs } : null
 }
@@ -1344,6 +1347,9 @@ function enginePassword() {
 }
 let engineAuth = config.engineMode === "exe" ? "opencode:" + enginePassword() : null // "user:password" | null
 let engineChild = null // 引擎进程句柄(setup 后重启用)
+// 引擎在非 Windows 上单独起一个进程组(detached):stopEngine 才能按 -pid 把引擎连同它拉起的子进程一起收掉。
+// Windows 的进程树靠 taskkill /T 收,不分离(那里这个值恒为 false,行为不变)
+const ENGINE_DETACHED = process.platform !== "win32"
 
 async function engineHealthy() {
   // CLI 底座无常驻引擎进程:底座进程按任务拉起,始终视为就绪
@@ -1372,17 +1378,25 @@ async function ensureEngine() {
     // 175MB 的引擎 exe 不在其中 → ENOENT 报错。必须引导「完整解压后再运行」。
     try {
       const st = statSync(config.engineExe)
-      if (st.size < 100 * 1024 * 1024) {
+      // 「体积 ≥ 100MB」只对 Windows 的编译版成立。Linux 版不带引擎,用户自备的构建多大没有准数:
+      // 非 Windows 只查文件在不在,体积这一关不卡
+      if (process.platform === "win32" && st.size < 100 * 1024 * 1024) {
         return { started: false, error: `引擎文件不完整(当前 ${Math.round(st.size / 1024 / 1024)}MB,应为 175MB)。请把整个压缩包解压到桌面等正式文件夹后再运行,不要在 zip 里直接双击运行` }
       }
     } catch {
       return {
         started: false,
-        error:
-          `找不到引擎程序 _engine\\opencode-cli.exe。常见原因:` +
-          `①直接在压缩包(zip)里双击运行了——压缩软件只临时释放了部分小文件。` +
-          `请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd;` +
-          `②杀毒软件误删了引擎程序——在杀软里恢复并添加信任,重新解压一次`,
+        error: process.platform === "win32"
+          // Windows:引擎随包(约 175MB),找不到多半是没解压完或被杀软删了
+          ? `找不到引擎程序 _engine\\opencode-cli.exe。常见原因:` +
+            `①直接在压缩包(zip)里双击运行了——压缩软件只临时释放了部分小文件。` +
+            `请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd;` +
+            `②杀毒软件误删了引擎程序——在杀软里恢复并添加信任,重新解压一次`
+          // 别的平台:Linux 版不带引擎(默认用随包的 ZCode 底座),要用得自备
+          : `找不到引擎程序 _engine/opencode-cli。常见原因:` +
+            `①Linux 版安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Linux 版 opencode-cli,` +
+            `放进工坊文件夹的 _engine/ 目录(或在 wb-studio.config.json 的 engineExe 里填它的路径);` +
+            `②没有完整解压——请把整个压缩包解压到正式文件夹后,在终端里运行里面的 start.sh`,
       }
     }
     // v2 编译版:服务 cwd 即工作区(目录路由跟随进程 cwd);密码自定,免抓取
@@ -1404,7 +1418,7 @@ async function ensureEngine() {
         WB_NEKO_REPO: config.nekoRepo || "",
         WB_STRICT: config.strictVerify ? "1" : "",
       },
-      detached: false,
+      detached: ENGINE_DETACHED,
     })
   } else {
     engineAuth = null
@@ -1413,7 +1427,7 @@ async function ensureEngine() {
       "--port", String(port), "--hostname", host,
     ]
     console.log(`[wb-studio] 启动引擎(源码 v1): ${config.bunPath} ${args.join(" ")}`)
-    child = spawn(config.bunPath, args, { stdio: ["ignore", "pipe", "pipe"], detached: false })
+    child = spawn(config.bunPath, args, { stdio: ["ignore", "pipe", "pipe"], detached: ENGINE_DETACHED })
   }
   // 引擎 stdout/stderr 落盘 + 记住最近输出:引擎静默崩溃(如内存不足)时能查到死因
   const tailOf = { cur: "" }
@@ -1436,8 +1450,11 @@ async function ensureEngine() {
       console.error("[wb-studio] 引擎进程错误:", e.message)
       // spawn 失败(文件缺失/被杀软拦截)时记录,供 /api/health 与网页指引使用
       engineLastError = e.code === "ENOENT"
-        ? "引擎程序不存在:请把整个压缩包完整解压到正式文件夹后再运行(不要在 zip 里直接双击);若已解压,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
-        : `引擎启动失败:${e.message}`
+        ? (process.platform === "win32"
+          ? "引擎程序不存在:请把整个压缩包完整解压到正式文件夹后再运行(不要在 zip 里直接双击);若已解压,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
+          // Linux 版不带引擎;文件在却报「不存在」多半是架构不对或缺系统库,没有可执行权限则是另一种(EACCES,走下面那条)
+          : "引擎程序不存在或跑不起来:Linux 版安装包不带 OpenCode 引擎,要用请自备 Linux 版 opencode-cli 放进 _engine/ 目录,并确认它有可执行权限(终端里执行 chmod +x _engine/opencode-cli)")
+        : `引擎启动失败:${e.message}${process.platform === "win32" ? "" : "(文件在却起不来时,先确认它有可执行权限:chmod +x)"}`
     })
     engineChild = child
   const deadline = Date.now() + 90_000
@@ -1455,11 +1472,27 @@ async function ensureEngine() {
 /** 停掉自己拉起的引擎(配置变更后重启用) */
 function stopEngine() {
   if (!engineChild || engineChild.exitCode !== null) return
-  try {
-    engineChild.kill()
-    // Windows 上 bun/exe 可能不响应 SIGTERM,补 taskkill
-    spawn("taskkill", ["/F", "/PID", String(engineChild.pid), "/T"], { stdio: "ignore" })
-  } catch {}
+  if (process.platform === "win32") {
+    try {
+      engineChild.kill()
+      // Windows 上 bun/exe 可能不响应 SIGTERM,补 taskkill;taskkill 自己起不来时只发 error 事件,得有人接着
+      spawn("taskkill", ["/F", "/PID", String(engineChild.pid), "/T"], { stdio: "ignore" })
+        .on("error", (e) => console.warn("[wb-studio] 结束引擎进程失败:", e.message))
+    } catch {}
+    engineChild = null
+    return
+  }
+  // 其它平台:引擎是单独起的一个进程组(见 ENGINE_DETACHED),给整组发 SIGTERM,它拉起的子进程一起收;
+  // 组已经没了或发不出去时,退回只结束引擎进程本身
+  try { process.kill(-engineChild.pid, "SIGTERM") } catch { try { engineChild.kill() } catch {} }
+  // 3 秒后还活着就给整组补一刀 SIGKILL(写法同 sandbox-runner 的 killTree):引擎是单独一个会话,工坊退了它也不会跟着走,
+  // 不理 SIGTERM 的话会一直留着。定时器不挂在事件循环上,别拖着本进程不肯退
+  const dying = engineChild
+  const killer = setTimeout(() => {
+    if (dying.exitCode !== null || dying.signalCode !== null) return
+    try { process.kill(-dying.pid, "SIGKILL") } catch { try { dying.kill("SIGKILL") } catch {} }
+  }, 3000)
+  killer.unref?.()
   engineChild = null
 }
 
@@ -5333,6 +5366,13 @@ async function readBody(req, max = MAX_BODY_BYTES) {
 // 所以先落盘,再交给一个等待本进程退出的 cmd 去安装,装完自动启动新版本并删临时文件。
 const GH_REPO = "fengdiehualian/neko-plugin-workshop"
 const GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"
+// 非 Windows 第一版不做自更新:上面的安装链整个是批处理(cmd.exe / tasklist / tar.exe),那边没有对应物。
+// 检查更新照常(能提示有新版本);「开始更新」到 runUpdate 就停下,把这句话给用户 —— 不下载、不落盘、不退出
+// 措辞不点名平台:这句话在所有非 Windows 平台上都会出现,不只有 Linux
+const MANUAL_UPDATE_HINT =
+  `当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。` +
+  `发布页:https://github.com/${GH_REPO}/releases(GitHub 打不开就用码云:https://gitee.com/${GITEE_REPO}/releases)。` +
+  (process.platform === "linux" ? `要下的是文件名里带 linux 的那个压缩包(.tar.gz),不是 Setup.exe` : ``)
 const UPDATE_DIR = join(__dirname, "runtime", "update")
 const updateState = {
   phase: "idle", // idle|checking|testing|downloading|merging|verifying|extracting|applying|done|error
@@ -6334,9 +6374,8 @@ async function resolveReleaseSources() {
   }
   try {
     const j = await fetchJSON(`https://api.github.com/repos/${GH_REPO}/releases/latest`)
-    // 优先用绿色包 zip(解压即更新),没有 zip 再用自解压 exe
-    const zip = (j.assets || []).find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name))
-    const asset = zip || (j.assets || []).find((a) => /\.exe$/i.test(a.name))
+    // 优先用绿色包 zip(解压即更新),没有 zip 再用自解压 exe;别的平台/架构的包(Linux、macOS、arm64)一律跳过
+    const asset = pickReleaseAsset(j.assets || [])
     const man = (j.assets || []).find((a) => a.name === UPDATE_TRUST.manifestAsset)
     if (asset && j.tag_name) {
       out.push({
@@ -6354,9 +6393,10 @@ async function resolveReleaseSources() {
   try {
     const j = await fetchJSON(`https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest`)
     const all = j.assets || j.attach_files || []
-    const assets = all.filter((a) => /\.(zip|exe|part\d+)$/i.test(a.name))
+    // 别的平台/架构的包不进候选(含分卷):挑法与 GitHub 通道共用 pickReleaseAsset
+    const assets = all.filter((a) => /\.(zip|exe|part\d+)$/i.test(a.name) && !isOtherPlatformAsset(a.name))
     const parts = assets.filter((a) => /\.part\d+$/i.test(a.name)).sort((x, y) => Number(x.name.match(/part(\d+)/)[1]) - Number(y.name.match(/part(\d+)/)[1]))
-    const single = assets.find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name)) || assets.find((a) => /\.exe$/i.test(a.name))
+    const single = pickReleaseAsset(assets)
     const list = single ? [single] : parts
     const man = all.find((a) => a.name === UPDATE_TRUST.manifestAsset)
     if (list.length && j.tag_name) {
@@ -6629,6 +6669,8 @@ async function downloadFrom(src) {
 // 下次启动在这里自愈——重核 SHA 后再走一遍 scheduleApply,而不是让用户白下一次
 async function resumePendingUpdate() {
   const fs = require("node:fs")
+  // 非 Windows 没有安装链,也就没有什么可续的:什么都不做(runtime/update 里就算留着 pending.json 也不碰)
+  if (process.platform !== "win32") return
   try {
     const p = join(UPDATE_DIR, "pending.json")
     if (!fs.existsSync(p)) return
@@ -6660,7 +6702,16 @@ async function resumePendingUpdate() {
 
 function scheduleApply(filePath, kind) {
   const fs = require("node:fs")
-  // 兜底闸:没通过 SHA256 校验的包绝不落地执行(正常路径在 downloadFrom 里就抛了,
+  // 兜底闸一:非 Windows 不装。安装链整个是批处理(下面的 cmd.exe / tasklist / tar.exe),而且它会先写
+  // pending.json 再退出 —— 真走到这里,下次启动 resumePendingUpdate 还会再走一遍。
+  // 正常路径在 runUpdate / resumePendingUpdate 进门时就拦住了,这里防的是以后有人新增调用
+  if (process.platform !== "win32") {
+    updateState.phase = "error"
+    updateState.error = MANUAL_UPDATE_HINT
+    console.warn("[wb-studio] scheduleApply 被拒绝:这个平台不能自动更新", filePath)
+    return
+  }
+  // 兜底闸二:没通过 SHA256 校验的包绝不落地执行(正常路径在 downloadFrom 里就抛了,
   // 这里防的是以后有人改动下载流程、绕过 verifying 直接调 scheduleApply)
   if (!updateState.verified) {
     updateState.phase = "error"
@@ -6732,6 +6783,14 @@ function scheduleApply(filePath, kind) {
 
 async function runUpdate() {
   if (updateRunning) return updSnapshot()
+  // 非 Windows 第一版不做自更新(见 MANUAL_UPDATE_HINT):检查更新照常,「开始更新」到这里就停。
+  // 必须在任何下载、落盘之前返回 —— pending.json 只在 scheduleApply 里写,走不到那儿就不会留
+  if (process.platform !== "win32") {
+    updateState.phase = "error"
+    updateState.error = MANUAL_UPDATE_HINT
+    console.warn("[wb-studio] 这个平台不能自动更新,已拒绝安装")
+    return updSnapshot()
+  }
   updateRunning = true
   updateCancelFlag = { cancelled: false, ctrl: new AbortController() }
   updateState.phase = "testing"
@@ -7265,7 +7324,7 @@ async function runUpdate() {
         else {
           md += `## 🐱 哈基米\n\n${msg.content}\n\n`
           if (msg.artifacts && msg.artifacts.length) {
-            md += `产物:${msg.artifacts.map((a) => `\`${String(a).split("\\").pop()}\``).join(", ")}\n\n`
+            md += `产物:${msg.artifacts.map((a) => `\`${String(a).split(/[\\/]/).pop()}\``).join(", ")}\n\n`
           }
         }
       }
@@ -7625,15 +7684,25 @@ async function runUpdate() {
         return json(403, { ok: false, error: "只能定位工作区内的文件" })
       }
       if (!existsSync(full)) return json(404, { ok: false, error: "文件不存在(可能已被移动或删除)" })
+      // 文件管理器打不开不算失败(文件确实在):说一声就行,应答照常 200
+      // 两种情况都算没打开:命令找不到(error 事件),或者命令在、但没把文件管理器调起来 —— 后一种不报错,只是退出码非 0
+      const revealFailed = (p) => console.warn(`[wb-studio] 没能打开文件管理器(找不到打开命令,或桌面没给文件夹设默认程序):请手动打开 ${p}`)
       try {
         if (process.platform === "win32") {
           const child = spawn("explorer.exe", [`/select,${full}`], { stdio: "ignore", detached: true })
           child.on("error", () => {})
           child.unref()
         } else if (process.platform === "darwin") {
-          spawn("open", ["-R", full], { stdio: "ignore", detached: true }).unref()
+          spawn("open", ["-R", full], { stdio: "ignore", detached: true })
+            .on("error", () => revealFailed(full))
+            .on("exit", (code) => { if (code !== 0) revealFailed(full) })
+            .unref()
         } else {
-          spawn("xdg-open", [dirname(full)], { stdio: "ignore", detached: true }).unref()
+          // 精简桌面/WSL 上常常没有 xdg-open:找不到命令时只发 error 事件,外层的 try 接不住它,必须在这里挂着
+          spawn("xdg-open", [dirname(full)], { stdio: "ignore", detached: true })
+            .on("error", () => revealFailed(full))
+            .on("exit", (code) => { if (code !== 0) revealFailed(full) })
+            .unref()
         }
       } catch (e) {
         return json(500, { ok: false, error: "调用资源管理器失败:" + String(e && e.message || e) })
@@ -7748,7 +7817,13 @@ const boot = async () => {
   // 便携 Python:包内自带,加入 PATH 供 Agent 用 wb-plugin 跑 N.E.K.O check/build
   if (config.pythonPath && existsSync(config.pythonPath)) {
     const pyDir = dirname(config.pythonPath)
-    process.env.Path = `${pyDir};${process.env.Path || ""}`
+    // PATH 这个变量名的大小写各平台不统一:Windows 的环境变量不分大小写(常见写法是 Path),沿用已有的那一个;
+    // Linux/macOS 分大小写,认的只有 PATH —— 照老写法另起一个 Path 的话,子进程的 PATH 根本没变。
+    // 分隔符也按平台取(Windows 是 ;,Linux 是 :)
+    const pathKey = process.platform === "win32"
+      ? Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") || "Path"
+      : "PATH"
+    process.env[pathKey] = `${pyDir}${delimiter}${process.env[pathKey] || ""}`
     process.env.PYTHONPATH = join(__dirname, "_site")
     console.log(`[wb-studio] 便携 Python: ${pyDir}`)
   }
@@ -7792,7 +7867,7 @@ const boot = async () => {
   // 现在说清楚是谁占了、该怎么处理,并且**不碰 token 文件**,占着端口的实例继续可用。
   srv.on("error", (e) => {
     const why = e && e.code === "EADDRINUSE"
-      ? `端口 ${config.port} 已被占用——多半已有一个工坊实例在跑(用 start.cmd 或浏览器直接打开 http://127.0.0.1:${config.port} 即可,不需要再起一个)`
+      ? `端口 ${config.port} 已被占用——多半已有一个工坊实例在跑(用 ${process.platform === "win32" ? "start.cmd" : "start.sh"} 或浏览器直接打开 http://127.0.0.1:${config.port} 即可,不需要再起一个)`
       : `监听失败:${(e && (e.code || e.message)) || e}`
     console.error(`[wb-studio] ⚠ ${why}`)
     process.exit(1)
@@ -7801,8 +7876,17 @@ const boot = async () => {
 
 // ---------- 内置窗口(Edge/Chrome --app 模式)与退出管理 ----------
 const STUDIO_LOCK = join(__dirname, "runtime", "studio.lock")
+// Linux 上能开 --app 窗口的浏览器,按这个次序找:先看 PATH 上的命令(发行版自带的、snap/flatpak 的包装脚本都在 PATH 上),
+// 再看几处常见路径。Windows 的安装位置是固定的,见 findChromium() 的 candidates
+const LINUX_CHROMIUM_CMDS = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]
+const LINUX_CHROMIUM_FILES = ["/snap/bin/chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
 
 function findChromium() {
+  if (process.platform !== "win32") {
+    for (const name of LINUX_CHROMIUM_CMDS) { const p = findOnPath(name); if (p) return p }
+    for (const c of LINUX_CHROMIUM_FILES) { if (existsSync(c)) return c }
+    return null
+  }
   const candidates = [
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
     "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
@@ -7815,10 +7899,39 @@ function findChromium() {
   return null
 }
 
+/** 用系统浏览器打开对话页:Windows 是 cmd /c start,其它平台是 xdg-open。
+ *  命令找不到时 spawn 不抛异常,只发 error 事件 —— 没人接的话它就是个未捕获异常,服务会跟着退出。
+ *  没装浏览器类桌面的 Linux 上,默认配置每次启动都会走到这里,所以必须接着:日志里写一句人话就继续。 */
+function openSystemBrowser(url) {
+  let child
+  try {
+    child = process.platform === "win32"
+      ? spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", shell: false })
+      : spawn("xdg-open", [url], { stdio: "ignore", shell: false })
+  } catch (e) {
+    console.warn(`[wb-studio] 打开系统浏览器失败(${e?.message || e}):请手动在浏览器里打开 ${url}`)
+    return
+  }
+  child.on("error", (e) => {
+    console.warn(process.platform === "win32"
+      ? `[wb-studio] 打开系统浏览器失败(${e.message}):请手动在浏览器里打开 ${url}`
+      : `[wb-studio] 没能打开系统浏览器(找不到 xdg-open,或这个桌面没设默认浏览器):请在终端里执行 xdg-open "${url}",或手动在浏览器里打开它`)
+  })
+  // error 只管「命令找不到」。命令在、但没把浏览器调起来(没设默认浏览器、根本没有桌面)时它不报错,只是退出码非 0:
+  // 也说一声,不然用户点了「什么都没发生」,又不知道该手动打开哪个地址。Windows 的 cmd /c start 没有可靠的退出码,不看
+  if (process.platform !== "win32") {
+    child.on("exit", (code, signal) => {
+      if (code === 0) return
+      console.warn(`[wb-studio] 没能打开系统浏览器(xdg-open 退出码 ${code === null ? signal : code},多半是这个桌面没设默认浏览器):请在终端里执行 xdg-open "${url}",或手动在浏览器里打开它`)
+    })
+  }
+}
+
 function openWorkshopWindow(url) {
   const exe = findChromium()
   const [w, h] = String(config.appWindow || "1200x860").split("x")
-  // 写 lock(含 chromium 路径):start.cmd 二次启动时据此重开窗口而不是再起一个 studio
+  // 写 lock(含 chromium 路径):start.cmd 二次启动时据此重开窗口而不是再起一个 studio。
+  // 找不到浏览器就写空串(start.sh 见到空串改用系统浏览器打开),不往里面写不存在的路径
   try {
     const { writeFileSync } = require("node:fs")
     writeFileSync(STUDIO_LOCK, exe || "", "utf8")
@@ -7835,15 +7948,28 @@ function openWorkshopWindow(url) {
     ]
     console.log(`[wb-studio] 内置窗口: ${exe.includes("msedge") ? "Edge" : "Chrome"}`)
     const child = spawn(exe, args, { stdio: "ignore", detached: false })
+    // 浏览器起不来(文件没有可执行权限、缺系统库)时同样只发 error 事件:接住后改用系统浏览器,
+    // 下面那条「退出」的路不再走(起不来的进程有的运行时会补发 exit,不拦会开两次)
+    let spawnFailed = false
+    child.on("error", (e) => {
+      spawnFailed = true
+      console.warn(`[wb-studio] 内置窗口起不来(${e.message}),改用系统浏览器`)
+      // 锁文件是在起浏览器之前写下的浏览器路径。这个浏览器起不来,启动脚本下次照着它还是开不了 —— 改回空串,
+      // start.sh 见到空串会改用系统浏览器(找不到浏览器时写的本来就是空串,是同一种状态)。
+      // Windows 不改:start.cmd 把空串当成「过期锁」(删锁、再起一个实例,发现在运行就退出),清了也不会去开系统浏览器
+      if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {} }
+      openSystemBrowser(url)
+    })
     // 关窗即安全退出:用户关掉工坊窗口 = 停引擎 + 释放端口 + 收干净子进程
     // 若窗口启动后 8 秒内就异常退出(闪退/profile 锁),视为启动失败,不触发自杀
     let windowSeenAlive = false
     const aliveTimer = setTimeout(() => { windowSeenAlive = true }, 8000)
     child.on("exit", () => {
       clearTimeout(aliveTimer)
+      if (spawnFailed) return
       if (!windowSeenAlive) {
         console.log("[wb-studio] 内置窗口启动失败(可能已有同配置实例),改用系统浏览器")
-        spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", shell: false })
+        openSystemBrowser(url)
         return
       }
       console.log("[wb-studio] 工坊窗口已关闭,正在安全退出…")
@@ -7856,7 +7982,7 @@ function openWorkshopWindow(url) {
     })
   } else {
     // 回退:系统浏览器(不随窗口关闭退出,工坊留在后台)
-    spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", shell: false })
+    openSystemBrowser(url)
   }
 }
 boot()

@@ -27,6 +27,10 @@
 //      close 要等它退出才到。所以杀完之后是「等 close、最多 5 秒,等不到记 stopFailed」,不能直接当成已停止。
 //   6. 事件行里有 export:只存在内存里的当前记录中,不解析、不改写、不落盘。这个模块不调用 console.*,
 //      log 钩子只会收到阶段名、pid、退出码、耗时这类元信息,不会收到事件行、stderr 或命令行参数。
+//
+// 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组),杀树是给整组发信号 —— 先 SIGTERM、3 秒没退
+// SIGKILL,工坊退出那条路直接 SIGKILL。这一段照 POSIX 的通用语义写,没有在真机上测过;自己另起会话(detached)的孙进程
+// 不在这一组里,收不到。
 
 import { spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
@@ -688,8 +692,10 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
   const py = quoteCmdArg(paths.python)
   const sc = quoteCmdArg(paths.script)
   const root = quoteCmdArg(paths.root)
-  const node = join(workshopRoot, "_zcode", "node.exe")
-  const runtime = isFile(node) ? node : join(workshopRoot, "_bin", "bun.exe")
+  // 跑核对脚本的随包运行时,文件名按平台取(Windows 是 node.exe / bun.exe,Linux 没有扩展名):_zcode 的 node 在就用它,不在再退回 _bin 的 bun
+  const ext = process.platform === "win32" ? ".exe" : ""
+  const node = join(workshopRoot, "_zcode", "node" + ext)
+  const runtime = isFile(node) ? node : join(workshopRoot, "_bin", "bun" + ext)
   const canInstall = !probe || probe.pythonHasVenv || probe.uvOnPath
   return {
     pullForge: `${quoteCmdArg(runtime)} ${quoteCmdArg(join(workshopRoot, FORGE_CHECK_SCRIPT))}`,
@@ -921,7 +927,10 @@ function startNextStage(run) {
   let child
   try {
     child = spawn(run._python, stageArgv(run, name), {
-      cwd: run._root, stdio: ["ignore", "pipe", "pipe"], env: run._env, windowsHide: true, detached: false,
+      cwd: run._root, stdio: ["ignore", "pipe", "pipe"], env: run._env, windowsHide: true,
+      // 非 Windows 上让阶段进程自己当一个进程组的组长:killTree 才能按 -pid 把它和它拉起的子进程(宿主)一起收。
+      // Windows 的进程树靠 taskkill /T 按父子关系收,不分离(那里恒为 false,行为不变)
+      detached: process.platform !== "win32",
     })
   } catch (e) {
     // 命令行过长时 spawn() 当场抛出(ENAMETOOLONG),后面不会有 error 事件
@@ -1045,7 +1054,7 @@ function onStageTimeout(run, cur) {
   }
   log(run, `阶段 ${name} 超时,按 PID 杀树 pid=${cur.child ? cur.child.pid : null}`)
   killTree(cur.child)
-  armWait(run, cur, (pid) => `等太久,已经按 PID ${pid} 停了,但没等到它结束;可以在任务管理器里结束这个进程号。`)
+  armWait(run, cur, (pid) => `等太久,已经按 PID ${pid} 停了,但没等到它结束;可以${manualKill(pid)}。`)
 }
 
 /** 杀完之后等 close,最多 stopWaitMs;还没结束就记 stopFailed,试运行仍算在进行中(页面上保留停止按钮)。 */
@@ -1060,10 +1069,17 @@ function armWait(run, cur, why) {
   cur.waitTimer.unref?.()
 }
 
+/** 非 Windows:给阶段进程所在的进程组发信号(见 killTree)。组发不出去(已经没了、这个进程不是组长)就退回只发给它自己。 */
+function signalGroup(child, sig) {
+  try { process.kill(-child.pid, sig) } catch { try { child.kill(sig) } catch { /* 杀不动由调用方按「没等到结束」处理 */ } }
+}
+
 /**
  * 杀整棵进程树。Windows 上先 taskkill /T /F,再核对:父进程活着时它把子孙进程全部收掉,连 detached 起的宿主也收。
  * 先 child.kill() 再 taskkill 就收不到 —— 父进程一死 taskkill 报「process not found」、退 128,子进程成了孤儿。
  * 别处只剩 child 一个句柄,所以这里只对它动手;数字 pid 永远不单独拿去杀。
+ * 非 Windows:阶段进程是 detached 起的(自己一个进程组),按 -pid 给整组发信号,它拉起的子进程跟着一起收;
+ * 先 SIGTERM,3 秒没退再 SIGKILL。
  */
 function killTree(child) {
   if (!child || typeof child.pid !== "number") return
@@ -1075,15 +1091,15 @@ function killTree(child) {
     } catch { /* 杀不动由调用方按「没等到结束」处理 */ }
     return
   }
-  // 其它平台没有进程树可杀:先 SIGTERM,3 秒没退再 SIGKILL;不保证收掉子进程
-  try { child.kill("SIGTERM") } catch { /* 同上 */ }
+  signalGroup(child, "SIGTERM")
   const t = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill("SIGKILL") } catch { /* 同上 */ }
-    }
+    if (child.exitCode === null && child.signalCode === null) signalGroup(child, "SIGKILL")
   }, 3000)
   t.unref?.()
 }
+
+/** 「杀了但没等到结束」时给用户的手动收尾办法(接在「可以」后面):Windows 说任务管理器,别的平台说终端里的 kill。 */
+const manualKill = (pid) => (process.platform === "win32" ? "在任务管理器里结束这个进程号" : `在终端里执行 kill -9 ${pid}`)
 
 /** 这个阶段的进程还活着吗:句柄在、拿得到 pid、而且还没退出过。
  *  bun 下起不来之后 exitCode 一直是 null,所以先看自己记的 done;已退出就一律不动手(防 PID 复用)。 */
@@ -1121,7 +1137,7 @@ export function stopSandboxRun(state, runId) {
       if (settled) return
       settled = true
       cur.waiters = cur.waiters.filter((f) => f !== onEnd)
-      run.stopFailed = `已经按 PID ${pid} 停了,但没等到它结束;可以再点一次停止,或在任务管理器里结束这个进程号。`
+      run.stopFailed = `已经按 PID ${pid} 停了,但没等到它结束;可以再点一次停止,或${manualKill(pid)}。`
       log(run, `按 PID 停止:pid=${pid} 没等到结束`)
       resolve({ ok: true, stopped: false, pid, stopFailed: run.stopFailed })
     }, run._limits.stopWaitMs)
@@ -1137,7 +1153,9 @@ export function stopSandboxRun(state, runId) {
 
 /**
  * 工坊退出时的同步杀树:给 process.on("exit") 和窗口关闭的退出路径用,避免留下没人管的 sandbox.py run。
- * 只做同步的事(taskkill 是同步的);不等 close,那时事件循环已经不转了。
+ * 只做同步的事(Windows 上 taskkill 是同步的);不等 close,那时事件循环已经不转了。
+ * 非 Windows 不走 killTree 那条「SIGTERM → 3 秒后 SIGKILL」:退出门禁跑的时候定时器不会再触发,
+ * 那个 3 秒的宽限等于永远等不到,所以直接给整组 SIGKILL。
  * 返回这次请它收掉的 pid(没有在跑的阶段就是空数组),给调用方写日志用。
  * 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到,页面上的停止按钮才是主要手段。
  */
@@ -1147,7 +1165,8 @@ export function killSandboxTreeSync(state) {
   const cur = run._cur
   if (!isLive(cur)) return []
   const pid = cur.child.pid
-  killTree(cur.child)
+  if (process.platform === "win32") killTree(cur.child)
+  else signalGroup(cur.child, "SIGKILL")
   return [pid]
 }
 

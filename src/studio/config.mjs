@@ -19,18 +19,21 @@ export const defaultConfig = {
   server: "http://127.0.0.1:4096",
   workspace: "./workspace",
   model: "",
-  // 引擎模式:"exe"=编译版 opencode-cli.exe(v2 API,Basic 认证,推荐便携包用);"bun"=源码 dev serve(v1 API)
+  // 随包运行时的文件名按平台取:Windows 的包里是 opencode-cli.exe / bun.exe / python.exe,
+  // Linux 包里没有扩展名(bun、Python 的布局是 _py/bin/python3)。Linux 首装包不带 _engine/,
+  // 要用 OpenCode 引擎得自备,在 wb-studio.config.json 的 engineExe 里指过去
+  // 引擎模式:"exe"=编译版 opencode-cli(Windows 包里叫 opencode-cli.exe;v2 API,Basic 认证,推荐便携包用);"bun"=源码 dev serve(v1 API)
   //            "cli"=任意 Agent CLI 底座(engineCmd/enginePreset,无 opencode 依赖,模型凭据由底座自理)
   engineMode: "exe",
-  engineExe: "./_engine/opencode-cli.exe",
+  engineExe: process.platform === "win32" ? "./_engine/opencode-cli.exe" : "./_engine/opencode-cli",
   // cli 模式命令模板:数组里含 {text} 的元素替换为整段任务文本;优先级高于 enginePreset
   engineCmd: [],
   // cli 模式预设:claude|codex|omp|opencode(等价 engineCmd,见 CLI_ENGINE_PRESETS)
   enginePreset: "",
   opencodeRepo: join(homedir(), "dev", "opencode"),
-  bunPath: "./_bin/bun.exe",
-  // 便携 Python(空白即用系统 python);N.E.K.O CLI 依赖 pydantic/psutil,由 _site 提供见 start.cmd PYTHONPATH
-  pythonPath: "./_py/python.exe",
+  bunPath: process.platform === "win32" ? "./_bin/bun.exe" : "./_bin/bun",
+  // 便携 Python(空白即用系统 python);N.E.K.O CLI 依赖 pydantic/psutil,由 _site 提供见 start.cmd / start.sh 的 PYTHONPATH
+  pythonPath: process.platform === "win32" ? "./_py/python.exe" : "./_py/bin/python3",
   nekoRepo: "",
   enginePort: 4096,
   timeoutSec: 1500,
