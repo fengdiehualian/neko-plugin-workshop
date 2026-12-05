@@ -7732,7 +7732,8 @@ async function runUpdate() {
       // resolve/relative/startsWith("..") 的模式照抄 /api/reveal;那边是「定位」回 403,这里是上传,按约定回 400
       // node:path 是按当前平台解释路径的:下面那道探测在 Linux 上看不懂 Windows 的写法(C:\evil.txt、..\evil.txt、
       // \\server\share\x 都只是带反斜杠的普通文件名),同一个名字 Windows 上拒、Linux 上收。所以先按「任一平台的规矩」
-      // 判一遍原始名(pathEscapeKind),再按本平台的规矩探测一次 —— 只多拒不少拒,Windows 上的结果不变
+      // 判一遍原始名(pathEscapeKind),再按本平台的规矩探测一次 —— 只多拒不少拒。Windows 上多拒的只有一类:
+      // C:evil.txt 这种不带分隔符的「盘符相对」名字(以前收下,现在回 400);其余名字的结果不变
       if (pathEscapeKind(rawName)) {
         return json(400, { ok: false, error: "文件名不合法:不允许路径穿越" })
       }
