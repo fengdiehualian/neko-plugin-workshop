@@ -1,0 +1,41 @@
+# -*- coding: utf-8 -*-
+# Linux 首装包里 _site/ 的版本清单:_py 没有自带的第三方库,工坊启动时把 PYTHONPATH 指到 _site
+# (wb-studio.mjs 的 boot()),N.E.K.O 的插件 CLI、试运行沙箱等都从这里 import。
+#
+# 谁来装:只在 Linux 上、由 workbench/build_linux.py 用**随包的** Python 原生安装——
+#   _py/bin/python3 -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt
+# Windows 的 _site 里是 .pyd,Linux 上用不了,所以不能拷、只能重装。
+# (随包的 pip 是 26.3,没有 --no-compile-cache 这个选项;build_linux.py 会先问一句 pip 的 help 再决定带不带。)
+#
+# 口径:
+#   · 写死版本号的 9 个 = Windows 实例 _site 里有 dist-info 的那 9 个,版本号逐个对过(2026-12-06);
+#   · 没写版本号的(Windows 实例里没有它们的 dist-info,钉不出处)取 pip 解析出来的最新兼容版,
+#     实际装到的版本由 build_linux.py 写进包内 BUILD_INFO.json 的 site 字段;
+#   · 只允许两种写法:`名字==确切版本` 或光写 `名字`。不写 >= / ~= 这类范围——范围等于没钉,
+#     解析结果会随时间漂,出了问题查不回「当时装的是哪一版」。
+#   · zmq 第一版不带:Windows 实例里它的版本号是 0.0.0、来路不明;工坊自己的代码不 import 它。
+
+# ---- 钉死(与 Windows 实例一致)----
+annotated-doc==0.0.5
+certifi==2026.7.22
+fastapi==0.141.1
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+ormsgpack==1.12.2
+packaging==26.3
+pydantic==2.13.5
+
+# ---- 不钉(取最新兼容版)----
+annotated-types
+anyio
+idna
+orjson
+psutil
+
+# ---- 由上面的包带进来,但工坊会直接用到或依赖其在场,显式列出来保证一定装上 ----
+pydantic-core
+sniffio
+starlette
+typing-extensions
+typing-inspection

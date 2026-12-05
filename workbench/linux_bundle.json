@@ -1,0 +1,109 @@
+{
+  "$comment": "Linux 首装包里三件随包运行时(bun / node / Python)的来源与完整性登记,体例照 zcode_bundle.json。build_linux.py 下载后先核压缩包的 size 与 sha256(archive_size / archive_sha256),解包后再核包内可执行文件本身的 size 与 sha256;任何一项对不上、或缺登记,就拒绝出包。tools/check_linux_package.py 对成品 tar.gz 再核一遍文件级哈希。zcode.cjs 与 provider/zcode-builtin.json 不在这里登记——它们从已发布的 Windows 安装包里原样取出,保证两端逐字节相同,登记见 workbench/zcode_bundle.json。",
+  "platform": "linux-x64",
+  "license": "bun: MIT(见 bun 仓库 LICENSE);Node.js: MIT(见 Node 官方 LICENSE 与随附第三方许可);CPython: PSF License 2.0(python-build-standalone 的构建,以随包与上游 LICENSE 为准);_site 各包的许可见各自 dist-info",
+  "files": [
+    {
+      "path": "_bin/bun",
+      "role": "runtime",
+      "version": "1.4.2",
+      "flavor": "baseline",
+      "variant": "baseline(兼容没有 AVX2 的老 CPU;与 CI 钉的 bun 1.4.2 同版本,不是普通版)",
+      "upstream": "https://github.com/oven-sh/bun/releases/tag/bun-v1.4.2",
+      "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-linux-x64-baseline.zip",
+      "hash_source": "GitHub 接口给的 digest(api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.2 里该资产的 digest 字段)",
+      "archive": "bun-linux-x64-baseline.zip",
+      "archive_size": 36646949,
+      "archive_sha256": "c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f",
+      "member": "bun-linux-x64-baseline/bun",
+      "size": 79500640,
+      "sha256": "a83d263767d839e4d2649ca8e35d07159c7afc99afdc96d731ced29e056dda0c",
+      "license": {
+        "path": "_bin/LICENSE.md",
+        "file": "workbench/licenses/bun-LICENSE.md",
+        "source": "https://raw.githubusercontent.com/oven-sh/bun/main/LICENSE.md",
+        "size": 17006,
+        "sha256": "6754170e072ba56411f9e1dbad7d2ab803326a5e9a9b92e625bda1fa311a7f7e",
+        "note": "bun 的官方 zip 里只有一个可执行文件,没有许可文本:Bun 本身 MIT,静态链接的 JavaScriptCore / WebKit 为 LGPL-2 等,声明全在这份上游 LICENSE.md 里(含 LGPL 要求的重链接说明)。主会话取好放进仓库的 workbench/licenses/,构建时核过哈希原样放进包里,不改写"
+      },
+      "note": "archive_sha256 是官方 zip 的校验和;sha256 是解包后 bun 这个文件本身的哈希——两者本来就不该相等,build_linux 先核前者(下载件)再核后者(进了包的那一个文件)"
+    },
+    {
+      "path": "_zcode/node",
+      "role": "runtime",
+      "version": "v24.14.0",
+      "upstream": "https://nodejs.org/dist/v24.14.0/",
+      "hash_source": "https://nodejs.org/dist/v24.14.0/SHASUMS256.txt",
+      "url": "https://nodejs.org/dist/v24.14.0/node-v24.14.0-linux-x64.tar.gz",
+      "archive": "node-v24.14.0-linux-x64.tar.gz",
+      "archive_size": 56185866,
+      "archive_sha256": "dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355",
+      "member": "node-v24.14.0-linux-x64/bin/node",
+      "size": 122466960,
+      "sha256": "e237a2839d0cbdc9a9a2adda1a184afc0f5b20306ffbe923af5686550472d8a8",
+      "license": {
+        "path": "_zcode/LICENSE",
+        "member": "node-v24.14.0-linux-x64/LICENSE",
+        "source": "https://nodejs.org/dist/v24.14.0/node-v24.14.0-linux-x64.tar.gz",
+        "size": 156926,
+        "sha256": "4573185d56580da2b890ba34a85a409257640f1c5632eade4300137266194d18",
+        "note": "官方发行包根目录的 LICENSE(Node.js 的 MIT,加上内嵌的 OpenSSL、ICU、libuv、zlib 等第三方组件的声明)。压缩包的 sha256 核过之后从同一个包里多取这一个成员,原样放进 _zcode/LICENSE"
+      },
+      "note": "与 Windows 包里 node.exe 同版本(zcode_bundle.json 的 nodeVersion),这样同一份 zcode.cjs 两端跑的是同一个 Node。archive_sha256 核下载件,sha256 核包内的 _zcode/node"
+    },
+    {
+      "path": "_py/",
+      "role": "python",
+      "version": "3.11.18+20261201",
+      "upstream": "https://github.com/astral-sh/python-build-standalone/releases/tag/20261201",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "hash_source": "GitHub 接口给的 digest(api.github.com/repos/astral-sh/python-build-standalone/releases/tags/20261201 里该资产的 digest 字段)",
+      "archive": "cpython-3.11.18+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "archive_size": 49285206,
+      "archive_sha256": "5d3be3d499b5b68b95f06e310a1d79fddaad5012b0b657f292e649bda355b749",
+      "member": "python/",
+      "note": "install_only 版的 python/ 目录装到 _py/(带 venv / ensurepip / pip,可搬迁,解压到哪都能跑)。只有一处不是原样:包内 mtime 统一成 SOURCE_DATE_EPOCH 之后,按时间戳校验的 __pycache__/*.pyc 必然失效,build_linux.py 装包前清掉(prune_stale_pyc;hash-based 的保留),其余不做裁剪。压缩包里没有单个「Python 文件」可核,所以用解包后的 bin/python3.11 这个解释器本身当指纹(bin/python3 是指向它的符号链接),见 probe",
+      "probe": {
+        "path": "_py/bin/python3.11",
+        "size": 55269449,
+        "sha256": "55ef8aaa5002e886e1527b99724925eb653debd67e3a6e25aa6a9fca3bc6105e"
+      },
+      "license": {
+        "path": "_py/lib/python3.11/LICENSE.txt",
+        "member": "python/lib/python3.11/LICENSE.txt",
+        "source": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "size": 13936,
+        "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
+        "note": "CPython 的 PSF-2.0 许可全文,随 python/ 整目录进包;登记下来是为了出厂检查与复核多核一个文件,包内 LINUX-RUNTIMES-NOTICES.md 里指的就是它"
+      }
+    }
+  ],
+  "zcode": {
+    "source": "从已发布的 Windows 安装包里取(保证和 Windows 包逐字节相同);--zcode-release 写 latest 时取 GitHub 上最新的 release",
+    "repo": "fengdiehualian/neko-plugin-workshop",
+    "asset": "N.E.K.O.PluginWorkshop-Setup.exe",
+    "layout": "IExpress 自解压包:cabextract 解出 payload.zip,再从 zip 里取 _zcode/zcode.cjs 与 _zcode/provider/zcode-builtin.json;两个文件的 size 与 sha256 必须和 workbench/zcode_bundle.json 的登记一致",
+    "registry": "workbench/zcode_bundle.json",
+    "license": "zcode.cjs 是 Apache-2.0(上游 zai-org/ZCode):许可名、上游仓库、版本照 workbench/zcode_bundle.json 的登记,写进包内 LINUX-RUNTIMES-NOTICES.md;provider 清单是本仓库生成的",
+    "licenseFile": {
+      "path": "_zcode/LICENSE-APACHE-2.0.txt",
+      "file": "workbench/licenses/Apache-2.0.txt",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "note": "Apache-2.0 要求随分发附上许可全文,而官方 Windows 包里没有:主会话取好 Apache 官方的原文放进仓库的 workbench/licenses/,构建时核过哈希原样放进包里"
+    }
+  },
+  "notices": {
+    "path": "LINUX-RUNTIMES-NOTICES.md",
+    "how": "构建时生成(build_linux.notices_markdown):逐件写明是什么、什么许可、许可全文在包里哪里;_site 那张「包 → 版本 → 许可」表在装完后从各 *.dist-info/METADATA 照实抄(License-Expression / License / Classifier,不猜)。既没有许可文件、也没有任何许可声明的包拒绝出包",
+    "pyLibs": "_py/lib 下名字像共享库的普通文件(lib*.so*)在构建时扫出来,列成「包内文件 → 对应的上游项目 → 许可全文不在本包内,见该项目的发布页」;对应关系只列有把握的,拿不准的只写文件名;不凭记忆写任何许可名。清单同时记进 BUILD_INFO.json 的 pySharedLibs",
+    "why": "Linux 首装包是 bun、Node.js、CPython、zcode.cjs 与 _site 各包的独立再分发,这些许可都以「随分发附带声明」为条件;布局由主会话定"
+  },
+  "site": {
+    "requirements": "workbench/requirements-linux.txt",
+    "how": "用随包 Python 在 Linux 上原生安装:_py/bin/python3 -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt。规格里的 --no-compile-cache 只在 pip 认识时才带(build_linux.py 先问一句 pip 的 help;登记的这个 Python 压缩包自带 pip 26.3,源码里没有这个选项);pip 不可用则报告并停手,不换别的解释器",
+    "note": "清单里没写版本号的取 pip 解析出来的最新兼容版,所以 _site 不是逐字节可复现的;实际装到的版本写进包内 BUILD_INFO.json 的 site 字段。pip 装进 _site/bin 的命令行入口(httpx 之类)会被移除:它们的 shebang 指向构建机的临时目录,搬走后跑不起来,而工坊只用 import"
+  },
+  "generatedAt": "2026-12-06"
+}
