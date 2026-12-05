@@ -19,6 +19,45 @@
 
 忘了怎么用也不用翻本文件:工坊界面右上角有 ❓ 使用帮助,点开就能回看上手指引。
 
+## Linux 版
+
+Linux 版的启动脚本是 start.sh(包里也有 start.cmd,那是 Windows 上用的,这里不用它)。
+除下面「Linux 版不一样的地方」注明的几处外,本文件其余内容对 Linux 版同样适用。
+
+1. 把 N.E.K.O.PluginWorkshop-linux-x64.tar.gz 解压到一个正式的文件夹(主目录、桌面都可以)。
+   压缩包解开后只有一个 NEKOWorkshop 文件夹。需要有图形桌面。不要在压缩包里直接运行,也不要放在
+   /tmp 这类临时文件夹:启动脚本检测到会拒绝运行并提示(临时文件夹重启后会被清空,配置和做好的
+   插件会跟着丢)。
+2. 打开终端,进入解压出来的 NEKOWorkshop 文件夹,运行:
+
+    ./start.sh
+
+   工坊会在后台启动;装了 Chrome / Chromium / Edge / Brave 时会打开工坊窗口,没有这类浏览器时改用系统浏览器
+   (这时工坊在后台运行,关掉标签页不会退出,怎么退出见下面)。没弹出窗口就用浏览器访问
+   http://127.0.0.1:5099 。工坊已经在运行时再运行一次,不会再起第二个,只会重新打开窗口。
+
+如果提示 Permission denied,是解压时丢了可执行标记,在 NEKOWorkshop 文件夹里运行一次:
+
+    chmod +x start.sh _bin/bun _zcode/node _py/bin/*
+
+Linux 版不一样的地方:
+- 启动:本文件里写「双击 start.cmd」「再次双击 start.cmd」的地方,Linux 上都是在 NEKOWorkshop 文件夹里运行 ./start.sh。
+- 放置位置:Linux 上是把 NEKOWorkshop 文件夹和 N.E.K.O 文件夹放在同一个文件夹里(N.E.K.O 那个文件夹
+  要正好叫 N.E.K.O),或者在设置里填 N.E.K.O 的路径。
+- 目录说明:Linux 版多一个 start.sh;没有 _engine 文件夹(第一版不带 OpenCode 引擎,底座默认用随包的 ZCode,
+  想用 OpenCode 底座要自己准备 Linux 版引擎并在设置里填路径);路径用 / 分隔,例如 runtime/studio.log。
+- 看日志:用文本编辑器打开 runtime/studio.log,「杀毒软件拦截」那两处可以忽略。启动不了时的排查步骤见
+  README.md 的「Linux 版」一节,那里还多一个 runtime/launcher-error.log(工坊启动过程中崩掉时的报错堆栈)。
+- 退出:只有开着工坊窗口时「关闭窗口 = 安全退出」才成立。用系统浏览器打开的(比如只装了 Firefox 的系统),
+  工坊一直在后台运行,关标签页、关终端窗口都不会退出;要退出,先等手头的任务做完,再在终端里运行
+  pkill -f wb-studio.mjs。
+- 更新:不能自动安装。到发布页下载新的压缩包,先退出工坊,再到现有 NEKOWorkshop 文件夹的上一级目录里解压
+  (压缩包解开后还是一层 NEKOWorkshop;在文件夹里面解压会多出一层 NEKOWorkshop,版本没变)。
+  runtime 和 workspace 两个文件夹不要删,配置和做好的插件都在里面。
+- 试运行沙箱:Linux 版随包的 Python 自带 venv,「装依赖」那一步可以直接用随包的 Python,不用另装完整版
+  Python 或 uv。同样不能放在含中文的路径下:工坊文件夹不要放在名字带中文的路径里。
+- 只支持 x86_64(64 位 Intel / AMD),没有 deb / rpm 安装包。
+
 ## 想先看方案?用「📋 先出方案」
 
 不知道要做成什么样、怕说不清楚?点上面的「📋 先出方案」再说愿望——哈基米不会马上动手,

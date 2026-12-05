@@ -2,10 +2,12 @@
 
 用法: python tools/syntax_check.py [--json]
 退出码:自有文件存在语法错误 → 1,否则 0(语料里的旧语法只统计,不影响退出码)。
+工具链:NODE_BIN / BUN_BIN / SH_BIN 可指定解释器;没配的按「未校验」记,并在结尾显式警告(不算通过)。
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -18,6 +20,9 @@ PY = sys.executable
 NODE = os.environ.get("NODE_BIN", "node")
 _NODE_OK = None  # 探测一次:本机/CI 有没有可用的 node
 _JS_SKIPPED = [0]  # 因为没 node 而没校验的 JS 文件数
+_SH_OK = {}  # 探测一次:各个 shell 命令(sh / dash / bash)是不是真能用
+_SH_SKIPPED = [0]  # 因为没有可用的 shell 而没校验的 .sh 文件数(仓库自己的 start.sh 就靠这一步把关)
+_SH_USED = {}  # 各个 shell 实际查了几个 .sh,结尾给人看一眼
 
 
 def iter_files():
@@ -55,13 +60,22 @@ def check_json(path):
         return str(e)[:120]
 
 
+def _run(cmd, **kw):
+    """起子进程,输出一律按 UTF-8 解码(解不了的字符替换掉)。
+
+    node / bun / sh 打印的都是 UTF-8;只写 text=True 会按系统代码页解码,中文 Windows(GBK)上遇到中文路径
+    就在读取线程里抛 UnicodeDecodeError,结果里的 stdout / stderr 直接变成 None(实测:193 个 TS 全被报成
+    「校验器异常」)。用 python -I 跑时 PYTHONUTF8=1 不生效(-I 忽略所有 PYTHON* 变量),所以必须在代码里写死。"""
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+
+
 def node_missing():
     """工具链没配好时不要装作「65 个文件全坏了」:那会让人以为代码崩了。
     改成「这些 JS 本次没校验」并在末尾显式警告(CI 里装了 node,不会出现这条)。"""
     global _NODE_OK
     if _NODE_OK is None:
         try:
-            r = subprocess.run([NODE, "--version"], capture_output=True, text=True, timeout=20)
+            r = _run([NODE, "--version"], timeout=20)
             _NODE_OK = r.returncode == 0
         except Exception:
             _NODE_OK = False
@@ -73,7 +87,7 @@ def check_node(path):
         _JS_SKIPPED[0] += 1
         return None  # 跳过并在结尾汇总里警告,不算文件有问题
     try:
-        r = subprocess.run([NODE, "--check", path], capture_output=True, text=True)
+        r = _run([NODE, "--check", path])
     except FileNotFoundError:
         return None
     if r.returncode == 0:
@@ -81,12 +95,65 @@ def check_node(path):
     return (r.stderr or "").strip().splitlines()[-3:]
 
 
-def check_sh(path):
+def shell_ok(cmd):
+    """这个 shell 能不能用来查本仓库的脚本,结果按命令名缓存。
+
+    「PATH 上找得到」不算数:Windows 自带的 System32\\bash.exe 是 WSL 的启动器,没装发行版时一跑就报错,
+    装了也看不到 Windows 路径。所以先排掉它,再真跑一句 exit 0 才算有。"""
+    if cmd not in _SH_OK:
+        _SH_OK[cmd] = False
+        p = shutil.which(cmd)
+        win = os.environ.get("SystemRoot", r"C:\Windows")
+        wsl_dirs = {os.path.normcase(os.path.join(win, d)) for d in ("System32", "SysWOW64", "Sysnative")}
+        is_wsl = bool(p) and os.path.basename(p).lower() == "bash.exe" and os.path.normcase(os.path.dirname(p)) in wsl_dirs
+        if p and not is_wsl:
+            try:
+                r = _run([cmd, "-c", "exit 0"], timeout=20)
+                _SH_OK[cmd] = r.returncode == 0
+            except Exception:
+                pass
+    return _SH_OK[cmd]
+
+
+def shell_for(path):
+    """这个 .sh 该用哪个 shell 查,返回命令名;一个都没有返回 None(调用方按「未校验」记)。
+
+    按文件第一行的声明选:声明了 bash 的用 bash,其余(#!/bin/sh、没写 shebang)用 sh。
+    start.sh 是 #!/bin/sh,要在 dash 这类精简 sh 上跑,bash -n 查不出 bash 专有写法;
+    语料里声明 #!/usr/bin/env bash 的脚本本来就该用 bash 查,换成 sh 会凭空多报一批。
+    SH_BIN 可指定 sh 那一类用哪个(与 NODE_BIN / BUN_BIN 同一体例)。"""
+    kind = "sh"
     try:
-        r = subprocess.run(["bash", "-n", path], capture_output=True, text=True)
-    except FileNotFoundError:
-        return None  # 本机没有 bash(Windows 常见):跳过,不算失败
-    return None if r.returncode == 0 else (r.stderr or "").strip()[:160]
+        with open(path, "rb") as f:
+            first = f.readline(256)
+        if first.startswith(b"#!") and b"bash" in first:
+            kind = "bash"
+    except OSError:
+        pass
+    cands = ["sh", "dash", "bash"] if kind == "sh" else ["bash"]
+    if kind == "sh" and os.environ.get("SH_BIN"):
+        cands.insert(0, os.environ["SH_BIN"])
+    for c in cands:
+        if shell_ok(c):
+            return c
+    return None
+
+
+def check_sh(path):
+    sh = shell_for(path)
+    if not sh:
+        _SH_SKIPPED[0] += 1
+        return None  # 没有能用的 POSIX shell(Windows 常见):跳过并在结尾警告,不算通过
+    _SH_USED[sh] = _SH_USED.get(sh, 0) + 1
+    try:
+        r = _run([sh, "-n", path], timeout=60)
+    except Exception as e:
+        return f"{sh} -n 没跑完:{str(e)[:100]}"
+    err = (r.stderr or "").strip()
+    # dash / bash 的报错以「路径: 行号: …」开头;路径一长(本仓库就带着长路径)正文会被下面的截断切掉,去掉这段前缀
+    if err.startswith(path + ": "):
+        err = err[len(path) + 2:]
+    return None if r.returncode == 0 else err[:160]
 
 
 def check_yaml(path):
@@ -149,7 +216,7 @@ def check_tsx_batch(files):
         return {}
     bun = os.environ.get("BUN_BIN", "bun")
     try:
-        probe = subprocess.run([bun, "--version"], capture_output=True, text=True, timeout=20)
+        probe = _run([bun, "--version"], timeout=20)
         if probe.returncode != 0:
             raise FileNotFoundError(bun)
     except Exception:
@@ -157,8 +224,7 @@ def check_tsx_batch(files):
         _JS_SKIPPED[0] += len(files)
         return {}
     try:
-        r = subprocess.run([bun, os.path.join(ROOT, "tools", "tsx_check.mjs")] + files,
-                           capture_output=True, text=True, timeout=300)
+        r = _run([bun, os.path.join(ROOT, "tools", "tsx_check.mjs")] + files, timeout=300)
         data = json.loads(r.stdout.strip().splitlines()[-1])
         return {b["file"]: b["error"] for b in data.get("bad", [])}
     except Exception as e:
@@ -211,7 +277,8 @@ def main():
             (corpus if path.startswith(CORPUS) else own).append((rel, err))
 
     if a.json:
-        print(json.dumps({"counts": counts, "own": own, "corpus": corpus[:80]}, ensure_ascii=False, indent=1))
+        print(json.dumps({"counts": counts, "own": own, "corpus": corpus[:80],
+                          "sh_skipped": _SH_SKIPPED[0], "sh_used": _SH_USED}, ensure_ascii=False, indent=1))
     else:
         print("== 检查文件数 ==")
         for ext, (n, bad) in sorted(counts.items()):
@@ -229,6 +296,15 @@ def main():
                   f"设 NODE_BIN、BUN_BIN 或把它们加进 PATH 再跑。")
         else:
             print("\nJS/TS 语法校验:全部已校验(未出现「工具链缺失跳过」)")
+        # .sh 同理:start.sh 是 #!/bin/sh,没有 shell 可用是「没校验」,不能算通过。
+        # 查了的和没查的分开说:只有 dash 没有 bash 时,start.sh 查过了、声明 bash 的语料没查,两件事都要看得见。
+        if _SH_USED:
+            used = ", ".join(f"{k} ×{v}" for k, v in sorted(_SH_USED.items()))
+            print(f"\nsh 语法校验:{sum(_SH_USED.values())} 个 .sh 已按各自声明的解释器用 -n 校验({used})")
+        if _SH_SKIPPED[0]:
+            print(f"\n⚠ {_SH_SKIPPED[0]} 个 .sh 文件因为没有可用的 shell 本次「未校验」(不是通过):"
+                  f"#!/bin/sh 的要 sh / dash,声明 bash 的要 bash。设 SH_BIN(指到 sh / dash)或把它们加进 PATH 再跑;"
+                  f"仓库自己的 start.sh 就靠这一步把关。")
     return 1 if own else 0
 
 

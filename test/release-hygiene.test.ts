@@ -83,7 +83,14 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
                         "tools/check-page.mjs export-ignore",
                         "workbench/release_tls.py export-ignore",
                         "workbench/zcode_bundle.json export-ignore",
-                        "workbench/notices.json export-ignore"]) {
+                        "workbench/notices.json export-ignore",
+                        // Linux 首装包的组装件只在构建机上用;不排除会进 git archive,白名单闸当场拒出 Windows 载荷
+                        "workbench/build_linux.py export-ignore",
+                        "workbench/linux_bundle.json export-ignore",
+                        "workbench/requirements-linux.txt export-ignore",
+                        // 组装 Linux 首装包时读的许可全文:目录本身与目录内容两行都写,只写 /** 时 git archive 照样导出
+                        "workbench/licenses export-ignore",
+                        "workbench/licenses/** export-ignore"]) {
       expect(attrs.includes(line), ".gitattributes 缺排除行:" + line).toBe(true)
     }
     // build_payload 必须有白名单闸:名单外条目直接拒出包,而不是靠逐个枚举禁含
@@ -95,6 +102,8 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     expect(bp, "白名单必须包含按需拉取器").toContain('"workbench/pull_skill_docs.cjs"')
     expect(bp, "白名单必须包含 rbb 按需拉取器").toContain('"workbench/pull_rbb.cjs"')
     expect(bp, "白名单必须包含本机语料统计器").toContain('"workbench/corpus_stats.cjs"')
+    // 启动脚本两端各一份、更新载荷共用:少登一个,那一端的包里就没有启动入口
+    expect(bp, "白名单必须包含启动脚本 start.cmd 与 start.sh").toContain('"start.cmd", "start.sh"')
     // check_package 的禁含与 build_payload 同步(两端都要拦)
     const cp = read("workbench/check_package.ps1")
     expect(cp).toMatch(/\$forbidden\s*=\s*@\([^)]*"test\//)

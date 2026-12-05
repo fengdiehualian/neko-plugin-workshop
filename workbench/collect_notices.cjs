@@ -176,6 +176,38 @@ lines.push("`_engine`(OpenCode 编译版)、`_bin`、`_py`、`_site` 自 v1.2.26
 lines.push("首次安装请使用完整便携包。包内 `start.cmd` 是启动入口,引擎缺失时会明确报错停住")
 lines.push("(issue #30 拍板:start.cmd 留包、依赖目录不进包,check_package 必查与 NOTICES 两条口径就此对齐)。")
 lines.push("")
+// Linux 首装包是另一回事:为了「解压即用」,它把 bun / node / Python 运行时和 _site 也打了进去。
+// 上面「从不进安装包」说的是 Windows 的安装包,这里不分开声明的话,声明就与事实不符(#8/#13 的老问题)。
+// 版本以 workbench/linux_bundle.json 的登记为准(与 zcode_bundle.json 同一体例);登记读不到就如实写「见登记文件」,不在这里编。
+const lbBundle = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(ROOT, "workbench", "linux_bundle.json"), "utf8")) } catch { return null }
+})()
+const lbVersion = (p) => {
+  const f = lbBundle && Array.isArray(lbBundle.files) ? lbBundle.files.find((x) => x && x.path === p) : null
+  return f && f.version ? String(f.version) : ""
+}
+const lbBun = lbVersion("_bin/bun")
+const lbNode = lbVersion("_zcode/node")
+const lbPython = lbVersion("_py/")
+const lbNodeSame = Boolean(lbNode && zbBundle && zbBundle.nodeVersion && lbNode === String(zbBundle.nodeVersion))
+lines.push("### 3.1 Linux 首装包额外随带的运行时")
+lines.push("")
+lines.push("上面「从不进安装包」说的是 Windows 的安装包(`payload.zip`)。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`"
+  + "(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;")
+lines.push("它们仍然不进 Windows 安装包。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。")
+lines.push("")
+lines.push("| 条目 | 来源与许可 | 许可全文在包里的位置 |")
+lines.push("|---|---|---|")
+lines.push("| `_bin/bun` | Bun 官方发行版二进制" + (lbBun ? "(版本 `" + lbBun + "`)" : "(版本见登记文件)")
+  + "。Bun 本身是 MIT;它静态链接的 JavaScriptCore / WebKit 是 LGPL-2,连同静态链接的其它库,许可以 Bun 上游的 LICENSE.md 为准 | `_bin/LICENSE.md`(Bun 上游 LICENSE.md 原样) |")
+lines.push("| `_zcode/node` | Node.js 官方 linux-x64 发行版" + (lbNode ? "(版本 `" + lbNode + "`" + (lbNodeSame ? ",与上表 `_zcode/node.exe` 同版本" : "") + ")" : "(与上表 `_zcode/node.exe` 同版本,版本见登记文件)")
+  + ",MIT 及随附第三方许可 | `_zcode/LICENSE`(Node 官方发行包根目录的 LICENSE 原样) |")
+lines.push("| `_py/` | CPython 3.11(python-build-standalone 项目的构建" + (lbPython ? ",版本 `" + lbPython + "`" : "") + "),PSF License 2.0 及随附的第三方许可 | `_py/lib/python3.11/LICENSE.txt` |")
+lines.push("| `_site/` | 按 `workbench/requirements-linux.txt` 用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `LINUX-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |")
+lines.push("")
+lines.push("`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`),")
+lines.push("Linux 包里另带 zcode.cjs 的许可全文:`_zcode/LICENSE-APACHE-2.0.txt`。Linux 首装包**不带 `_engine`**。")
+lines.push("")
 let vendored = null
 lines.push("## 4. 仓库里的第三方文本与副本(逐条实测)")
 lines.push("")

@@ -271,6 +271,21 @@
 首次安装请使用完整便携包。包内 `start.cmd` 是启动入口,引擎缺失时会明确报错停住
 (issue #30 拍板:start.cmd 留包、依赖目录不进包,check_package 必查与 NOTICES 两条口径就此对齐)。
 
+### 3.1 Linux 首装包额外随带的运行时
+
+上面「从不进安装包」说的是 Windows 的安装包(`payload.zip`)。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;
+它们仍然不进 Windows 安装包。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。
+
+| 条目 | 来源与许可 | 许可全文在包里的位置 |
+|---|---|---|
+| `_bin/bun` | Bun 官方发行版二进制(版本 `1.4.2`)。Bun 本身是 MIT;它静态链接的 JavaScriptCore / WebKit 是 LGPL-2,连同静态链接的其它库,许可以 Bun 上游的 LICENSE.md 为准 | `_bin/LICENSE.md`(Bun 上游 LICENSE.md 原样) |
+| `_zcode/node` | Node.js 官方 linux-x64 发行版(版本 `v24.14.0`,与上表 `_zcode/node.exe` 同版本),MIT 及随附第三方许可 | `_zcode/LICENSE`(Node 官方发行包根目录的 LICENSE 原样) |
+| `_py/` | CPython 3.11(python-build-standalone 项目的构建,版本 `3.11.18+20261201`),PSF License 2.0 及随附的第三方许可 | `_py/lib/python3.11/LICENSE.txt` |
+| `_site/` | 按 `workbench/requirements-linux.txt` 用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `LINUX-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |
+
+`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`),
+Linux 包里另带 zcode.cjs 的许可全文:`_zcode/LICENSE-APACHE-2.0.txt`。Linux 首装包**不带 `_engine`**。
+
 ## 4. 仓库里的第三方文本与副本(逐条实测)
 
 ### deep-dive(neko-plugin-dev 深度专题):钉版 + 按需拉取,仓库不存正文
@@ -369,4 +384,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-11-28
+生成于:2026-12-05

@@ -35,6 +35,22 @@ workbench/update_sign.cjs export-ignore
 workbench/collect_notices.cjs export-ignore
 workbench/notes-*.md export-ignore
 workbench/cr_*.cjs export-ignore
+# Linux 首装包的组装脚本与来源登记:同样只在构建机(GitHub Actions 的 ubuntu runner)上用,
+# 不随包。不排除的话它们会进 git archive 的导出,build_payload.py 按白名单拒出 Windows 载荷。
+# (tools/check_linux_package.py 与 .github/workflows/linux-package.yml 已被下面 tools/、.github/ 的整目录规则覆盖)
+workbench/build_linux.py export-ignore
+workbench/linux_bundle.json export-ignore
+workbench/requirements-linux.txt export-ignore
+# 组装 Linux 首装包时读的许可全文(bun 上游 LICENSE.md、Apache-2.0 全文):只在构建机上用,不进任何包。
+# 目录本身与目录内容两行都写(理由见上面 tools/probes 那一段);不排除的话它们会进 git archive 的导出,
+# 而它们不在两个出包脚本的白名单里,Windows 载荷与 Linux 首装包都会拒出。
+workbench/licenses export-ignore
+workbench/licenses/** export-ignore
+
+# start.sh 必须保持 LF:#!/bin/sh 脚本带 CRLF 在 Linux 上直接跑不起来(/bin/sh^M)。
+# 检出、提交、git archive 三个环节都按 LF 走,不随各人的 core.autocrlf 变(Windows 上默认 true,
+# 不钉住的话 Windows 机器出的更新载荷里 start.sh 会被转成 CRLF)。
+start.sh text eol=lf
 
 # 本机配置绝不进包(v1.2.65 实测踩到):wb-studio.config.json 被仓库跟踪,
 # 覆盖安装时把用户的端口/引擎口/模型/是否开浏览器全部冲回开发机默认值——

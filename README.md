@@ -87,7 +87,7 @@ bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 |---|---|---|
 | 单元测试 | `bun test` | 提示词拼装、底座参数/输出解析、重试与熔断判定、规则编号与文档口径一致性、更新包校验判定、外发写判定 |
 | 静态交叉检查 | `python tools/static_check.py` | 页面元素 id、前端 fetch 有没有对应路由、HTML 标签/面板嵌套(更新页签隐形那类 bug) |
-| 语法门禁 | `python tools/syntax_check.py` | py/json/toml/mjs/yml 语法 + TSX 批量转译 |
+| 语法门禁 | `python tools/syntax_check.py` | py/json/toml/mjs/sh/yml 语法 + TSX 批量转译 |
 | 页面体检 | `node tools/check-page.mjs --mutate` | 真 Chrome 真点击 148 项(未配置时首配页另有 51 项):更新弹窗进度与 SHA256 校验标记、外发写确认卡能否点拒绝、专家团会诊卡片、引导页「探测可用模型」按钮、403 token 失效自愈 reload… |
 
 前三道在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点);
@@ -103,6 +103,57 @@ python workbench/make-setup-iexpress.py --zip build/payload.zip --out build/N.E.
 ```
 
 (旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。)
+
+## Linux 版
+
+Linux 版和 Windows 版是同一份代码、同一个版本号,发布页里的资产是 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`
+(只支持 x86_64,需要有图形桌面)。
+
+1. **解压到正式文件夹**:压缩包解开后只有一个 `NEKOWorkshop/` 文件夹,放在主目录、桌面都可以。
+   不要在压缩包里直接运行,也不要放在 `/tmp` 这类临时目录——启动脚本检测到会拒绝运行并提示
+   (临时目录重启后会被清空,配置和做好的插件会跟着丢)。
+2. **启动**:打开终端,先进入下载目录,解压,再进入解压出来的文件夹运行 `./start.sh`
+   (第一行按你自己的下载目录改,英文系统一般是 `~/Downloads`;用文件管理器右键「解压到此处」也可以):
+
+   ```bash
+   cd ~/下载
+   tar -xzf N.E.K.O.PluginWorkshop-linux-x64.tar.gz
+   cd NEKOWorkshop
+   ./start.sh
+   ```
+
+   `start.sh` 相当于 Windows 版的 `start.cmd`(包里两个都有,Linux 上不用 `start.cmd`):把工坊放到后台拉起,
+   脚本随即返回。装了 Chrome / Chromium / Edge / Brave 时会打开工坊窗口;没有这类浏览器时改用系统浏览器,
+   这时工坊在后台运行,关掉浏览器标签页不会退出(怎么退出见下面的「限制」)。工坊已经在运行时再运行一次,
+   不会再起第二个,只会重新打开窗口(个别没有锁文件可循的情况改为直接给出地址)。
+   没弹出窗口就用浏览器访问 `http://127.0.0.1:5099`。
+3. **首次配置**:和 Windows 版一样,首配页选服务商、填 API 密钥。
+
+提示 `Permission denied` 是解压时丢了可执行标记:在 `NEKOWorkshop` 文件夹里打开终端,运行一次
+`chmod +x start.sh _bin/bun _zcode/node _py/bin/*` 再启动。
+
+**启动不了时这样排查**:
+
+1. 打开 `runtime/studio.log`,看最后几行:每次启动会记一行「studio 启动 pid=…」,退出时记「studio 退出 code=…」
+   (不是 0 就是异常退出),程序的报错也写在里面。
+2. 再看 `runtime/launcher-error.log`:工坊启动过程中崩掉的话,报错堆栈记在这个文件里。
+3. 还看不出问题:在 `NEKOWorkshop` 文件夹里直接运行 `_bin/bun wb-studio.mjs`,程序的输出会直接显示在终端里。
+4. 看不懂就把上面这些文件的最后几行截图反馈,比「窗口没出来」有用得多。
+
+### Linux 第一版的限制
+
+- **不能自动更新**:「检查更新」照常能提示有新版本,但不会自动安装。请到发布页下载新的压缩包,**先退出工坊**,
+  再到现有 `NEKOWorkshop` 文件夹的**上一级目录**里解压——压缩包解开后还是一层 `NEKOWorkshop/`,
+  在上一级目录解压才会覆盖原来的文件夹(在文件夹里面解压会多出一层 `NEKOWorkshop/NEKOWorkshop/`,版本没变)。
+  覆盖不会动 `runtime/`、`workspace/` 和 `wb-studio.config.json`(它们都不在压缩包里),配置、对话和做好的插件都在
+  前两个文件夹里,不要删。
+- **怎么退出工坊**:开着工坊窗口(Chrome / Chromium / Edge / Brave)时,关掉窗口就退出。没有这类浏览器、
+  用系统浏览器打开的(比如只装了 Firefox 的系统,Ubuntu / Debian / Fedora 默认就是这样):工坊一直在后台运行,
+  关掉浏览器标签页、关掉启动它的终端窗口都不会退出;要退出,先等手头的任务做完,再在终端里运行
+  `pkill -f wb-studio.mjs`。
+- **不带 OpenCode 引擎**:包里没有 `_engine/`,底座默认是随包 ZCode;要用 OpenCode 底座得自备 Linux 版引擎,并在设置里填它的路径。
+- **试运行沙箱同样不能放在含中文的路径下**:请把工坊文件夹放在名字不含中文等非 ASCII 字符的路径里。
+- 没有 deb / rpm / AppImage 安装包,也不支持 arm64。
 
 ## 技术要点
 

@@ -57,7 +57,7 @@ REQUIRED = [
     ("src/studio/sandbox-events.mjs", 10_000),
     ("src/studio/sandbox-runner.mjs", 10_000),
     ("package.json", 100),
-    ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件
+    ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件(这是 Windows 包的口径;Linux 首装包见 build_linux.py)
     ("_zcode/zcode.cjs", 1_000_000),
     ("_zcode/provider/zcode-builtin.json", 10_000),
     # 出处凭证:哪个提交打的包。缺它就等于"包来路不明",下游不许继续
@@ -170,10 +170,11 @@ def verify(zip_path):
     # 白名单闸(issue #30/#18 拍板「默认排除 + 白名单出包」):
     # 名单外出现在载荷里就是错——比起逐个枚举禁含,这能兜住「忘了排除的新开发件」。
     # 名单 = 运行时与 Agent 面的目录/文件;新增运行时文件时**必须**同时来这里登记,等于强制过一遍打包口径。
+    # 启动脚本两端各一份、载荷共用:Windows 用 start.cmd,Linux 用 start.sh(可执行位靠 git 里的 100755)。
     allow_prefix = (
         "packs/", "experts/", "src/", "_zcode/",
         "wb-studio.mjs", "wb-agent-lib.mjs", "wb-agent.mjs", "cli.mjs", "mcp.mjs",
-        "start.cmd", "package.json", "README.md", "使用说明.txt",
+        "start.cmd", "start.sh", "package.json", "README.md", "使用说明.txt",
         "THIRD_PARTY_NOTICES.md", "LICENSE", "BUILD_INFO.json",
         "workbench/fetch_corpus.cjs", "workbench/corpus-lock.cjs",
         "workbench/pull_forge.cjs", "workbench/pull_pinned.cjs", "workbench/pull_skill_docs.cjs",
