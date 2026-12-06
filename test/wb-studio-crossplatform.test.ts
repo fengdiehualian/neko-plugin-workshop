@@ -510,8 +510,9 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
 
 // ---------------------------------------------------------------- 帮助卡片:只在一个平台上成立的话跟着平台走
 
-// ❓ 帮助卡片(HELP_DOC)里有两句是只对 Windows 成立的:Windows 包自带的 Python 没有 venv;双击 start.cmd 之后窗口没出现要看记事本、查杀毒软件。
-// 服务端按所在平台取值(页面脚本自己不判断)。这条在两个平台上都跑:Windows 上验原句一个字没变,别的平台上验换成那边成立的说法
+// ❓ 帮助卡片(HELP_DOC)里有两句是只对 Windows 成立的:「试运行沙箱」里关于 venv 的那半句(v1.2.86 起 Windows 新安装的工坊
+// 自带的 Python 也能建 venv,那半句改成以面板的探测为准;更早的安装可能不能,所以不说死);双击 start.cmd 之后窗口没出现要看记事本、查杀毒软件。
+// 服务端按所在平台取值(页面脚本自己不判断)。这条在两个平台上都跑:Windows 上验现在的那句逐字在,别的平台上验换成那边成立的说法
 describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着平台走", () => {
   test("真的起一个实例,看它发出来的页面里那两句", async () => {
     // 没配模型服务时首页是引导页(SETUP_PAGE),帮助卡片在正式页面(PAGE)里:先种一套 API
@@ -522,8 +523,9 @@ describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着�
       expect(i, "页面里找不到 HELP_DOC").toBeGreaterThanOrEqual(0)
       const help = html.slice(i, html.indexOf("const helpModal=", i))
       if (WIN) {
-        // Windows:两句原句逐字都在(连页面脚本里 runtime\\studio.log 的转义一起)
-        expect(help).toContain("工坊自带的 Python 没有 venv,这一步要完整版的 Python 或者 uv,装好后在 wb-studio.config.json 的 sandboxPython 里填它的路径。")
+        // Windows:两句逐字都在(连页面脚本里 runtime\\studio.log 的转义一起)
+        expect(help).toContain("自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.86 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。")
+        expect(help, "v1.2.86 起随运行时包装的 Python 带 venv,不许再说它没有").not.toContain("工坊自带的 Python 没有 venv")
         expect(help).toContain("'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。'")
         expect(help).not.toContain("./start.sh")
         expect(help).not.toContain("Linux 首装包")
@@ -531,7 +533,7 @@ describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着�
         // 别的平台:首装包自带的 Python 带 venv,以面板的探测为准(不说死);启动脚本是在终端里运行的 ./start.sh
         expect(help).toContain("Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。")
         expect(help).toContain("'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,")
-        // 只在 Windows 上成立的三样不许出现:「用记事本打开」、杀毒软件、「自带的 Python 没有 venv」
+        // 只在 Windows 上成立的两样不许出现:「用记事本打开」、杀毒软件。「没有 venv」哪边都不该再说(能不能用以面板的探测为准)
         expect(help).not.toContain("用记事本打开")
         expect(help).not.toContain("杀毒软件")
         expect(help).not.toContain("没有 venv")
@@ -568,10 +570,13 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
   test("规格 2:引擎的体积自检只在 Windows 上卡;两处引导文案按平台出", () => {
     expect(src).toContain('if (process.platform === "win32" && st.size < 100 * 1024 * 1024) {')
     const ensure = between("async function ensureEngine()", "/** 停掉自己拉起的引擎")
-    // Windows 的两句原样
+    // Windows 的几句:v1.2.26 起安装包不带引擎(v1.2.86 起引导里说清),先讲「安装包不带、默认底座用不上、要用得自备」,
+    // 再把没解压完、被杀软删了这两个老原因留作第 ②③ 条
     expect(ensure).toContain("找不到引擎程序 _engine\\\\opencode-cli.exe。常见原因:")
-    expect(ensure).toContain("请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd;")
+    expect(ensure).toContain("①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe")
+    expect(ensure).toContain("请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd")
     expect(ensure).toContain("检查杀毒软件是否删除了 _engine\\\\opencode-cli.exe")
+    expect(ensure, "安装包从来不带引擎,注释与文案都不许再说「随包」").not.toContain("Windows:引擎随包")
     // 别的平台的那两句:指向 start.sh 与自备引擎,不提 Windows 才有的那两样
     const i = ensure.indexOf(": `找不到引擎程序 _engine/opencode-cli")
     expect(i).toBeGreaterThan(0)
@@ -687,10 +692,11 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     expect(src).toContain('用 ${process.platform === "win32" ? "start.cmd" : "start.sh"} 或浏览器直接打开')
   })
 
-  test("规格 9:帮助卡片里两句只在 Windows 上成立的话由服务端按平台取值;Windows 的原句逐字不变", () => {
+  test("规格 9:帮助卡片里两句只在 Windows 上成立的话由服务端按平台取值;两个平台各是现在的那句", () => {
     const help = between("const HELP_DOC=[", "const helpModal=")
-    // 「试运行沙箱」里关于 venv 的那半句:Windows 原句;别的平台说首装包自带的 Python 带 venv,并以面板的探测为准,不说死
-    expect(help).toContain('装依赖要联网;${process.platform === "win32" ? "工坊自带的 Python 没有 venv,这一步要完整版的 Python 或者 uv,装好后在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}\',')
+    // 「试运行沙箱」里关于 venv 的那半句:Windows 说以面板的探测为准(v1.2.86 起新安装的工坊自带的 Python 能建 venv,更早的可能不能);
+    // 别的平台说首装包自带的 Python 带 venv。两边都不说死
+    expect(help).toContain('装依赖要联网;${process.platform === "win32" ? "自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.86 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}\',')
     // 「排查指引」的第一句:Windows 原句(连页面脚本里 runtime\\studio.log 的转义一起逐字);别的平台换成在终端里运行 ./start.sh
     expect(help).toContain('${process.platform === "win32" ? "\'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。\'" : "\'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,翻到最后几行——有报错就照着改(常见:这台机器没有图形桌面、或桌面没设默认浏览器;N.E.K.O 路径不对)。\'"},')
     // 是服务端按平台取值,不是页面前端自己判断

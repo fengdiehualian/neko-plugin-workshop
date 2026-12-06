@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-# Linux 首装包里 _site/ 的版本清单:_py 没有自带的第三方库,工坊启动时把 PYTHONPATH 指到 _site
+# 首装包里 _site/ 的版本清单:_py 没有自带的第三方库,工坊启动时把 PYTHONPATH 指到 _site
 # (wb-studio.mjs 的 boot()),N.E.K.O 的插件 CLI、试运行沙箱等都从这里 import。
 #
-# 谁来装:只在 Linux 上、由 workbench/build_linux.py 用**随包的** Python 原生安装——
-#   _py/bin/python3 -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt
-# Windows 的 _site 里是 .pyd,Linux 上用不了,所以不能拷、只能重装。
+# Linux 首装包与 Windows 运行时包(NEKO-runtimes-win-x64.zip,登记见 win_bundle.json)共用这一份清单:
+# 装哪些包、钉哪些版本是同一张单子,两个平台各自用**随包的** Python 原生安装——
+#   Linux:   _py/bin/python3 -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt
+#   Windows: _py/python.exe -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt
+# 两边的 _site 不能互相拷:Windows 里是 .pyd,Linux 里是 .so。文件名里的 linux 是它最早只给 Linux 首装包用时留下的,
+# 两个出包脚本和单测都按这个名字找它,就不改了。
 # (随包的 pip 是 26.3,没有 --no-compile-cache 这个选项;build_linux.py 会先问一句 pip 的 help 再决定带不带。)
 #
 # 口径:

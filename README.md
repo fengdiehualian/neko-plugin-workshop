@@ -40,7 +40,7 @@
 ├── experts/              # 配套专家团(WorkBuddy/CodeBuddy 专家包,可导入自己的 Agent 底座)
 ├── market-corpus/        # 官方市场插件源码 + 本机补采(Agent 的学习语料;数量运行 `node workbench/corpus_stats.cjs`)
 ├── test/                 # 单元测试(bun test)
-├── workbench/            # 打包与清点工具(build_payload.py 出载荷、make-setup-iexpress.py 打 IExpress 安装器)
+├── workbench/            # 打包与清点工具(build_payload.py 出载荷、build_win_runtimes.py 出首装的运行时包、make-setup-iexpress.py 打 IExpress 安装器)
 └── 使用说明.txt           # 面向小白的完整说明
 ```
 
@@ -95,12 +95,20 @@ bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 用 `node tools/verify-security.cjs`,对**隔离实例**跑,绝不碰用户真实安装实例。
 历史上的临时排查脚本(截图、CDP、市场语料抓取等)统一放在 `tools/probes/`,不进 CI、不被 `bun test` 收集。
 
-发布为绿色一键包(源码 + ZCode 底座 + 自解压安装器),两步:
+发布为绿色一键包(源码 + ZCode 底座 + 自解压安装器 + 首装用的运行时包),三步(都在 Windows 的发版机上跑):
 
 ```powershell
-python workbench/build_payload.py        # 组装 build\payload.zip(源码+_zcode,缺件当场报错)
-python workbench/make-setup-iexpress.py --zip build/payload.zip --out build/N.E.K.O.PluginWorkshop-Setup.exe
+python -I -B workbench/build_win_runtimes.py --out build/NEKO-runtimes-win-x64.zip   # 运行时包:bun + Python + _site(来源与哈希登记在 workbench/win_bundle.json)
+python workbench/build_payload.py --tag vX.Y.Z                                       # 组装 build\payload.zip(源码+_zcode,缺件当场报错)
+python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build/NEKO-runtimes-win-x64.zip --out build/N.E.K.O.PluginWorkshop-Setup.exe
 ```
+
+发布页上**两个文件要一起发**:`N.E.K.O.PluginWorkshop-Setup.exe` 与 `NEKO-runtimes-win-x64.zip`。v1.2.26 起安装包不带
+`_bin`(bun)、`_py`(Python)、`_site`,`start.cmd` 离了 bun 起不来,所以 v1.2.86 之前新机器用官方安装包装完启动不了;
+现在安装器发现缺运行时(新机器),会到同一个发布页下载运行时包(先码云、再 GitHub),核过钉在安装器里的 SHA256 再解进安装目录。
+已有的安装不动它原有的运行时,老用户更新时下载量不变(还是那一个 Setup.exe)。运行时不并进 Setup.exe 的原因、
+运行时包的名字不能撞上更新客户端挑资产正则的原因,都写在 `workbench/win_bundle.json` 的 `bundle` 段里,
+`test/win-runtimes.test.ts` 钉着这些口径。OpenCode 引擎(`_engine`)仍然不带:底座默认是随包的 ZCode。
 
 (旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。)
 

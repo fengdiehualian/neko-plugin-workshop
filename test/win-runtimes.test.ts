@@ -1,0 +1,580 @@
+import { describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { isOtherPlatformAsset, pickReleaseAsset } from "../wb-agent-lib.mjs"
+
+// Windows 首装的运行时包 NEKO-runtimes-win-x64.zip(workbench/build_win_runtimes.py 组装)、把它钉进安装器的
+// make-setup-iexpress.py,以及 start.cmd 的新守卫。
+//
+// 背景:v1.2.26 起安装包不带 _bin / _py / _site,而 start.cmd 离了 bun 起不来——全新机器用官方安装包装完启动不了。
+// 现在运行时另出一个 zip(码云单个附件上限 100 MB,并进 Setup.exe 传不上去),安装器在新机器上缺运行时时自己下载、
+// 核过钉在安装器里的 sha256 再解进安装目录;已有的安装不动它原有的运行时。
+//
+// 这里钉三样:① 登记里的地址与哈希(钉死主会话查好的值,换版本必须连哈希一起改);② 出厂检查抓不抓得到问题
+// (Python 纯函数,与 test/linux-package.test.ts 同一套做法:每条用例把一小段 Python 送给解释器,断言在 TS 这边做);
+// ③ install.cmd / start.cmd 的口径(它们是批处理,CI 的 ubuntu 上跑不了:真跑的结果记在发版记录里,这里钉住的是
+// 「哪一步都不许少」)。
+//
+// 解释器:环境变量 WB_TEST_PYTHON → PATH 上的 python3 / python,要 3.8 以上(与 build_linux.py 的下限一致)。
+// 找不到时用例直接判失败;只有同时设了 WB_TEST_ALLOW_SKIP=1 才跳过(跳过不算通过)。
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const read = (p: string) => readFileSync(join(ROOT, p), "utf8")
+
+// ---------------------------------------------------------------- 解释器
+
+function checkPython(py: string): { path: string; why: string } {
+  const r = spawnSync(py, ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 3)"], { encoding: "utf8", windowsHide: true })
+  if (r.status !== 0) return { path: "", why: `解释器 ${py} 跑不了,或者版本不到 3.8` }
+  return { path: py, why: "" }
+}
+
+function resolvePython(): { path: string; why: string } {
+  const envPy = String(process.env.WB_TEST_PYTHON || "").trim()
+  if (envPy) {
+    try {
+      readFileSync(envPy)
+    } catch {
+      return { path: "", why: `WB_TEST_PYTHON 指的文件不在:${envPy}` }
+    }
+    return checkPython(envPy)
+  }
+  for (const name of ["python3", "python"]) {
+    const probe = spawnSync(name, ["-c", "import sys; print(sys.executable)"], { encoding: "utf8", windowsHide: true })
+    const found = probe.status === 0 ? String(probe.stdout || "").trim() : ""
+    if (!found) continue
+    const r = checkPython(found)
+    if (r.path) return r
+  }
+  return { path: "", why: "没找到 Python:环境变量 WB_TEST_PYTHON 没设,PATH 上也没有 python3 / python" }
+}
+
+const PY = resolvePython()
+const pyTest = !PY.path && process.env.WB_TEST_ALLOW_SKIP === "1" ? test.skip : test
+const PY_ARGS = ["-I", "-B"]              // -B 不写字节码:不在仓库的 workbench/__pycache__ 里留 .pyc
+const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" }
+
+// 前置:导入两个脚本、搭一棵最小的「合格」运行时包目录与配套的登记假件。文件都很小,
+// 两条体积门槛在测试里调小(真实值见脚本)。
+const PRELUDE = String.raw`
+import sys, os, json, hashlib, tempfile, shutil, importlib.util
+ROOT_DIR = sys.argv[1]
+sys.path.insert(0, os.path.join(ROOT_DIR, "workbench"))
+import build_linux as bl
+import build_win_runtimes as wr
+_spec = importlib.util.spec_from_file_location("mksi", os.path.join(ROOT_DIR, "workbench", "make-setup-iexpress.py"))
+mk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mk)
+def emit(obj):
+    print("##JSON##" + json.dumps(obj, ensure_ascii=True, default=str))
+def boom(fn, *a, **k):
+    """跑一个「应该拒绝」的调用,返回它的人话;没拒绝就返回空串。"""
+    try:
+        fn(*a, **k)
+        return ""
+    except (bl.BuildError, SystemExit) as e:
+        return str(getattr(e, "code", None) or e)
+wr.REQUIRED = tuple((p, 1) for p, _m in wr.REQUIRED)
+wr.PYDANTIC_CORE_PYD_MIN = 10
+NAME = "NEKO-runtimes-win-x64.zip"
+PYD_META = ("Metadata-Version: 2.4\nName: pydantic\nVersion: 2.13.5\nLicense-Expression: MIT\nLicense-File: LICENSE\n\nlong description\n")
+def put(top, rel, data):
+    p = os.path.join(top, *rel.split("/"))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+    return p
+def fact(top, rel):
+    with open(os.path.join(top, *rel.split("/")), "rb") as f:
+        b = f.read()
+    return {"size": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+def make_tree(root):
+    top = os.path.join(root, "rt")
+    put(top, "_bin/bun.exe", b"BUN!" * 50)
+    put(top, "_bin/LICENSE.md", b"# Bun LICENSE (fake)\n" + b"L" * 40)
+    put(top, "_py/python.exe", b"PY!")
+    put(top, "_py/python311.dll", b"DLL!" * 100)
+    put(top, "_py/LICENSE.txt", b"PSF LICENSE (fake)\n" + b"L" * 40)
+    put(top, "_py/DLLs/libssl-3-x64.dll", b"fake ssl")
+    put(top, "_py/DLLs/_socket.pyd", b"fake extension module")     # 扩展模块不算库文件
+    put(top, "_py/vcruntime140_1.dll", b"fake crt")
+    for pkg in ("pydantic", "pydantic_core", "fastapi", "httpx", "psutil"):
+        put(top, "_site/" + pkg + "/__init__.py", b"# package\n")
+    put(top, "_site/pydantic_core/_pydantic_core.cp311-win_amd64.pyd", b"\0" * 64)
+    d = "_site/pydantic-2.13.5.dist-info/"
+    put(top, d + "METADATA", PYD_META)
+    put(top, d + "RECORD", "pydantic/__init__.py,sha256=AAAA,0\n")
+    put(top, d + "licenses/LICENSE", "MIT License (fake)\n")
+    return top
+def registry(top, name=NAME, max_bytes=100000000):
+    def entry(path, version, archive, digest, member, *extra):
+        d = {"path": path, "role": "runtime", "version": version, "upstream": "https://example.invalid/up",
+             "url": "https://example.invalid/" + archive, "hash_source": "unit test", "archive": archive,
+             "archive_size": 10, "archive_sha256": digest, "member": member}
+        for x in extra:
+            d.update(x)
+        return d
+    bun = entry("_bin/bun.exe", "1.4.2", "bun.zip", "a" * 64, "pkg/bun.exe", fact(top, "_bin/bun.exe"),
+                {"flavor": "baseline",
+                 "license": dict({"path": "_bin/LICENSE.md", "file": "workbench/licenses/bun-LICENSE.md",
+                                  "source": "https://example.invalid/bun/LICENSE.md"}, **fact(top, "_bin/LICENSE.md"))})
+    py = entry("_py/", "3.11.18+20261201", "python.tar.gz", "c" * 64, "python/",
+               {"probe": dict({"path": "_py/python311.dll"}, **fact(top, "_py/python311.dll")),
+                "license": dict({"path": "_py/LICENSE.txt", "member": "python/LICENSE.txt", "source": "https://example.invalid/python.tar.gz"},
+                                **fact(top, "_py/LICENSE.txt"))})
+    return {"platform": "win-x64", "bundle": {"name": name, "maxBytes": max_bytes}, "files": [bun, py],
+            "site": {"requirements": "workbench/requirements-linux.txt"}}
+def write_info(top, bundle, site_override=None):
+    rows, records = bl.site_license_rows(top)
+    put(top, wr.NOTICES_NAME, wr.notices_markdown(bundle["bundle"]["name"], bundle["files"][0], bundle["files"][1], rows, wr.py_shared_libs(top)))
+    def lic(rel, what):
+        return dict({"path": rel, "what": what, "source": "unit test"}, **fact(top, rel))
+    rt = {}
+    for f in bundle["files"]:
+        key = "python" if f["path"] == "_py/" else "bun"
+        probe = wr.probe_of(key, f)
+        ft = fact(top, probe["path"])
+        rt[key] = wr.runtime_record(f, probe["path"], ft["size"], ft["sha256"], f["version"])
+    site = dict(site_override) if site_override else bl.site_versions(os.path.join(top, "_site"))
+    info = wr.runtime_info_doc(bundle["bundle"]["name"], "2024-01-01T00:00:00+0000", rt, site, records,
+        [lic(wr.NOTICES_NAME, "index"), lic("_bin/LICENSE.md", "bun"), lic("_py/LICENSE.txt", "cpython")],
+        wr.py_shared_libs(top), "workbench/requirements-linux.txt", {"dirs": 0, "pycs": 0, "bytes": 0})
+    put(top, wr.INFO_NAME, json.dumps(info, ensure_ascii=False, indent=1) + "\n")
+def case(edit=None, req=None, site_override=None, max_bytes=100000000, after=None):
+    """一棵合格包 + 逐项改动 → 出厂检查的问题列表。edit 在写 zip 之前改目录,after 在之后改登记。"""
+    work = tempfile.mkdtemp(prefix="neko_winrt_t_")
+    try:
+        top = make_tree(work)
+        bundle = registry(top, NAME, max_bytes)
+        write_info(top, bundle, site_override)
+        if edit:
+            edit(top)
+        if after:
+            after(bundle)
+        zp = os.path.join(work, NAME)
+        wr.write_zip(wr.plan_files(top), zp)
+        return wr.verify_bundle(zp, bundle, req)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+`
+
+/** 跑一段 Python,取回它 emit() 的那个对象。Python 那边炸了,stderr(traceback)直接进报错信息。 */
+function py(code: string): any {
+  if (!PY.path) throw new Error("要跑这段 Python,先给它一个解释器:" + PY.why + "(设 WB_TEST_PYTHON,或把 python3 / python 加进 PATH)")
+  const r = spawnSync(PY.path, [...PY_ARGS, "-", ROOT], {
+    input: PRELUDE + "\n" + code, encoding: "utf8", env: PY_ENV, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+  })
+  const line = (r.stdout || "").split(/\r?\n/).filter((l) => l.startsWith("##JSON##")).pop()
+  if (r.status !== 0 || !line) {
+    throw new Error(`Python 片段没跑成(退出码 ${r.status}):\n${(r.stderr || "").slice(-2500)}\n${(r.stdout || "").slice(-800)}`)
+  }
+  return JSON.parse(line.slice("##JSON##".length))
+}
+
+const NAME = "NEKO-runtimes-win-x64.zip"
+const joined = (v: unknown) => (v as string[]).join("\n")
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+// ---------------------------------------------------------------- 不需要 Python 的:登记文件与源码口径
+
+describe("来源登记 workbench/win_bundle.json(钉死主会话查好的地址与哈希)", () => {
+  const bundle = JSON.parse(read("workbench/win_bundle.json"))
+  const byPath = Object.fromEntries((bundle.files as any[]).map((f) => [f.path, f])) as Record<string, any>
+  test("bun 1.4.2 的 Windows x64 baseline 版:地址、体积、压缩包哈希、包内文件哈希", () => {
+    const bun = byPath["_bin/bun.exe"]
+    expect(bun.version).toBe("1.4.2")
+    expect(bun.flavor, "必须是 baseline 版(兼容没有 AVX2 的老 CPU),不是普通版").toBe("baseline")
+    expect(bun.url).toBe("https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-windows-x64-baseline.zip")
+    expect(bun.archive_size).toBe(39807490)
+    expect(bun.archive_sha256).toBe("78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6")
+    expect(bun.member, "压缩包内部路径(本机只读列出过条目)").toBe("bun-windows-x64-baseline/bun.exe")
+    // 与 v1.2.3 便携包带出来的 bun.exe 逐字节相同:老安装与新装的是同一个 bun
+    expect(bun.size).toBe(86096984)
+    expect(bun.sha256).toBe("15277c59ccd6c6c20f8dc9716c2b59c1776320d606b6a8658f70be8799519ca4")
+  })
+  test("Python:python-build-standalone 20261201 版的 install_only_stripped 包(与 Linux 首装包同一个 CPython 3.11.18)", () => {
+    const p = byPath["_py/"]
+    expect(p.version).toBe("3.11.18+20261201")
+    expect(p.url).toBe("https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz")
+    expect(p.archive_size).toBe(25494767)
+    expect(p.archive_sha256).toBe("2d16757ea05436136798e235dd87ba3f92fc8691d77c9898e6746f26379430c3")
+    expect(p.member).toBe("python/")
+    expect(p.probe.path, "整个 python/ 目录没有单个文件可核,用解释器本体当指纹").toBe("_py/python311.dll")
+    expect(p.probe.size).toBe(5844480)
+    expect(p.probe.sha256).toBe("4e4b954839b7f284d408dcbf449e966f9152add6af9292d0e704a786d6fb9a9f")
+    const linux = JSON.parse(read("workbench/linux_bundle.json"))
+    expect((linux.files as any[]).find((f) => f.path === "_py/").version, "两端同一个 CPython 版本").toBe(p.version)
+  })
+  test("两件都有来源出处、https 地址、没有浮动地址;许可全文的位置与哈希都登记了", () => {
+    for (const f of bundle.files as any[]) {
+      for (const field of ["version", "upstream", "url", "hash_source", "archive", "member", "archive_sha256", "archive_size"]) {
+        expect(f[field], `${f.path} 缺 ${field}(只记哈希等于没记)`).toBeTruthy()
+      }
+      expect(f.url).toMatch(/^https:\/\//)
+      expect(f.url, "浮动地址过几天就不再是同一个文件").not.toMatch(/\/latest(?:\/|$)/)
+      expect(f.archive_sha256).toMatch(/^[0-9a-f]{64}$/)
+      const probe = f.probe || f
+      expect(probe.sha256, `${f.path} 的文件级哈希`).toMatch(/^[0-9a-f]{64}$/)
+      expect(probe.sha256, "压缩包的哈希与包内文件的哈希是两个对象,不该相等").not.toBe(f.archive_sha256)
+      expect(probe.size).toBeGreaterThan(1_000_000)
+      expect(f.license.path).toMatch(/^_(bin|py)\//)
+      expect(f.license.source).toMatch(/^https:\/\//)
+      expect(f.license.size).toBeGreaterThan(10_000)
+      expect(f.license.sha256).toMatch(/^[0-9a-f]{64}$/)
+    }
+    expect(bundle.platform).toBe("win-x64")
+    const bun = byPath["_bin/bun.exe"].license
+    expect([bun.path, bun.file]).toEqual(["_bin/LICENSE.md", "workbench/licenses/bun-LICENSE.md"])
+    expect(bun.source).toBe("https://raw.githubusercontent.com/oven-sh/bun/main/LICENSE.md")
+    // 仓库里那一份要真的在、真的对得上登记(登记的是 LF 字节;检出若被换成 CRLF,先归一再比)
+    const file = readFileSync(join(ROOT, bun.file))
+    const lf = Buffer.from(file.toString("latin1").replace(/\r\n/g, "\n"), "latin1")
+    expect(createHash("sha256").update(lf).digest("hex"), "与登记的 sha256 不一致").toBe(bun.sha256)
+    expect(bun.sha256).toBe("6754170e072ba56411f9e1dbad7d2ab803326a5e9a9b92e625bda1fa311a7f7e")
+    const p = byPath["_py/"].license
+    expect([p.path, p.member, p.size, p.sha256]).toEqual(["_py/LICENSE.txt", "python/LICENSE.txt", 25066, "886a0ead2d89030ee62dbff52b04e47ab91998341295bb9c56fb952b4e081c7a"])
+    expect(bundle.site.requirements, "_site 的清单两端共用一份").toBe("workbench/requirements-linux.txt")
+    expect(bundle.notices.path).toBe("WINDOWS-RUNTIMES-NOTICES.md")
+  })
+  test("运行时包的名字不许撞上任何已发布客户端挑资产的正则;体积上限在码云的 100 MB 之内", () => {
+    expect(bundle.bundle.name).toBe(NAME)
+    expect(NAME).not.toMatch(/payload|setup|workshop/i)
+    expect(isOtherPlatformAsset(NAME)).toBe(false)
+    expect(bundle.bundle.maxBytes).toBe(100_000_000)
+  })
+  test("用更新客户端真正的挑法验一遍:发布页上多了运行时包,挑中的仍是 Setup.exe", () => {
+    const setup = { name: "N.E.K.O.PluginWorkshop-Setup.exe", browser_download_url: "https://example.invalid/setup.exe", size: 40_000_000 }
+    const rt = { name: NAME, browser_download_url: "https://example.invalid/" + NAME, size: 64_702_501 }
+    const manifest = { name: "N.E.K.O.PluginWorkshop-Manifest.json" }
+    expect(pickReleaseAsset([setup, rt, manifest])?.name, "exe 在前").toBe(setup.name)
+    expect(pickReleaseAsset([rt, manifest, setup])?.name, "运行时包排在最前也不许被选中(zip 优先只认 payload|setup|workshop)").toBe(setup.name)
+    // ≤v1.2.84 的老客户端(v1.2.60 / v1.2.84 的 wb-studio.mjs 原样)
+    const oldPick = (assets: { name: string }[]) =>
+      assets.find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name)) || assets.find((a) => /\.exe$/i.test(a.name))
+    expect(oldPick([rt, manifest, setup])?.name).toBe(setup.name)
+    // 有绿色包 zip 的老发布页:老规矩不变
+    expect(oldPick([{ name: "payload.zip" }, setup])?.name).toBe("payload.zip")
+    expect(pickReleaseAsset([{ name: "payload.zip" }, rt, setup])?.name).toBe("payload.zip")
+  })
+})
+
+describe("打包口径:新文件该不该进包", () => {
+  const attrs = read(".gitattributes")
+  test("组装脚本与来源登记只在发版机上用,各有一行 export-ignore", () => {
+    for (const f of ["workbench/build_win_runtimes.py", "workbench/win_bundle.json"]) {
+      expect(new RegExp("^" + escapeRe(f) + "\\s+export-ignore\\s*$", "m").test(attrs), ".gitattributes 缺:" + f).toBe(true)
+    }
+  })
+  test("运行时三件仍然不进更新载荷 payload.zip(它们走运行时包,老用户更新时不必重下)", () => {
+    const bp = read("workbench/build_payload.py")
+    const allow = bp.slice(bp.indexOf("allow_prefix = ("), bp.indexOf("# 目录条目"))
+    expect(allow).not.toMatch(/"_bin\/"/)
+    expect(allow).not.toMatch(/"_py\/"/)
+    expect(allow).not.toMatch(/"_site\/"/)
+    expect(bp, "必查表里不该出现 _bin/bun.exe(载荷里没有它,写了就永远出不了包)").not.toContain('("_bin/bun.exe"')
+  })
+})
+
+describe("安装器 make-setup-iexpress.py:运行时包是必填,sha256 钉进 install.cmd", () => {
+  const src = read("workbench/make-setup-iexpress.py")
+  const tpl = src.slice(src.indexOf('INSTALL_TEMPLATE = r"""'), src.indexOf("\nSED = "))
+  const at = (s: string) => {
+    const i = tpl.indexOf(s)
+    expect(i, "install.cmd 的模板里找不到:" + s).toBeGreaterThanOrEqual(0)
+    return i
+  }
+  test("模板取得出来(取法变了下面的断言就是空转)", () => {
+    expect(tpl.length).toBeGreaterThan(2000)
+    expect(tpl).toContain("@echo off")
+  })
+  test("--runtimes 必填:不带运行时包的安装器在新机器上装完启动不了,不许出厂", () => {
+    expect(src).toMatch(/add_argument\("--runtimes", required=True/)
+    expect(src).toMatch(/info = assert_fresh\(a\.zip\)/)
+    expect(src).toMatch(/source = runtime_source\(a\.runtimes, info\)/)
+    expect(src).toMatch(/cmd_text = install_cmd\(source\)/)
+    expect(src).toContain('f.write(cmd_text)')
+  })
+  test("install.cmd 的步骤顺序:解载荷 → 缺运行时才下载并核 sha256 → 齐了才启动;缺着就退出码 3、不启动", () => {
+    expect(at("taskkill /IM bun.exe /F")).toBeLessThan(at('tar.exe" -xf "%~dp0payload.zip" -C "%DST%"'))
+    expect(at('tar.exe" -xf "%~dp0payload.zip"')).toBeLessThan(at("call :runtimes"))
+    expect(at("call :runtimes")).toBeLessThan(at("if not defined RT_OK exit /b 3"))
+    expect(at("if not defined RT_OK exit /b 3")).toBeLessThan(at('start "" "%DST%\\start.cmd"'))
+    // 已有的安装不重复下载
+    expect(tpl).toContain('if exist "%DST%\\_bin\\bun.exe" if exist "%DST%\\_py\\python.exe" goto runtimes_done')
+    // 校验:certutil 算出来的哈希里找不到钉进去的那一串就不解压
+    expect(at('certutil.exe" -hashfile "%RT%" SHA256 | "%SystemRoot%\\System32\\findstr.exe" /I /C:"@@RT_SHA256@@" >nul'))
+      .toBeLessThan(at('tar.exe" -xf "%RT%" -C "%DST%"'))
+    expect(tpl).toContain("if errorlevel 1 goto runtimes_bad")
+    // 校验不过/解压失败都清掉下载件;成功后也清
+    expect(tpl.match(/del \/q "%RT%" >nul 2>&1/g)?.length).toBeGreaterThanOrEqual(3)
+    // 永不删目录、永不碰引擎(注释里提到它不算,看的是路径用法)
+    expect(tpl).not.toMatch(/rmdir|rd \/s/)
+    expect(tpl).not.toMatch(/%DST%\\_engine|_engine\\/)
+    // 目标目录带结尾反斜杠时 tar -C 会把 \\" 当转义引号:先去掉
+    expect(tpl).toContain('if "%DST:~-1%"=="\\" set "DST=%DST:~0,-1%"')
+  })
+  test("两个发布页的仓库与工坊自己更新用的那两个一致;下载顺序是码云在前、GitHub 在后", () => {
+    const studio = read("wb-studio.mjs")
+    expect(studio).toContain('const GH_REPO = "fengdiehualian/neko-plugin-workshop"')
+    expect(studio).toContain('const GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"')
+    expect(src).toContain('GH_REPO = "fengdiehualian/neko-plugin-workshop"')
+    expect(src).toContain('GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"')
+    expect(read("workbench/build_win_runtimes.py")).toMatch(/for host in \("gitee\.com\/" \+ gitee_repo, "github\.com\/" \+ gh_repo\)/)
+  })
+})
+
+describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的那些", () => {
+  const buf = readFileSync(join(ROOT, "start.cmd"))
+  const src = buf.toString("latin1")
+  test("纯 ASCII、不带 BOM", () => {
+    expect(buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
+    expect(buf.every((b) => b < 128), "中文 Windows 会把无 BOM 的 UTF-8 批处理当 GBK 解析").toBe(true)
+  })
+  test("引擎不再是启动条件(安装包从来不带它,底座默认是随包 ZCode)", () => {
+    expect(src).not.toMatch(/if not exist "%~dp0_engine/)
+    expect(src).not.toContain("goto :noengine")
+    expect(src).not.toContain("Engine file missing")
+  })
+  test("改查 bun / node / 主程序,缺了说清是哪一个;bun 在却跑不起来也拦", () => {
+    expect(src).toContain('if not exist "%~dp0_bin\\bun.exe" set "MISSING=_bin\\bun.exe"')
+    expect(src).toContain('if not exist "%~dp0_zcode\\node.exe" set "MISSING=_zcode\\node.exe"')
+    expect(src).toContain('if not exist "%~dp0wb-studio.mjs" set "MISSING=wb-studio.mjs"')
+    expect(src).toContain("if defined MISSING goto :noruntime")
+    expect(src).toContain('"%~dp0_bin\\bun.exe" --version >nul 2>&1')
+    expect(src).toContain("if errorlevel 1 goto :bunbroken")
+    expect(src.indexOf('"%~dp0_bin\\bun.exe" --version')).toBeLessThan(src.indexOf(":main"))
+    expect(src).toContain("Workshop file missing: %MISSING%")
+  })
+  test("临时目录守卫换了写法:旧的那一行永远匹配不上(findstr 把结尾的反斜杠加引号当转义引号)", () => {
+    // 只看代码:守卫的注释里引用了旧的那一行,拿它当反例
+    const code = src.split("\n").filter((l) => !/^\s*rem\b/i.test(l)).join("\n")
+    expect(code).not.toContain("findstr /I /C:")
+    expect(code).toContain('set "HERE_NOTEMP=%HERE:\\Temp\\=%"')
+    expect(code).toContain('if /I not "%HERE%"=="%HERE_NOTEMP%" goto :badlocation')
+    expect(code.indexOf("HERE_NOTEMP")).toBeLessThan(code.indexOf("goto :main"))
+  })
+  test("拉起方式、PATH 与 PYTHONPATH 照旧", () => {
+    expect(src).toContain('set "PATH=%~dp0_py;%PATH%"')
+    expect(src).toContain('set "PYTHONPATH=%~dp0_site"')
+    expect(src).toContain('start /min "" "%~dp0_bin\\bun.exe" "%~dp0wb-studio.mjs"')
+  })
+})
+
+describe("工坊自己:Windows 上引擎不在时的引导要说「安装包不带引擎」,不再说「随包」", () => {
+  const src = read("wb-studio.mjs")
+  const ensure = src.slice(src.indexOf("async function ensureEngine()"), src.indexOf("/** 停掉自己拉起的引擎"))
+  test("找不到引擎:先说明安装包不带它、默认底座用不上它、要用得自备并放进 _engine 或填 engineExe", () => {
+    expect(ensure).toContain("找不到引擎程序 _engine\\\\opencode-cli.exe。常见原因:")
+    expect(ensure).toContain("①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe")
+    expect(ensure).toContain("wb-studio.config.json 的 engineExe 里填它的路径")
+    expect(ensure).not.toContain("Windows:引擎随包")
+  })
+})
+
+// ---------------------------------------------------------------- 需要 Python 的:纯函数
+
+describe("出厂检查 verify_bundle:合格的包放行,每一种毛病都抓得到", () => {
+  pyTest("合成包:合格 → 没有问题;逐种改动 → 各自的人话", () => {
+    const r = py(String.raw`
+cases = {}
+cases["good"] = case()
+cases["req_ok"] = case(req="pydantic==2.13.5\n")
+cases["req_pinned_wrong"] = case(req="pydantic==1.0\n")
+cases["req_missing"] = case(req="orjson\n")
+cases["no_bun"] = case(edit=lambda t: os.remove(os.path.join(t, "_bin", "bun.exe")))
+cases["bun_swapped"] = case(edit=lambda t: put(t, "_bin/bun.exe", b"OTHER!"))
+cases["tiny_bun"] = case(edit=lambda t: put(t, "_bin/bun.exe", b""))
+cases["dll_swapped"] = case(edit=lambda t: put(t, "_py/python311.dll", b"nope"))
+cases["license_swapped"] = case(edit=lambda t: put(t, "_bin/LICENSE.md", b"x" * 30))
+cases["engine"] = case(edit=lambda t: put(t, "_engine/opencode-cli.exe", b"e"))
+cases["stray"] = case(edit=lambda t: put(t, "foo.txt", b"x"))
+cases["site_bin"] = case(edit=lambda t: put(t, "_site/bin/httpx.exe", b"x"))
+cases["site_so"] = case(edit=lambda t: put(t, "_site/pydantic_core/_pydantic_core.so", b"\x7fELF"))
+cases["stale_pyc"] = case(edit=lambda t: put(t, "_py/Lib/__pycache__/x.cpython-311.pyc", b"\0\0\0\0\0\0\0\0"))
+cases["hash_pyc"] = case(edit=lambda t: put(t, "_py/Lib/__pycache__/y.cpython-311.pyc", b"\0\0\0\0\x03\0\0\0"))
+cases["no_notices"] = case(edit=lambda t: os.remove(os.path.join(t, wr.NOTICES_NAME)))
+def drop_row(t):
+    p = os.path.join(t, wr.NOTICES_NAME)
+    put(t, wr.NOTICES_NAME, open(p, encoding="utf-8").read().replace("| pydantic | 2.13.5 |", "| pydanticx | 2.13.5 |"))
+cases["notices_row_removed"] = case(edit=drop_row)
+cases["no_pyd"] = case(edit=lambda t: os.remove(os.path.join(t, "_site", "pydantic_core", "_pydantic_core.cp311-win_amd64.pyd")))
+cases["pure_pyd"] = case(edit=lambda t: put(t, "_site/pydantic_core/_pydantic_core.cp311-win_amd64.pyd", b"\0" * 4))
+def unlicensed(t):
+    put(t, "_site/nolic-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: nolic\nVersion: 1.0\n\n")
+    put(t, "_site/nolic-1.0.dist-info/RECORD", "nolic/__init__.py,sha256=AAAA,0\n")
+    put(t, "_site/nolic/__init__.py", b"")
+cases["unlicensed"] = case(edit=unlicensed)
+cases["no_record"] = case(edit=lambda t: os.remove(os.path.join(t, "_site", "pydantic-2.13.5.dist-info", "RECORD")))
+cases["site_mismatch"] = case(site_override={"pydantic": "9.9.9"})
+cases["record_tampered"] = case(edit=lambda t: put(t, "_site/pydantic-2.13.5.dist-info/RECORD", "pydantic/__init__.py,sha256=BBBB,0\n"))
+cases["no_info"] = case(edit=lambda t: os.remove(os.path.join(t, wr.INFO_NAME)))
+cases["extra_dll"] = case(edit=lambda t: put(t, "_py/DLLs/sqlite3.dll", b"late"))
+cases["oversize"] = case(max_bytes=1000)
+cases["wrong_name"] = case(after=lambda b: b["bundle"].__setitem__("name", "x.zip"))
+emit({k: "\n".join(v) for k, v in cases.items()})
+`)
+    expect(r.good, "合格的包不该有问题:" + r.good).toBe("")
+    expect(r.req_ok).toBe("")
+    expect(r.req_pinned_wrong).toContain("清单钉的是 pydantic==1.0,实际装到的是 2.13.5")
+    expect(r.req_missing).toContain("清单要的 orjson 没有记进 site")
+    expect(r.no_bun).toContain("缺必查条目:_bin/bun.exe")
+    expect(r.bun_swapped).toContain("哈希与登记不符:_bin/bun.exe(登记在 win_bundle.json)")
+    expect(r.tiny_bun).toContain("必查条目体积异常:_bin/bun.exe")
+    expect(r.dll_swapped).toContain("哈希与登记不符:_py/python311.dll(登记在 win_bundle.json(probe))")
+    expect(r.license_swapped).toContain("哈希与登记不符:_bin/LICENSE.md(登记在 win_bundle.json(license))")
+    expect(r.engine).toContain("禁含条目出现:_engine/opencode-cli.exe(_engine/)")
+    expect(r.stray).toContain("白名单之外的条目:foo.txt")
+    expect(r.site_bin).toContain("禁含条目出现:_site/bin/httpx.exe(_site/bin/)")
+    expect(r.site_so).toContain("_site 里出现了 Linux 的 .so")
+    expect(r.stale_pyc).toContain("按时间戳校验的 .pyc 进了包")
+    expect(r.hash_pyc, "hash-based 的 .pyc 与时间戳无关,不拦").toBe("")
+    expect(r.no_notices).toContain("缺必查条目:WINDOWS-RUNTIMES-NOTICES.md")
+    expect(r.notices_row_removed).toContain("许可声明里缺这一行")
+    expect(r.no_pyd).toContain("没有 Windows 的二进制轮子")
+    expect(r.pure_pyd).toContain("没有 Windows 的二进制轮子")
+    expect(r.unlicensed).toContain("_site/nolic-1.0.dist-info 既没有许可文件、也没有任何许可声明")
+    expect(r.no_record).toContain("_site/pydantic-2.13.5.dist-info 里没有 RECORD")
+    expect(r.site_mismatch).toContain("RUNTIME_INFO.json 的 site 与包内的 dist-info 对不上")
+    expect(r.record_tampered).toContain("siteRecords 里 pydantic 的 RECORD 与包内文件对不上")
+    expect(r.no_info).toContain("RUNTIME_INFO.json 不是一个 JSON 对象")
+    expect(r.extra_dll).toContain("pySharedLibs 与按包内文件重新扫出来的不一致")
+    expect(r.oversize).toContain("超过上限 1,000 字节")
+    expect(r.wrong_name).toContain("文件名是 NEKO-runtimes-win-x64.zip,登记的名字是 x.zip")
+  }, 120_000)
+
+  pyTest("读登记:名字撞上客户端正则、地址浮动、字段缺失、哈希写错,都拒绝出包", () => {
+    const r = py(String.raw`
+top = make_tree(tempfile.mkdtemp(prefix="neko_winrt_t_"))
+good = registry(top)
+out = {}
+out["real_registry"] = sorted(wr.runtime_entries(json.load(open(os.path.join(ROOT_DIR, "workbench", "win_bundle.json"), encoding="utf-8"))).keys())
+out["real_name"] = wr.bundle_name(json.load(open(os.path.join(ROOT_DIR, "workbench", "win_bundle.json"), encoding="utf-8")))
+for i, n in enumerate(["NEKO-runtimes-payload.zip", "NEKO-setup-tools.zip", "x-workshop.zip", "NEKO-linux-arm64.zip", "no-extension", ""]):
+    b = json.loads(json.dumps(good))
+    b["bundle"]["name"] = n
+    out["name_%d" % i] = boom(wr.bundle_name, b)
+def without(key):
+    b = json.loads(json.dumps(good))
+    del b["files"][0][key]
+    return boom(wr.runtime_entries, b)
+out["no_url"] = without("url")
+out["no_hash_source"] = without("hash_source")
+b = json.loads(json.dumps(good)); b["files"][0]["url"] = "https://example.invalid/releases/latest/download/bun.zip"
+out["floating"] = boom(wr.runtime_entries, b)
+b = json.loads(json.dumps(good)); b["files"][0]["url"] = "http://example.invalid/bun.zip"
+out["not_https"] = boom(wr.runtime_entries, b)
+b = json.loads(json.dumps(good)); b["files"][0]["archive_sha256"] = "zz"
+out["bad_sha"] = boom(wr.runtime_entries, b)
+b = json.loads(json.dumps(good)); b["files"][0]["license"] = {"path": "_bin/LICENSE.md"}
+out["license_thin"] = boom(wr.runtime_entries, b)
+b = json.loads(json.dumps(good)); b["bundle"]["maxBytes"] = "100MB"
+out["max_text"] = boom(wr.bundle_max_bytes, b)
+emit(out)
+`)
+    expect(r.real_registry).toEqual(["bun", "python"])
+    expect(r.real_name).toBe(NAME)
+    for (const k of ["name_0", "name_1", "name_2", "name_3", "name_4", "name_5", "no_url", "no_hash_source", "floating", "not_https", "bad_sha", "license_thin", "max_text"]) {
+      expect(r[k], k + " 该拒绝出包").not.toBe("")
+    }
+    expect(r.name_0).toContain("payload|setup|workshop")
+    expect(r.no_url).toContain("没有 url")
+    expect(r.floating).toContain("浮动地址 latest")
+  }, 60_000)
+
+  pyTest("发布页地址与 install.cmd:码云在前 GitHub 在后;tag 不是 vX.Y.Z 就拒绝;填完不留占位符、能编成 ASCII", () => {
+    const r = py(String.raw`
+out = {}
+urls = wr.release_urls("v1.2.86", NAME, mk.GH_REPO, mk.GITEE_REPO)
+out["urls"] = urls
+out["bad_tag"] = boom(wr.release_urls, "latest", NAME, "o/r", "o/r")
+source = {"name": NAME, "size": 64702501, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": urls}
+text = mk.install_cmd(source)
+out["ascii"] = text.encode("ascii").decode("ascii") == text
+out["left"] = "@@" in text
+lines = text.split("\n")
+out["fetch"] = [l for l in lines if l.startswith("call :fetch ")]
+out["sha_lines"] = [l for l in lines if "ab" * 32 in l]
+out["mb_line"] = [l for l in lines if "about " in l and " MB" in l]
+out["short"] = "neko-runtime-" + "ab" * 6 + ".zip" in text
+out["gitee_line"] = [l for l in lines if "gitee:" in l and l.startswith("echo")]
+out["github_line"] = [l for l in lines if "github:" in l and l.startswith("echo")]
+out["crlf"] = "\r" in mk.INSTALL_TEMPLATE
+out["template_ascii"] = mk.INSTALL_TEMPLATE.encode("ascii").decode("ascii") == mk.INSTALL_TEMPLATE
+emit(out)
+`)
+    expect(r.urls).toEqual([
+      "https://gitee.com/maple-butterfly-flower-love/neko-plugin-workshop/releases/download/v1.2.86/" + NAME,
+      "https://github.com/fengdiehualian/neko-plugin-workshop/releases/download/v1.2.86/" + NAME,
+    ])
+    expect(r.bad_tag).toContain("必须是 vX.Y.Z")
+    expect(r.ascii).toBe(true)
+    expect(r.left, "占位符没填完").toBe(false)
+    expect(r.fetch).toEqual([
+      'call :fetch "' + r.urls[0] + '" && goto runtimes_got',
+      'call :fetch "' + r.urls[1] + '" && goto runtimes_got',
+    ])
+    expect(r.sha_lines.length).toBe(1)
+    expect(r.sha_lines[0]).toContain('/I /C:"' + "ab".repeat(32) + '"')
+    expect(r.mb_line.join("\n")).toContain("about 65 MB")
+    expect(r.short).toBe(true)
+    expect(r.gitee_line.length).toBe(1)
+    expect(r.gitee_line[0]).toMatch(new RegExp("^echo\\s+gitee:\\s+" + escapeRe(r.urls[0]) + "$"))
+    expect(r.github_line.length).toBe(1)
+    expect(r.github_line[0]).toMatch(new RegExp("^echo\\s+github:\\s+" + escapeRe(r.urls[1]) + "$"))
+    expect(r.crlf).toBe(false)
+    expect(r.template_ascii).toBe(true)
+  }, 60_000)
+
+  pyTest("打安装器前对运行时包的复核:名字、出厂检查、tag 与版本,任何一样不对都不许打", () => {
+    const r = py(String.raw`
+work = tempfile.mkdtemp(prefix="neko_winrt_t_")
+top = make_tree(work)
+bundle = registry(top)
+write_info(top, bundle)
+zp = os.path.join(work, NAME)
+wr.write_zip(wr.plan_files(top), zp)
+out = {}
+ok = {"ref": "v1.2.86", "version": "1.2.86"}
+out["dev_build"] = boom(mk.runtime_source, zp, {"ref": "HEAD", "version": "1.2.86"})
+out["tag_version_mismatch"] = boom(mk.runtime_source, zp, {"ref": "v9.9.9", "version": "1.2.86"})
+out["no_file"] = boom(mk.runtime_source, os.path.join(work, "nope.zip"), ok)
+other = os.path.join(work, "other-name.zip")
+shutil.copyfile(zp, other)
+out["wrong_name"] = boom(mk.runtime_source, other, ok)
+out["fake_vs_real_registry"] = boom(mk.runtime_source, zp, ok)
+out["one_url"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a"]})
+emit(out)
+`)
+    expect(r.dev_build).toContain("不是 vX.Y.Z 的版本标签")
+    expect(r.tag_version_mismatch).toContain("标签与版本号对不上")
+    expect(r.no_file).toContain("找不到运行时包")
+    expect(r.wrong_name).toContain("文件名是 other-name.zip,登记的是 " + NAME)
+    // 合成的假包对着真登记核不过(哈希对不上):这正是「来路不明的运行时包不许经安装器发出去」
+    expect(r.fake_vs_real_registry).toContain("没过出厂检查")
+    expect(r.one_url, "只给一个下载地址:说清楚缺什么,不许带着 IndexError 崩").toContain("至少两个下载地址")
+  }, 60_000)
+
+  pyTest("_py 里的库文件清单:认得出项目才写,扩展模块与 CPython 本体不算", () => {
+    const r = py(String.raw`
+top = make_tree(tempfile.mkdtemp(prefix="neko_winrt_t_"))
+rows = wr.py_shared_libs(top)
+emit({"rows": [[x["path"], x["project"], x["homepage"]] for x in rows],
+      "project": [wr.win_dll_project(n) for n in ["libcrypto-3-x64.dll", "zlib1.dll", "vcruntime140.dll", "mystery9.dll"]],
+      "table": wr.py_libs_table_lines(rows)})
+`)
+    expect(r.rows).toEqual([
+      ["_py/DLLs/libssl-3-x64.dll", "OpenSSL", "https://openssl-library.org/"],
+      ["_py/vcruntime140_1.dll", "Microsoft Visual C++ 运行库(随 python-build-standalone 的构建附带)", ""],
+    ])
+    expect(r.project[0][0]).toBe("OpenSSL")
+    expect(r.project[1]).toEqual(["zlib", "https://zlib.net/"])
+    expect(r.project[2][0]).toContain("Microsoft Visual C++")
+    expect(r.project[3], "认不出的不写项目、不写地址").toEqual(["", ""])
+    expect(r.table[0]).toBe("| 包内文件 | 对应的上游项目 | 许可全文 |")
+    expect(r.table.join("\n")).toContain("许可全文不在本包内,见该项目的发布页:https://openssl-library.org/")
+    expect(r.table.join("\n")).not.toMatch(/MIT|BSD|Apache|PSF/)
+  }, 60_000)
+})

@@ -2,6 +2,21 @@
 
 让零基础的你,用一句话做出 N.E.K.O.(猫娘计划)插件。
 
+## 安装 / 更新(Windows)
+
+1. 到发布页下载 N.E.K.O.PluginWorkshop-Setup.exe,双击运行。默认装到
+   %LOCALAPPDATA%\Programs\NEKOWorkshop(要装到别处:把目标文件夹拖到安装包上),装完工坊窗口自动打开。
+2. 新机器第一次安装需要联网:安装器会从同一个发布页再下载运行时包 NEKO-runtimes-win-x64.zip
+   (约 65 MB,先码云、连不上再 GitHub),核对 SHA256 无误后解进安装文件夹。所以发布页上这两个文件是一套;
+   平时只需要下载 Setup.exe,另一个由安装器自己取。
+3. 没联网时装不上运行时:安装器会把运行时包的两个下载地址显示出来,手动下载后解压到安装文件夹
+   (右键压缩包 →「全部解压」,选安装文件夹)也一样;或者联网后重新运行一次 Setup.exe。
+4. 以后更新:在工坊里点「检查更新」,或直接运行新版的 Setup.exe。更新只下载 Setup.exe(约 40 MB),
+   运行时不用重下;runtime 和 workspace 两个文件夹不会被动,配置、对话和做好的插件都在里面。
+5. 安装包不带 OpenCode 引擎(底座默认是随包的 ZCode)。要用 OpenCode 底座得自备 opencode-cli.exe,
+   放进工坊文件夹的 _engine 文件夹,或在 wb-studio.config.json 的 engineExe 里填它的路径。
+   从早期完整包(v1.2.15 及以前)装起的工坊,原有的 _engine 文件夹原样保留,照旧可用。
+
 ## 快速开始(只需两步!)
 
 1. **双击 start.cmd(或桌面快捷方式)** —— 工坊在自己的应用窗口中打开。
@@ -92,12 +107,17 @@ Linux 版不一样的地方:
 | start.cmd | 双击启动 |
 | workspace\ | 你的插件项目都在这里生成 |
 | workspace\*.neko-plugin | 做好的插件安装包 |
-| _engine\ _bin\ _py\ _site\ | 工具运行时(不用管) |
+| _bin\ _py\ _site\ | 工具运行时(bun、Python 和它要用的库;安装器在新机器上首次安装时自动下载解入,不用管) |
+| _engine\ | OpenCode 引擎(可选:安装包不带,要用 OpenCode 底座时自己放进来,见上面「安装 / 更新」第 5 条) |
 | runtime\ | 引擎数据/对话记录/配置(runtime\apis.json 存「🔌 API」配置与密钥,勿外传;runtime\studio.log 是运行日志;runtime\sandbox 是试运行沙箱,是哪种模式读自它里面的配置:克隆模式下是 N.E.K.O 源码的一份克隆和运行环境,几百 MB,删了下次试运行前要重新准备;外部模式下只有运行环境和运行产物,源码用的是你自己的目录。除 sandbox 这个子文件夹外,其余内容可以随时删除重置) |
 | wb-studio.config.json | 高级设置(端口/模型/窗口尺寸;openMode 改 browser 可用系统浏览器) |
 
 ## 常见问题
 
+- **安装时提示 runtime is not installed(运行时没装上)** -> 新机器第一次安装要联网(见上面「安装 / 更新」
+  第 2 条)。联网后重新运行一次 Setup.exe 即可;或按安装器显示的地址手动下载 NEKO-runtimes-win-x64.zip,
+  解压到安装文件夹。
+- **双击 start.cmd 提示 Workshop file missing: _bin\bun.exe** -> 同上,是运行时没装上,不是工坊坏了。
 - **双击后窗口一闪而过 / 没出现窗口** -> 按下一节的方法看 runtime\studio.log 排查。
 - **提示「模型服务限流/额度不足」** -> 等几分钟再点开工;或检查账户额度。
 - **提示「模型服务拒绝访问」** -> 多半是密钥失效或额度用完:打开工坊窗口里的
@@ -141,8 +161,9 @@ Linux 版不一样的地方:
 1. 第一次用要先准备沙箱:打开这个页签,面板会列出几条整行命令(取 forge、
    环境检查、取源码、同步源码、装依赖)。把它们逐条复制到工坊文件夹里的
    命令行里跑,准备好后再回面板点「🔄 刷新」。装依赖要联网:forge 文档的记录是
-   有 uv 大约 2 分钟,只有 pip 十几分钟。工坊自带的 Python 没有 venv,装依赖
-   那一步需要完整版的 Python(带 venv)或者 uv;装好后在
+   有 uv 大约 2 分钟,只有 pip 十几分钟。v1.2.86 起新安装的工坊,自带的 Python 能建 venv,装依赖
+   可以直接用它;更早安装的工坊里自带的 Python 没有 venv,那一步需要完整版的 Python(带 venv)
+   或者 uv。能不能用,面板的「环境检查」那一行会写明;要换解释器就在
    wb-studio.config.json 的 sandboxPython 里填它的路径(留空就用 pythonPath)。
 2. 「取源码」那条命令有两种写法,决定了沙箱是哪种模式:
    - 不带 --repo:克隆模式,把 N.E.K.O 源码克隆进沙箱文件夹

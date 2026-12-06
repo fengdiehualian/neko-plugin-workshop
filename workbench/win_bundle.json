@@ -1,0 +1,76 @@
+{
+  "$comment": "Windows 首装的运行时包 NEKO-runtimes-win-x64.zip 里两件随包运行时(bun / Python)的来源与完整性登记,体例照 linux_bundle.json。workbench/build_win_runtimes.py 下载后先核压缩包的 size 与 sha256(archive_size / archive_sha256),解包后再核包内文件本身的 size 与 sha256(bun 是 size / sha256,Python 整目录没有单个文件可核,用 probe 指的 python311.dll 当指纹);任何一项对不上、或缺登记,就拒绝出包。产出的 zip 再被 make-setup-iexpress.py 核一遍出厂检查,并把它的 size 与 sha256 写进安装器的 install.cmd:新机器首装时安装器下载这个 zip,核过同一个 sha256 才解进安装目录。",
+  "platform": "win-x64",
+  "bundle": {
+    "name": "NEKO-runtimes-win-x64.zip",
+    "maxBytes": 100000000,
+    "why": "运行时为什么不进 Setup.exe:工坊要跑起来得有 bun(_bin)与 Python(_py、_site),连同载荷合计 100 MB 以上;码云发布页单个附件上限 100 MB,超了传不上去。而码云通道的应用内更新必须是单文件 Setup.exe——更新客户端核对的是已签名清单里的「资产名 + 整包字节数」,分卷(.partN)没有对应的清单字段,走不通。所以拆成两件:Setup.exe 照旧只装载荷(老用户更新时下载量不变),运行时另出一个 zip(100 MB 以内,两个发布页都放得下),由安装器在新机器上缺运行时时自己下载。zip 的 sha256 钉在 Setup.exe 里:应用内更新先验过 Setup.exe 的签名清单,再由它核 zip。",
+    "nameRule": "这个名字不许改动后撞上更新客户端挑资产的正则:各版本客户端在两个发布页都是「先挑名字命中 payload|setup|workshop 的 zip,否则挑第一个 exe」,并且跳过名字命中 linux|darwin|macos|arm64|aarch64 的资产。NEKO-runtimes-win-x64.zip 两组都不命中,所以所有已发布的客户端都不会把它当成更新包;test/win-runtimes.test.ts 钉住这一条。"
+  },
+  "license": "bun: MIT(见 bun 仓库 LICENSE);CPython: PSF License 2.0(python-build-standalone 的构建,以随包 LICENSE.txt 为准);_site 各包的许可见各自 dist-info",
+  "files": [
+    {
+      "path": "_bin/bun.exe",
+      "role": "runtime",
+      "version": "1.4.2",
+      "flavor": "baseline",
+      "variant": "baseline(兼容没有 AVX2 的老 CPU;与 CI 钉的 bun 1.4.2、Linux 首装包同版本同构建。v1.2.3 便携包带出来的 bun.exe 与本件逐字节相同:都是 86,096,984 字节、同一个 sha256)",
+      "upstream": "https://github.com/oven-sh/bun/releases/tag/bun-v1.4.2",
+      "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-windows-x64-baseline.zip",
+      "hash_source": "GitHub 接口给的 digest(api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.2 里该资产的 digest 字段;2026-12-06 取)",
+      "archive": "bun-windows-x64-baseline.zip",
+      "archive_size": 39807490,
+      "archive_sha256": "78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6",
+      "member": "bun-windows-x64-baseline/bun.exe",
+      "size": 86096984,
+      "sha256": "15277c59ccd6c6c20f8dc9716c2b59c1776320d606b6a8658f70be8799519ca4",
+      "license": {
+        "path": "_bin/LICENSE.md",
+        "file": "workbench/licenses/bun-LICENSE.md",
+        "source": "https://raw.githubusercontent.com/oven-sh/bun/main/LICENSE.md",
+        "size": 17006,
+        "sha256": "6754170e072ba56411f9e1dbad7d2ab803326a5e9a9b92e625bda1fa311a7f7e",
+        "note": "bun 的官方 zip 里只有一个可执行文件,没有许可文本:Bun 本身 MIT,静态链接的 JavaScriptCore / WebKit 为 LGPL-2 等,声明全在这份上游 LICENSE.md 里(含 LGPL 要求的重链接说明)。与 Linux 首装包用的是仓库里同一份 workbench/licenses/bun-LICENSE.md,构建时核过哈希原样放进包里,不改写"
+      },
+      "note": "archive_sha256 是官方 zip 的校验和;sha256 是解包后 bun.exe 这个文件本身的哈希——两者本来就不该相等,build_win_runtimes 先核前者(下载件)再核后者(进了包的那一个文件)"
+    },
+    {
+      "path": "_py/",
+      "role": "python",
+      "version": "3.11.18+20261201",
+      "variant": "install_only_stripped(去掉调试符号的 install_only 版:与 Linux 首装包同一个发布版 20261201、同一个 CPython 3.11.18;Windows 上不带调试符号的版本小一半,调试符号对使用者没有用)",
+      "upstream": "https://github.com/astral-sh/python-build-standalone/releases/tag/20261201",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "hash_source": "GitHub 接口给的 digest(api.github.com/repos/astral-sh/python-build-standalone/releases/tags/20261201 里该资产的 digest 字段;2026-12-06 取)",
+      "archive": "cpython-3.11.18+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "archive_size": 25494767,
+      "archive_sha256": "2d16757ea05436136798e235dd87ba3f92fc8691d77c9898e6746f26379430c3",
+      "member": "python/",
+      "probe": {
+        "path": "_py/python311.dll",
+        "size": 5844480,
+        "sha256": "4e4b954839b7f284d408dcbf449e966f9152add6af9292d0e704a786d6fb9a9f"
+      },
+      "note": "install_only 版的 python/ 目录整个装到 _py/(python.exe 在根上,工坊的 pythonPath 默认值就是 ./_py/python.exe;带 venv / ensurepip / pip,可搬迁)。只有一处不是原样:压缩包里 830 个 .pyc 缓存(13.6 MB)的头记录的是构建机上源文件的时间(1792957289),而包里源文件的时间是归一化的 1704067200——这些缓存到用户机器上必然失效、Python 一读就重编,是死重,build_win_runtimes.py 装包前清掉(prune_stale_pyc;hash-based 的保留),其余不做裁剪。压缩包里没有单个「Python 文件」可核,所以用 python311.dll 这个解释器本体当指纹,见 probe",
+      "license": {
+        "path": "_py/LICENSE.txt",
+        "member": "python/LICENSE.txt",
+        "source": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        "size": 25066,
+        "sha256": "886a0ead2d89030ee62dbff52b04e47ab91998341295bb9c56fb952b4e081c7a",
+        "note": "CPython 的 PSF-2.0 许可全文(这一版把它放在 python/ 根上),随 python/ 整目录进包;登记下来是为了出厂检查与复核多核一个文件,包内 WINDOWS-RUNTIMES-NOTICES.md 里指的就是它"
+      }
+    }
+  ],
+  "site": {
+    "requirements": "workbench/requirements-linux.txt",
+    "how": "用随包 Python 在 Windows 上原生安装:_py/python.exe -m pip install --isolated --no-compile --target _site -r workbench/requirements-linux.txt。pip 不可用则报告并停手,不换别的解释器",
+    "note": "清单两端共用一份:Windows 的 _site 里是 .pyd,Linux 上是 .so,所以不能拷、只能各平台重装,但装哪些包、钉哪些版本是同一张单子。清单里没写版本号的取 pip 解析出来的最新兼容版,所以 _site 不是逐字节可复现的;实际装到的版本写进包内 RUNTIME_INFO.json 的 site 字段。pip 装进 _site/bin 的命令行入口(httpx 之类)会被移除:它们的 shebang 指向构建机的临时目录,搬走后跑不起来,而工坊只用 import"
+  },
+  "notices": {
+    "path": "WINDOWS-RUNTIMES-NOTICES.md",
+    "how": "构建时生成(build_win_runtimes.notices_markdown):逐件写明是什么、什么许可、许可全文在包里哪里;_site 那张「包 → 版本 → 许可」表在装完后从各 *.dist-info/METADATA 照实抄(License-Expression / License / Classifier,不猜)。既没有许可文件、也没有任何许可声明的包拒绝出包",
+    "why": "运行时包是 bun、CPython 与 _site 各包的独立再分发,这些许可都以「随分发附带声明」为条件"
+  },
+  "generatedAt": "2026-12-06"
+}

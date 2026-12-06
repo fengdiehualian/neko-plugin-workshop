@@ -7,11 +7,34 @@ title N.E.K.O. Workshop
 set "PATH=%~dp0_py;%PATH%"
 set "PYTHONPATH=%~dp0_site"
 
-rem ---- Guard: running from a temp/zip-extract location ----
+rem ---- Guard 1: running from a temp/zip-extract location ----
 rem When users double-click start.cmd INSIDE a zip, archive tools extract only
-rem small files to a temp folder; the 175MB engine exe is missing there.
-echo %~dp0 | findstr /I /C:"\Temp\" >nul && goto :badlocation
-if not exist "%~dp0_engine\opencode-cli.exe" goto :noengine
+rem small files to a temp folder; the 86MB bun.exe and the rest of the runtime
+rem are missing there, and a temp folder gets wiped on reboot.
+rem Detection is done by removing every "\Temp\" from the path and comparing:
+rem the line this replaces (`echo %~dp0 | findstr /I /C:"\Temp\"`) never matched
+rem anything, because findstr reads the trailing \" as an escaped quote and
+rem searches for \Temp" instead (measured 2026-12-06).
+set "HERE=%~dp0"
+set "HERE_NOTEMP=%HERE:\Temp\=%"
+if /I not "%HERE%"=="%HERE_NOTEMP%" goto :badlocation
+
+rem ---- Guard 2: the runtime the workshop starts with must be present ----
+rem It starts on its own bun and on the bundled ZCode base (_zcode\node.exe).
+rem The OpenCode engine (_engine\opencode-cli.exe) is optional: the installer
+rem never shipped it, so it is NOT required here.
+rem _bin, _py and _site come from NEKO-runtimes-win-x64.zip - the installer adds
+rem them on a first install - so "missing" means the install did not finish.
+set "MISSING="
+if not exist "%~dp0_bin\bun.exe" set "MISSING=_bin\bun.exe"
+if not exist "%~dp0_zcode\node.exe" set "MISSING=_zcode\node.exe"
+if not exist "%~dp0wb-studio.mjs" set "MISSING=wb-studio.mjs"
+if defined MISSING goto :noruntime
+
+rem bun must really run: "start /min" below gives no visible error, so a bun.exe
+rem that is present but broken (blocked, half-written) would just flash and die.
+"%~dp0_bin\bun.exe" --version >nul 2>&1
+if errorlevel 1 goto :bunbroken
 goto :main
 
 :badlocation
@@ -26,14 +49,30 @@ echo.
 pause
 exit /b 1
 
-:noengine
+:noruntime
 echo.
 echo  ============================================================
-echo   [!] Engine file missing: _engine\opencode-cli.exe
-echo   Cause 1: you double-clicked inside the zip - extract the
-echo            whole zip to a real folder first.
-echo   Cause 2: antivirus removed it - restore/allow it in your
-echo            antivirus, then re-extract the zip.
+echo   [!] Workshop file missing: %MISSING%
+echo   The workshop cannot start without it. Common causes:
+echo   Cause 1: first install - run N.E.K.O.PluginWorkshop-Setup.exe
+echo            again while online; it adds the runtime
+echo            (_bin, _py, _site) by itself.
+echo   Cause 2: you double-clicked inside the zip - extract the
+echo            whole zip to a real folder first, then run start.cmd.
+echo   Cause 3: antivirus removed it - restore/allow it in your
+echo            antivirus, then run the installer again.
+echo  ============================================================
+echo.
+pause
+exit /b 1
+
+:bunbroken
+echo.
+echo  ============================================================
+echo   [!] _bin\bun.exe is present but cannot run (exit code %ERRORLEVEL%).
+echo   Run N.E.K.O.PluginWorkshop-Setup.exe again to replace it.
+echo   If antivirus quarantined it, restore it and add the workshop
+echo   folder to the allowlist first.
 echo  ============================================================
 echo.
 pause

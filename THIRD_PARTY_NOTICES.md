@@ -267,14 +267,29 @@
 | `_zcode/zcode.cjs` | ZCode CLI 主体 | **Apache-2.0**(上游 https://github.com/zai-org/ZCode,见其仓库 LICENSE);版本 0.16.5;随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 |
 | `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 |
 
-`_engine`(OpenCode 编译版)、`_bin`、`_py`、`_site` 自 v1.2.26 起**从不进安装包**;因此**本安装包仅支持覆盖升级**——
-首次安装请使用完整便携包。包内 `start.cmd` 是启动入口,引擎缺失时会明确报错停住
-(issue #30 拍板:start.cmd 留包、依赖目录不进包,check_package 必查与 NOTICES 两条口径就此对齐)。
+`_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,
+check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.86 之前官方安装包只能给老用户升级,新机器装完启动不了**。
+v1.2.86 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,
+核过钉在安装器里的 SHA256 再解进安装目录;已有的安装不动它原有的运行时。包内 `start.cmd` 是启动入口,只要求随包的 bun、node 与主程序在,不再要求引擎。
 
-### 3.1 Linux 首装包额外随带的运行时
+### 3.1 Windows 首装的运行时包 `NEKO-runtimes-win-x64.zip`
 
-上面「从不进安装包」说的是 Windows 的安装包(`payload.zip`)。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;
-它们仍然不进 Windows 安装包。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。
+由 `workbench/build_win_runtimes.py` 在 Windows 上组装;下载地址、版本与 sha256 都登记在 `workbench/win_bundle.json`,工坊不修改它们的内容,只随包放置。
+(不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件。)
+
+| 条目 | 来源与许可 | 许可全文在包里的位置 |
+|---|---|---|
+| `_bin/bun.exe` | Bun 官方发行版二进制(版本 `1.4.2`,baseline 构建)。Bun 本身是 MIT;它静态链接的 JavaScriptCore / WebKit 是 LGPL-2,连同静态链接的其它库,许可以 Bun 上游的 LICENSE.md 为准 | `_bin/LICENSE.md`(Bun 上游 LICENSE.md 原样) |
+| `_py/` | CPython 3.11(python-build-standalone 项目的构建,版本 `3.11.18+20261201`,install_only_stripped),PSF License 2.0 及随附的第三方许可 | `_py/LICENSE.txt` |
+| `_site/` | 按 `workbench/requirements-linux.txt`(两端共用的清单)用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `WINDOWS-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |
+
+`_py/` 里随包的其它库文件(OpenSSL、libffi、SQLite、Tcl/Tk、zlib 的 `.dll` 与 MSVC 运行库)列在 `WINDOWS-RUNTIMES-NOTICES.md` 的表里,
+与 `RUNTIME_INFO.json` 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**。
+
+### 3.2 Linux 首装包额外随带的运行时
+
+上面「不进 `payload.zip`」说的是 Windows 的更新载荷。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;
+它们不进 Windows 的 `payload.zip`。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。
 
 | 条目 | 来源与许可 | 许可全文在包里的位置 |
 |---|---|---|

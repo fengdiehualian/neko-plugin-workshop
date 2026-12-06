@@ -1381,17 +1381,19 @@ async function ensureEngine() {
       // 「体积 ≥ 100MB」只对 Windows 的编译版成立。Linux 版不带引擎,用户自备的构建多大没有准数:
       // 非 Windows 只查文件在不在,体积这一关不卡
       if (process.platform === "win32" && st.size < 100 * 1024 * 1024) {
-        return { started: false, error: `引擎文件不完整(当前 ${Math.round(st.size / 1024 / 1024)}MB,应为 175MB)。请把整个压缩包解压到桌面等正式文件夹后再运行,不要在 zip 里直接双击运行` }
+        return { started: false, error: `引擎文件不完整(当前 ${Math.round(st.size / 1024 / 1024)}MB,应有 175MB 左右)。多半是工坊文件夹没有解压/安装完整,或引擎文件被杀毒软件截了一部分:请重新运行一次安装器;自备的引擎不到 100MB 时这一关也会拦,请换用完整的构建` }
       }
     } catch {
       return {
         started: false,
         error: process.platform === "win32"
-          // Windows:引擎随包(约 175MB),找不到多半是没解压完或被杀软删了
+          // Windows:安装包从来不带 OpenCode 引擎(默认用随包的 ZCode 底座),要用得自备;
+          // 早期完整包(v1.2.15 及以前)装过的机器上有,没了多半是没解压完或被杀软删了
           ? `找不到引擎程序 _engine\\opencode-cli.exe。常见原因:` +
-            `①直接在压缩包(zip)里双击运行了——压缩软件只临时释放了部分小文件。` +
-            `请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd;` +
-            `②杀毒软件误删了引擎程序——在杀软里恢复并添加信任,重新解压一次`
+            `①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe,` +
+            `放进工坊文件夹的 _engine\\ 目录(或在 wb-studio.config.json 的 engineExe 里填它的路径);` +
+            `②以前有、现在没了——多半是杀毒软件误删了引擎程序,在杀软里恢复并添加信任;` +
+            `③直接在压缩包(zip)里双击运行了——请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd`
           // 别的平台:Linux 版不带引擎(默认用随包的 ZCode 底座),要用得自备
           : `找不到引擎程序 _engine/opencode-cli。常见原因:` +
             `①Linux 版安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Linux 版 opencode-cli,` +
@@ -1451,7 +1453,8 @@ async function ensureEngine() {
       // spawn 失败(文件缺失/被杀软拦截)时记录,供 /api/health 与网页指引使用
       engineLastError = e.code === "ENOENT"
         ? (process.platform === "win32"
-          ? "引擎程序不存在:请把整个压缩包完整解压到正式文件夹后再运行(不要在 zip 里直接双击);若已解压,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
+          // Windows:安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座);早期完整包装过的机器上有,没了多半是被杀软删了
+          ? "引擎程序不存在 _engine\\opencode-cli.exe:安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它),要用请自备 Windows 版 opencode-cli.exe 放进 _engine\\ 目录;以前有、现在没了的话,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
           // Linux 版不带引擎;文件在却报「不存在」多半是架构不对或缺系统库,没有可执行权限则是另一种(EACCES,走下面那条)
           : "引擎程序不存在或跑不起来:Linux 版安装包不带 OpenCode 引擎,要用请自备 Linux 版 opencode-cli 放进 _engine/ 目录,并确认它有可执行权限(终端里执行 chmod +x _engine/opencode-cli)")
         : `引擎启动失败:${e.message}${process.platform === "win32" ? "" : "(文件在却起不来时,先确认它有可执行权限:chmod +x)"}`
@@ -1955,7 +1958,8 @@ async function sandboxStatus() {
 
 // ---------- 网页 ----------
 // 页面脚本里 HELP_DOC(顶栏 ❓ 的帮助卡片)有两句只在 Windows 上成立,写成了按服务端所在平台取值的三目:
-// 「试运行沙箱」里关于 venv 的那半句(Windows 包自带的 Python 没有 venv),和「排查指引」的第一句(双击 start.cmd 之后
+// 「试运行沙箱」里关于 venv 的那半句(v1.2.86 起 Windows 新安装的工坊自带的 Python 也能建 venv;更早的安装可能不能,
+// 所以 Windows 也以面板的探测为准,不说死),和「排查指引」的第一句(双击 start.cmd 之后
 // 窗口没出现,用记事本看日志、查杀毒软件)。Windows 取的是原句,拼回去和以前逐字节相同;别的平台换成在那边成立的说法。
 // 说明写在这里、不写在 HELP_DOC 旁边:HELP_DOC 整段都在下面这个模板字符串里,写在那里的注释会跟着发到页面上
 const PAGE = `<!doctype html>
@@ -3275,7 +3279,7 @@ const HELP_DOC=[
   ]},
   {t:'试运行沙箱',ls:[
     '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境里真的调用一次插件入口,看它跑不跑得通(用的是另一套端口和数据目录,和平时的 N.E.K.O 分开)。',
-    '第一次用要先准备沙箱:面板列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),逐条复制到工坊文件夹里的命令行里跑,准备好后点「🔄 刷新」。装依赖要联网;${process.platform === "win32" ? "工坊自带的 Python 没有 venv,这一步要完整版的 Python 或者 uv,装好后在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
+    '第一次用要先准备沙箱:面板列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),逐条复制到工坊文件夹里的命令行里跑,准备好后点「🔄 刷新」。装依赖要联网;${process.platform === "win32" ? "自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.86 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
     '「取源码」不带 --repo 是克隆模式,源码进沙箱文件夹(runtime\\\\sandbox),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录,这时工坊不会自动复制,要按面板给的 plugin-add 命令手动放,再从「沙箱里已有的插件」里选。',
     '跑完之后副本会留在沙箱里,不会自动撤掉:结果卡上写着副本在哪,并给了一条可复制的 plugin-rm 命令。试运行的产物(日志、导出)按 forge 的默认值保留 7 天。',
     '退出码 20 是 forge 的试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选确认后工坊才带着确认重跑;确认只对这一次有效,换了参数或改了插件代码要重新确认。',
@@ -4997,7 +5001,7 @@ function sbRenderActs(card,v){
     else if(a==='copy_sync_cmd'&&c.sync)sbBtn(acts,'📋 复制同步命令',function(){sbCopy(c.sync)},'ghost');
     if(b&&!sbRerunnable()){b.disabled=true;b.title='刷新页面后这次的参数没有保留:重新填好参数,点「开始试运行」'}
   });
-  if(v.id==='failed'&&v.exitCode===11&&!c.install)sbPut(acts,'span','sb-msg','当前的解释器没有 venv,命令行里也找不到 uv:「装依赖」的命令给了也跑不通,工坊自带的 Python 不行。');
+  if(v.id==='failed'&&v.exitCode===11&&!c.install)sbPut(acts,'span','sb-msg','当前的解释器没有 venv,命令行里也找不到 uv:「装依赖」的命令给了也跑不通。');
 }
 /** 做过 plugin-add 之后说清副本在哪(决定第 10 条:跑完不自动撤),并给一条可复制的 plugin-rm 整行命令。 */
 function sbCopyNote(card,v){
