@@ -136,17 +136,17 @@
 | `autocad_assistant_tool` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `better_txt_output` | Apache-2.0 | `src/LICENSE` | — |
 | `better_web_search` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `bili_viewer` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `bilibili_integration` | Apache-2.0 | `src/LICENSE` | — |
 | `bililearn_bridge` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
+| `bili_viewer` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `browser_skill` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `call_mom` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `card_master` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `catgirl_daily_planner` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `civ6_buddy` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `claude_code_adapter` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `code_sandbox` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `codex_adapter` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
+| `code_sandbox` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `course_schedule` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `coyote_control` | MIT | `src/LICENSE` | — |
 | `custom_music_list` | Apache-2.0 | `src/LICENSE` | — |
@@ -177,10 +177,10 @@
 | `minecraft_autonomous` | Apache-2.0 | `src/LICENSE` | — |
 | `minesweeper` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `mini_games` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `mo_realistic_adjutant` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `mock_stock_meow` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `moneta_fx` | MIT | `src/LICENSE` | — |
 | `mood_state` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
+| `mo_realistic_adjutant` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `neko_163mail` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `neko_ads` | Apache-2.0 | `src/LICENSE` | — |
 | `neko_arcade` | Apache-2.0 | `src/LICENSE` | — |
@@ -218,14 +218,14 @@
 | `neko_wows` | Apache-2.0 | `src/LICENSE` | — |
 | `openrails_copilot` | MIT | `src/LICENSE` | — |
 | `phone_workflows` | AGPL | `src/LICENSE` | — |
+| `plugin-forge` | MIT | `src/LICENSE` | — |
 | `plugin_database` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `plugin_knowledge_base` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `plugin_skill_manager` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `plugin-forge` | MIT | `src/LICENSE` | — |
 | `proactive_recommender` | Apache-2.0 | `src/LICENSE` | — |
 | `pvz_agent` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `qq_auto_reply` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `qqbot_bridge` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
+| `qq_auto_reply` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `quote_extract` | MIT | `src/LICENSE` | — |
 | `recall` | Apache-2.0 | `src/LICENSE` | — |
 | `screen_reader` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
@@ -255,8 +255,8 @@
 | `workbench_installer` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `writer_power_analysis` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `xiyin_pavilion` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
-| `yui_home` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 | `yuilock` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
+| `yui_home` | 未声明(仓库里没有可识别的 LICENSE) | 无 LICENSE 文件 | — |
 
 ## 3. 随包分发的运行时
 

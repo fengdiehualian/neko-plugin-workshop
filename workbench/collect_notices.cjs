@@ -18,6 +18,16 @@ const MACHINE = path.join(ROOT, "workbench", "notices.json")
 const CHECK = process.argv.includes("--check")
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch { return null } }
 
+// 目录列表不能直接用文件系统给的顺序:Windows 的 NTFS 按「转大写后逐码元」排,Linux 的 ext4 按目录里的散列顺序排,
+// 同一段 readdirSync 在两个平台上顺序不同,生成物就对不上已提交的(--check 进了 CI 之后在 ubuntu 上红过一次)。
+// 统一按 NTFS 的口径排序:已提交的两份生成物本来就是这个顺序,哪台机器重新生成结果都一样。
+const byNtfs = (a, b) => {
+  const ua = a.toUpperCase(), ub = b.toUpperCase()
+  if (ua !== ub) return ua < ub ? -1 : 1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+const listDir = (dir) => fs.readdirSync(dir).sort(byNtfs)
+
 // --check 的比较:渲染结果与已提交的文件逐字节比。只有两处例外,都是「不是内容的差异」——
 //   · 末行「生成于:YYYY-MM-DD」是运行当天的日期,比它的话隔天必红,--check 就没人看了;只差日期时单独说一句,不算漂移;
 //   · 已提交文件的 CRLF 先归一成 LF 再比:THIRD_PARTY_NOTICES.md 没钉 eol,Windows 上 core.autocrlf=true 的检出是 CRLF,
@@ -99,7 +109,7 @@ function findLicenseFile(base) {
     try {
       const dir = path.join(base, sub)
       if (!fs.existsSync(dir)) continue
-      for (const f of fs.readdirSync(dir)) {
+      for (const f of listDir(dir)) {
         if (/^licen[cs]e|^copying|^unlicense/i.test(f) && fs.statSync(path.join(dir, f)).isFile()) {
           return { file: (sub ? sub + "/" : "") + f, txt: (() => { try { return fs.readFileSync(path.join(dir, f), "utf8").slice(0, 8000) } catch { return "" } })() }
         }
@@ -108,7 +118,7 @@ function findLicenseFile(base) {
   }
   return null
 }
-const files = fs.readdirSync(CORPUS).filter((d) => fs.statSync(path.join(CORPUS, d)).isDirectory())
+const files = listDir(CORPUS).filter((d) => fs.statSync(path.join(CORPUS, d)).isDirectory())
 const rows = []
 for (const slug of files) {
   const base = path.join(CORPUS, slug)
@@ -202,7 +212,8 @@ lines.push("## 2. 逐目录明细")
 lines.push("")
 lines.push("| 目录 | 判定 | 依据 | plugin.toml 里写的 license |")
 lines.push("|---|---|---|---|")
-for (const r of rows.slice().sort((a, b) => a.slug.localeCompare(b.slug))) {
+// 排序不用 localeCompare:它跟着系统区域设置走(ZH 与 en 的 ICU 排序规则不同),两端生成物会不一致
+for (const r of rows.slice().sort((a, b) => byNtfs(a.slug, b.slug))) {
   lines.push("| `" + r.slug + "` | " + r.state + " | " + (r.licFile ? "`" + r.licFile + "`" : "无 LICENSE 文件") + " | " + (r.meta.licenseField || "—") + " |")
 }
 lines.push("")
@@ -348,11 +359,11 @@ lines.push("")
   const ME = path.join(SKILL, "market-examples")
   let meLines = []
   if (fs.existsSync(ME)) {
-    for (const slug of fs.readdirSync(ME).filter((d) => fs.statSync(path.join(ME, d)).isDirectory()).sort()) {
+    for (const slug of listDir(ME).filter((d) => fs.statSync(path.join(ME, d)).isDirectory())) {
       const src = path.join(ME, slug)
       const files = []
       const walk = (d, rel) => {
-        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => byNtfs(a.name, b.name))) {
           if (e.isDirectory()) { walk(path.join(d, e.name), rel ? rel + "/" + e.name : e.name); continue }
           files.push([rel ? rel + "/" + e.name : e.name, sha(path.join(d, e.name))])
         }

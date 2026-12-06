@@ -408,7 +408,7 @@ describe("第三方声明的生成器与手写段(issue #17/#29/#51)", () => {
   const GEN = join(ROOT, "workbench", "collect_notices.cjs")
 
   /** 跑一次 `collect_notices.cjs --check`,并让它在读「已提交的声明」时读到一份被动过手脚的版本(其余照常,不写盘)。 */
-  function genCheck(mode: "none" | "edit" | "date" | "crlf") {
+  function genCheck(mode: "none" | "edit" | "date" | "crlf" | "shuffle") {
     const dir = mkdtempSync(join(tmpdir(), "notices-check-"))
     try {
       const runner = join(dir, "runner.cjs")
@@ -424,6 +424,9 @@ describe("第三方声明的生成器与手写段(issue #17/#29/#51)", () => {
         "  if (mode === \"crlf\") return out.replace(/\\r\\n/g, \"\\n\").replace(/\\n/g, \"\\r\\n\")",
         "  return out",
         "}",
+        // shuffle:目录列表一律倒着给。Windows 的 NTFS 与 Linux 的 ext4 给的顺序本来就不同(CI 上红过一次),
+        // 生成器自己排好序之后,结果不能随文件系统的顺序变
+        "if (mode === \"shuffle\") { const rd = fs.readdirSync; fs.readdirSync = (p, o) => { const out = rd(p, o); return Array.isArray(out) ? out.slice().reverse() : out } }",
         "require(path.resolve(process.argv[4]))",
       ].join("\n") + "\n")
       // 有 NODE_BIN 就用 node(与发版机上跑生成器的是同一个运行时);没有就退回跑测试的这个
@@ -501,5 +504,11 @@ describe("第三方声明的生成器与手写段(issue #17/#29/#51)", () => {
     const crlf = genCheck("crlf")
     expect(crlf.status, crlf.stdout + crlf.stderr).toBe(0)
     expect(crlf.stdout).toContain("已提交文件的行尾按 LF 归一后比")
+  }, 60_000)
+  test("生成物不依赖文件系统的目录顺序:目录列表倒着给,仍与已提交的两个文件逐字节一致(Windows 与 Linux 的目录顺序不同)", () => {
+    const r = genCheck("shuffle")
+    expect(r.status, r.stdout + r.stderr).toBe(0)
+    expect(r.stdout).toContain("THIRD_PARTY_NOTICES.md:与生成器输出逐字节一致")
+    expect(r.stdout).toContain("workbench/notices.json:与生成器输出逐字节一致")
   }, 60_000)
 })

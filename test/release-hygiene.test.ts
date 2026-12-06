@@ -162,7 +162,7 @@ function resolvePython(): { path: string; why: string } {
     return checkPython(envPy)
   }
   for (const name of ["python3", "python"]) {
-    const found = onPath(name, ["-c", "import sys; print(sys.execPath)"])
+    const found = onPath(name, ["-c", "import sys; print(sys.executable)"])
     if (!found) continue
     const r = checkPython(found)
     if (r.path) return r
