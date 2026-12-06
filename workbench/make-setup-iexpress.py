@@ -44,6 +44,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 GH_REPO = "fengdiehualian/neko-plugin-workshop"
 GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+# 安装包对外的精确名:发布脚本的上传名、签名清单里的资产名、客户端挑资产认的都是它(issue #27)。
+# --out 不强制(本地试验包可以叫别的名字),但名字不是它时出完包要提醒一句,免得拿去发布才被拒。
+SETUP_NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 
 # install.cmd 的模板。@@…@@ 是构建时填进去的值(install_cmd);写盘时必须能编成 ASCII(中文 Windows 会把
 # 无 BOM 的 UTF-8 .ps1/.cmd 当 GBK 解析,所以这里一个非 ASCII 字符都不许有)。
@@ -199,7 +202,11 @@ def assert_fresh(zip_path):
         sys.exit("载荷里没有 BUILD_INFO.json——它不是 build_payload.py 出的包(或是旧版产物),拒绝打 exe")
     except Exception as e:
         sys.exit("读不到载荷里的 BUILD_INFO.json:%s" % e)
-    r = subprocess.run([resolve_git(), "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, encoding="latin1")
+    git = resolve_git()
+    if not git:
+        # 以前这里会拿 ["", "rev-parse", "HEAD"] 去起进程,留下一屏 FileNotFoundError 的 traceback(issue #27 同类:说清楚就行)
+        sys.exit("找不到 git(设 GIT_BIN 或把 git 加进 PATH),拿不到当前 HEAD,无法证明载荷是新的")
+    r = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, encoding="latin1")
     head = (r.stdout or "").strip()
     if not head:
         sys.exit("拿不到当前 HEAD(%s),无法证明载荷是新的" % (r.stderr or "").strip()[:120])
@@ -289,7 +296,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip", required=True, help="payload.zip(工作台文件,已排除 runtime/ workspace/)")
     ap.add_argument("--runtimes", required=True, help="NEKO-runtimes-win-x64.zip(新机器首装时安装器要下载的运行时包,先在这里复核并钉入 sha256)")
-    ap.add_argument("--out", required=True, help="输出 Setup.exe 路径")
+    ap.add_argument("--out", required=True,
+                    help="输出 Setup.exe 路径。文件名要用 N.E.K.O.PluginWorkshop-Setup.exe:上传名、签名清单里的资产名和"
+                         "客户端认的都是这个精确名,叫别的名字的包到发布那一步会被拒(本地试验包不受影响)")
     ap.add_argument("--keep", action="store_true", help="保留临时打包目录")
     a = ap.parse_args()
 
@@ -316,6 +325,11 @@ def main():
     print(f"OK {out}  {os.path.getsize(out):,} 字节")
     print("安装器首装时会下载:%s(%s 字节,sha256 %s…),下载地址:%s"
           % (source["name"], format(source["size"], ","), source["sha256"][:16], " , ".join(source["urls"])))
+    if os.path.basename(out) != SETUP_NAME:
+        # 只提醒不拦(本地试验包可以叫别的名字):发布链路的 publish_release.py / update_sign.cjs 只认上面这个精确名,
+        # 现在不说,到了发布那一步才被拒(issue #27)
+        print(f"注意:输出文件名是 {os.path.basename(out)},不是 {SETUP_NAME} —— 这样的包不能直接发布"
+              f"(上传名、签名清单里的资产名和客户端认的都是后者);要发布请用 --out build/{SETUP_NAME} 重新出包")
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)
 

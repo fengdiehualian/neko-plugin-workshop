@@ -1,11 +1,16 @@
-import { describe, expect, test } from "bun:test"
-import { readFileSync, readdirSync, statSync } from "node:fs"
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { UPDATE_TRUST } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #11 / #13:凭据与 TLS 的口径、以及「别把本机路径写死进脚本」。
 // 这类问题光改一次不算修完——下次有人顺手加个 `?access_token=` 或 `C:\Users\...` 就又回去了,
 // 所以把它钉成测试(扫描范围就是会被审阅/复跑的那几个目录)。
+// issue #27(签名清单闭环)的用例在文件后半:那部分要起真的 node / python 进程。
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8")
 
@@ -115,5 +120,579 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     const nodeUp = JSON.stringify(zb).match(/https:\/\/nodejs\.org\/dist\/[^"]+/g) || []
     expect(nodeUp.length, "登记里找不到 nodejs.org 地址").toBeGreaterThan(0)
     for (const u of nodeUp) expect(u, "node 来源必须带具体版本号: " + u).toMatch(/\/dist\/v\d+\.\d+\.\d+\//)
+  })
+})
+
+// ================================================================ issue #27:签名清单闭环
+// 发布链路的四个缺口(check_release_state 会崩、发布后不核签名清单、签名资产名可能对不上、文档不实)光改一次不算修完。
+// 这里拿真进程钉住:node 跑 workbench/update_sign.cjs,Python 以 -I 跑 check_release_state.py / publish_release.py 的真代码
+// (做法同 test/win-runtimes.test.ts:每条用例把一小段 Python 送给解释器,断言在 TS 这边做)。
+//   · 钥匙全是临时目录里现生成的测试钥匙:子进程的 NEKO_SIGN_DIR 一律指过去,发布机上那把真钥匙一个字节都不读;
+//   · 两端响应用临时目录里的文件冒充(file://),Python 那边的 opener 只挂了 FileHandler,不联网;凭据函数换成假的。
+const NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+const MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
+const SIGNER = join(ROOT, "workbench", "update_sign.cjs")
+const COMMIT = "0123456789abcdef0123456789abcdef01234567"
+const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex")
+const b64pub = (pem: string) => pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")
+
+// ---------------------------------------------------------------- 解释器:NODE_BIN → PATH 上的 node;WB_TEST_PYTHON → PATH 上的 python
+function onPath(cmd: string, args: string[]) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: 20000 })
+  return r.status === 0 ? String(r.stdout || "").trim() : ""
+}
+function resolveNode(): { path: string; why: string } {
+  const envNode = String(process.env.NODE_BIN || "").trim()
+  if (envNode) {
+    if (!existsSync(envNode)) return { path: "", why: `NODE_BIN 指的文件不在:${envNode}` }
+    const exePath = onPath(envNode, ["-p", "process.execPath"])
+    return exePath ? { path: exePath, why: "" } : { path: "", why: `NODE_BIN 指的 node 跑不了:${envNode}` }
+  }
+  const exePath = onPath("node", ["-p", "process.execPath"])
+  return exePath ? { path: exePath, why: "" } : { path: "", why: "没找到 node:NODE_BIN 没设,PATH 上也没有 node" }
+}
+function checkPython(py: string): { path: string; why: string } {
+  const r = spawnSync(py, ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 3)"], { encoding: "utf8", windowsHide: true })
+  return r.status === 0 ? { path: py, why: "" } : { path: "", why: `解释器 ${py} 跑不了,或者版本不到 3.8` }
+}
+function resolvePython(): { path: string; why: string } {
+  const envPy = String(process.env.WB_TEST_PYTHON || "").trim()
+  if (envPy) {
+    if (!existsSync(envPy)) return { path: "", why: `WB_TEST_PYTHON 指的文件不在:${envPy}` }
+    return checkPython(envPy)
+  }
+  for (const name of ["python3", "python"]) {
+    const found = onPath(name, ["-c", "import sys; print(sys.execPath)"])
+    if (!found) continue
+    const r = checkPython(found)
+    if (r.path) return r
+  }
+  return { path: "", why: "没找到 Python:WB_TEST_PYTHON 没设,PATH 上也没有 python3 / python" }
+}
+const NODE = resolveNode()
+const PY = resolvePython()
+const TOOLS = `要跑这段用例,先给它解释器:node(${NODE.why});Python(${PY.why})(设 NODE_BIN / WB_TEST_PYTHON,或把它们加进 PATH)`
+// 找不到解释器:用例直接判失败;只有同时设了 WB_TEST_ALLOW_SKIP=1 才跳过(跳过不算通过)
+const rt = (!NODE.path || !PY.path) && process.env.WB_TEST_ALLOW_SKIP === "1" ? test.skip : test
+const T = 90_000 // 每条用例要起几次 node / python 进程,默认的 5 秒不够
+
+const WORK27 = mkdtempSync(join(tmpdir(), "neko_rel27_"))
+afterAll(() => { try { rmSync(WORK27, { recursive: true, force: true }) } catch {} })
+
+type Keys = { a: string; b: string; pubA: string; pubB: string }
+let keys27: Keys | null = null
+/** 两把现生成的测试钥匙(临时目录)。私钥文件只让 update_sign.cjs 自己读,测试这边不读、不打印。 */
+function keys(): Keys {
+  if (!keys27) {
+    const make = (name: string) => {
+      const dir = join(WORK27, "keys-" + name)
+      mkdirSync(dir, { recursive: true })
+      const r = signer(dir, "keygen", [])
+      if (r.status !== 0) throw new Error("keygen 没跑成:" + (r.stderr || r.stdout))
+      return dir
+    }
+    const a = make("a")
+    const b = make("b")
+    keys27 = { a, b, pubA: join(a, "update-sign-ed25519.pub"), pubB: join(b, "update-sign-ed25519.pub") }
+  }
+  return keys27
+}
+/** 跑一份 update_sign.cjs(script 默认是仓库里那份)。钥匙目录一律是临时目录,不看 NEKO_SIGN_DIR 原本的值。 */
+function signer(signDir: string, cmd: string, args: string[], script = SIGNER) {
+  if (!NODE.path) throw new Error(TOOLS)
+  return spawnSync(NODE.path, [script, cmd, ...args], {
+    encoding: "utf8", windowsHide: true, timeout: 60000, maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, NEKO_SIGN_DIR: signDir },
+  })
+}
+/** 假安装包:文件名必须是精确名(sign 只认它)。 */
+function fakeSetup(dir: string, fill = 9): string {
+  mkdirSync(dir, { recursive: true })
+  const p = join(dir, NAME)
+  writeFileSync(p, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(3000, fill)]))
+  return p
+}
+/** 用测试钥匙签一份清单;签不出来就让用例失败并带上脚本的报错。--pub 让自验用测试公钥(默认的内置公钥是生产钥匙的)。 */
+function signOk(keyDir: string, pub: string, exe: string, out: string, o: { version?: string; extra?: string[]; cmd?: string } = {}): Buffer {
+  const cmd = o.cmd ?? "sign"
+  const r = signer(keyDir, cmd, ["--exe", exe, "--version", o.version ?? "v1.2.87", "--commit", COMMIT, "--out", out, "--pub", pub, ...(o.extra ?? [])])
+  if (r.status !== 0) throw new Error(`${cmd} 没跑成(退出码 ${r.status}):${r.stderr}${r.stdout}`)
+  return readFileSync(out)
+}
+const claims = (manifest: Buffer) =>
+  JSON.parse(Buffer.from(JSON.parse(manifest.toString("utf8")).payload, "base64").toString("utf8"))
+const notes = (sha: string) => "更新内容\n\n## 校验\n\n- SHA256:`" + sha.toUpperCase() + "`\n"
+
+type Asset = { name: string; browser_download_url: string; size?: number; digest?: string }
+type Scene = { dir: string; exe: string; exeSha: string; manifest: Buffer; gh: { tag_name: string; body: string; assets: Asset[] }; gt: { id: number; tag: string; body: string }; gtAtt: Asset[] }
+/**
+ * 一个「两端响应」场景:目录里放 gh.json(GitHub latest)、gt.json(码云 latest)、gt_att.json(码云的附件列表,latest 接口不内联),
+ * 资产与清单都按 file:// 指到目录里的文件。edit 可以改接口 JSON、换掉清单,做出各种坏情况。
+ */
+function scene(name: string, edit?: (s: Scene) => void): Scene {
+  const K = keys()
+  const dir = join(WORK27, "scene-" + name)
+  rmSync(dir, { recursive: true, force: true })
+  const exe = fakeSetup(dir)
+  const exeSha = sha256(readFileSync(exe))
+  const manifest = signOk(K.a, K.pubA, exe, join(dir, "manifest.json"))
+  const url = (p: string) => pathToFileURL(p).href
+  const s: Scene = {
+    dir, exe, exeSha, manifest,
+    gh: {
+      tag_name: "v1.2.87", body: notes(exeSha),
+      assets: [
+        { name: NAME, size: readFileSync(exe).length, digest: "sha256:" + exeSha, browser_download_url: url(exe) },
+        { name: MANIFEST_NAME, size: manifest.length, browser_download_url: url(join(dir, "manifest.json")) },
+      ],
+    },
+    gt: { id: 7, tag: "v1.2.87", body: notes(exeSha) },
+    gtAtt: [
+      { name: MANIFEST_NAME, browser_download_url: url(join(dir, "manifest.json")) },
+      { name: NAME, browser_download_url: url(exe) },
+    ],
+  }
+  if (edit) edit(s)
+  writeFileSync(join(dir, "gh.json"), JSON.stringify(s.gh))
+  writeFileSync(join(dir, "gt.json"), JSON.stringify(s.gt))
+  writeFileSync(join(dir, "gt_att.json"), JSON.stringify(s.gtAtt))
+  return s
+}
+/** 把场景里那份好清单的签名改坏,另存一份,返回它的 file:// 地址。 */
+function tamperedManifest(s: Scene, file: string): string {
+  const doc = JSON.parse(s.manifest.toString("utf8"))
+  const p = join(s.dir, file)
+  writeFileSync(p, JSON.stringify({ ...doc, sig: Buffer.alloc(64, 120).toString("base64") }, null, 2))
+  return pathToFileURL(p).href
+}
+
+const PY_ARGS = ["-I", "-B"] // -B 不写字节码:不在仓库的 workbench/__pycache__ 里留 .pyc
+const PY_ENV = () => ({ ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", NODE_BIN: NODE.path, NEKO_SIGN_DIR: keys().a })
+/** 从 python 的输出里取回它 print("##JSON##…") 的那个对象;没带回来就把 stderr 摊开报错。 */
+function emitted(r: { status: number | null; stdout?: string; stderr?: string }): any {
+  const line = String(r.stdout || "").split(/\r?\n/).filter((l) => l.startsWith("##JSON##")).pop()
+  if (!line) throw new Error(`Python 片段没跑成(退出码 ${r.status}):\n${String(r.stderr || "").slice(-2500)}\n${String(r.stdout || "").slice(-1500)}`)
+  return JSON.parse(line.slice("##JSON##".length))
+}
+
+// 跑的是 check_release_state.py 的真代码:只换掉三样东西 —— opener(只认 file://)、凭据函数、接口地址到场景文件的映射。
+// get / hash_url / fetch_bytes / check_manifest / verify_manifest 都是真的;清单是测试钥匙签的,所以验签公钥指到测试公钥
+// (PUB_FILE;正式核对留空 = 客户端内置公钥)。main() 若抛异常,原样再抛:traceback 留在 stderr,正是用例要查的东西。
+const CHECK_PRELUDE = String.raw`
+import sys, os, io, json, base64, contextlib, importlib.util, urllib.request
+ROOT_DIR, SCEN = sys.argv[1], sys.argv[2]
+FAKE = json.loads(base64.b64decode(sys.argv[3]).decode("utf-8"))
+sys.path.insert(0, os.path.join(ROOT_DIR, "workbench"))
+_spec = importlib.util.spec_from_file_location("crs", os.path.join(ROOT_DIR, "workbench", "check_release_state.py"))
+crs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(crs)
+_files = urllib.request.OpenerDirector()
+_files.add_handler(urllib.request.FileHandler())
+crs.OPENER = _files                              # 只认 file://:打不开任何网络地址
+crs.cred = lambda host: "fake-token"             # 不去真实的凭据库取东西
+crs.PUB_FILE = FAKE["pub"]                       # 测试公钥;正式核对留空 = 客户端内置公钥
+_real_get = crs.get
+def _fake_get(url, headers=None):
+    if "api.github.com" in url: name = "gh.json"
+    elif url.endswith("/releases/latest"): name = "gt.json"
+    elif "/attach_files" in url: name = "gt_att.json"
+    else: name = ""
+    p = os.path.join(SCEN, name)
+    if not name or not os.path.isfile(p):
+        return None, "请求失败:测试里没有这个地址 " + url[-40:]
+    return _real_get("file:" + urllib.request.pathname2url(p), headers)
+crs.get = _fake_get
+if FAKE["pre"]: exec(FAKE["pre"])                # 个别用例的额外替换,写在那条用例里
+sys.argv = ["check_release_state.py", "--expect", "v1.2.87"] + FAKE["argv"]
+_buf, _err = io.StringIO(), io.StringIO()
+_rc = None
+try:
+    with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_err):
+        try:
+            _rc = crs.main()
+        except SystemExit as e:
+            _rc = e.code
+finally:
+    print("##JSON##" + json.dumps({"rc": _rc, "out": _buf.getvalue(), "err": _err.getvalue()}, ensure_ascii=True))
+`
+function runCheck(s: Scene, fake: { argv: string[]; pub?: string; pre?: string }): { rc: number; out: string; err: string } {
+  if (!PY.path) throw new Error(TOOLS)
+  const r = spawnSync(PY.path, [...PY_ARGS, "-", ROOT, s.dir, Buffer.from(JSON.stringify({ argv: fake.argv, pub: fake.pub ?? keys().pubA, pre: fake.pre ?? "" })).toString("base64")], {
+    input: CHECK_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 180000,
+  })
+  const res = emitted(r)
+  return { rc: res.rc, out: String(res.out || ""), err: String(res.err || "") }
+}
+const count = (text: string, needle: string) => text.split(needle).length - 1
+
+describe("发布收尾核对 check_release_state.py(issue #27):签名清单进闭环", () => {
+  rt("码云附件非空但没有同名 exe:记「附件精确名」失败、退出码 1,不再抛 IndexError", () => {
+    // 065c75b 的版本在这个场景下直接 IndexError:清单传上去了、exe 没传,脚本崩在那条失败之后
+    const s = scene("gitee-no-exe", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== NAME) })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
+    expect(r.rc).toBe(1)
+    expect(r.out).toContain("✗ 附件精确名")
+    expect(r.out).toContain("结论: 有 1 项不一致")
+  }, T)
+  rt("一端没有清单:退出码 1,点明是哪一端、客户端按哪个精确名找;另一端照常通过", () => {
+    const s = scene("gitee-no-manifest", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== MANIFEST_NAME) })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    const [gh, gitee] = r.out.split("== Gitee ==")
+    expect(r.rc).toBe(1)
+    expect(gitee).toContain("✗ 清单精确名")
+    expect(gitee).toContain(MANIFEST_NAME)
+    expect(gh).toContain("✓ 清单验签")
+  }, T)
+  rt("清单名字相近但不对(传成了 Manifest.json):同样算缺,并把那个名字点出来", () => {
+    const s = scene("gitee-wrong-name", (x) => { x.gtAtt = x.gtAtt.map((a) => (a.name === MANIFEST_NAME ? { ...a, name: "Manifest.json" } : a)) })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.rc).toBe(1)
+    expect(r.out).toContain("✗ 清单精确名")
+    expect(r.out).toContain("名字相近但不是精确名的 ['Manifest.json']")
+  }, T)
+  rt("清单签名是坏的:退出码 1,点明哪一端验不过;另一端照常通过", () => {
+    const s = scene("gh-bad-sig", (x) => { x.gh.assets[1].browser_download_url = tamperedManifest(x, "manifest-gh.json") })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    const [gh, gitee] = r.out.split("== Gitee ==")
+    expect(r.rc).toBe(1)
+    expect(gh).toContain("✗ 清单验签")
+    expect(gh).toContain("验签失败")
+    expect(gitee).toContain("✓ 清单验签")
+  }, T)
+  rt("清单哈希与那一端的 exe 不等:退出码 1,写出清单值与实算值(签名是真的也不行)", () => {
+    const K = keys()
+    const s = scene("gt-other-exe", (x) => {
+      // 清单是给「另一份包」签的,渠道上放的那份却不是它(换包 / 传错文件)
+      const other = fakeSetup(join(x.dir, "other"), 1)
+      const m = join(x.dir, "manifest-gt.json")
+      signOk(K.a, K.pubA, other, m)
+      x.gtAtt[0].browser_download_url = pathToFileURL(m).href
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.rc).toBe(1)
+    expect(r.out).toContain("✗ 清单 SHA256")
+    expect(r.out).toMatch(/下回实算 ≠ /)
+    expect(count(r.out, "✓ 清单验签"), "签名本身是真的:两端的清单都该验得过").toBe(2)
+  }, T)
+  rt("给了本地 exe 就要等于本地的:线上一致、本地是另一份 → 两端各记一条,退出码 1", () => {
+    const s = scene("local-differs", (x) => { fakeSetup(join(x.dir, "local"), 1) })
+    const r = runCheck(s, { argv: ["--exe", join(s.dir, "local", NAME)] })
+    expect(r.rc).toBe(1)
+    expect(count(r.out, "✗ 清单 SHA256")).toBe(2)
+    expect(r.out).toMatch(/本地 exe ≠ /)
+  }, T)
+  rt("清单资产名 / 版本不是客户端认的那两个:退出码 1,各点一条", () => {
+    const K = keys()
+    const s = scene("claims", (x) => {
+      // 资产名:正式的 sign 不肯签别的名字,所以用演练通道造一份;版本:给 v1.2.86 签的旧清单拿来充数
+      const drill = join(x.dir, "manifest-gh.json")
+      signOk(K.a, K.pubA, x.exe, drill, { cmd: "drill-sign", extra: ["--asset", "Setup.exe"] })
+      x.gh.assets[1].browser_download_url = pathToFileURL(drill).href
+      const old = join(x.dir, "manifest-gt.json")
+      signOk(K.a, K.pubA, x.exe, old, { version: "v1.2.86" })
+      x.gtAtt[0].browser_download_url = pathToFileURL(old).href
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.rc).toBe(1)
+    expect(count(r.out, "✗ 清单资产名")).toBe(1)
+    expect(count(r.out, "✗ 清单版本")).toBe(1)
+  }, T)
+  rt("验签工具不可用(找不到 node):按「验不过」处理、退出码 1,不放行", () => {
+    const s = scene("no-node")
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: 'import release_tls\nrelease_tls.resolve_node = lambda: ""\n' })
+    expect(r.rc).toBe(1)
+    expect(count(r.out, "✗ 清单验签")).toBe(2)
+    expect(r.out).toContain("找不到 node")
+  }, T)
+  rt("一处可比的 exe 证据都没有(--no-asset、没本地 exe、码云接口不给摘要):明说「无从核对」并算失败", () => {
+    const s = scene("nothing-to-compare")
+    const r = runCheck(s, { argv: ["--no-asset"] })
+    const gitee = r.out.slice(r.out.indexOf("== Gitee =="))
+    expect(r.rc).toBe(1)
+    expect(gitee).toContain("✓ 清单验签")
+    expect(count(gitee, "无从核对")).toBe(2)
+  }, T)
+  rt("两端都对:退出码 0,每端「验签 / 资产名 / 版本 / SHA256 / 体积」各占一行", () => {
+    const s = scene("all-good")
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.out).not.toContain("✗")
+    expect(r.rc).toBe(0)
+    for (const tag of ["✓ 清单验签", "✓ 清单资产名", "✓ 清单版本", "✓ 清单 SHA256", "✓ 清单体积"]) expect(count(r.out, tag), tag).toBe(2)
+    expect(r.out).toContain("结论: 双端与本地一致")
+  }, T)
+  rt("码云的清单条目只给 url、没有 browser_download_url:也下得回来(与客户端找清单地址同一个取法)", () => {
+    const s = scene("gitee-url-only", (x) => {
+      x.gtAtt = x.gtAtt.map((a) => (a.name === MANIFEST_NAME ? ({ name: a.name, url: a.browser_download_url } as Asset) : a))
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.rc).toBe(0)
+    expect(count(r.out, "✓ 清单验签")).toBe(2)
+  }, T)
+})
+
+// publish_release.py 的 manifest_problems():上传前那道「清单说得对不对、客户端认不认」的闸。
+// 真的发布流程要走网络,这里只跑这个函数(它只读文件、起 node 验签)。
+const PUBLISH_PRELUDE = String.raw`
+import sys, os, json, base64, importlib.util
+ROOT_DIR, WORK = sys.argv[1], sys.argv[2]
+IN = json.loads(base64.b64decode(sys.argv[3]).decode("utf-8"))
+sys.path.insert(0, os.path.join(ROOT_DIR, "workbench"))
+_spec = importlib.util.spec_from_file_location("pubrel", os.path.join(ROOT_DIR, "workbench", "publish_release.py"))
+pr = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(pr)
+with open(IN["exe"], "rb") as f:
+    blob = f.read()
+with open(IN["drill_exe"], "rb") as f:
+    drill_blob = f.read()
+def problems(mpath, what, version="v1.2.87", pub=IN["pub"]):
+    return pr.manifest_problems(mpath, what, version, pub)
+print("##JSON##" + json.dumps({
+    "good": problems(IN["good"], blob),
+    "other_exe": problems(IN["good"], b"another package"),
+    "tampered": problems(IN["tampered"], blob),
+    "wrong_asset": problems(IN["drill"], drill_blob),
+    "wrong_version": problems(IN["good"], blob, "v1.2.88"),
+    "wrong_key": problems(IN["good"], blob, "v1.2.87", ""),
+    "unreadable": problems(os.path.join(WORK, "no-such-manifest.json"), blob),
+}, ensure_ascii=True))
+`
+
+describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", () => {
+  function runPublish(args: string[]) {
+    if (!PY.path) throw new Error(TOOLS)
+    // 真正的发布流程从这里往后要推 tag、建发行版。这些用例只测前几道断言,所以把 PATH 收成一个空目录、
+    // GIT_BIN 指到不存在的位置:就算哪天断言被人删了,脚本也只会停在「找不到 git」,碰不到仓库和网络。
+    const emptyPath = join(WORK27, "empty-path")
+    mkdirSync(emptyPath, { recursive: true })
+    return spawnSync(PY.path, ["-I", "-B", "-X", "utf8", join(ROOT, "workbench", "publish_release.py"), ...args], {
+      encoding: "utf8", windowsHide: true, timeout: 60000,
+      // -X utf8:只让这一次运行的输出是 UTF-8(脚本本身的输出编码不变,包装脚本看到的还是老样子)
+      env: { ...PY_ENV(), GIT_BIN: join(WORK27, "no-git-here"), PATH: emptyPath },
+    })
+  }
+  rt("--exe 的文件名不是精确名:退出码 2、说清楚原因、不带 Traceback", () => {
+    const dir = join(WORK27, "publish-wrong-name")
+    mkdirSync(dir, { recursive: true })
+    const exe = join(dir, "Setup.exe")
+    writeFileSync(exe, Buffer.alloc(64, 1))
+    const r = runPublish(["--exe", exe, "--notes", join(dir, "notes.md")])
+    expect(r.stderr).not.toContain("Traceback")
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain(NAME)
+    expect(r.stderr).toContain("Setup.exe")
+  }, T)
+  rt("--exe 名字对,但安装包读不到 / 更新说明读不到或不是 UTF-8:明确报错、退出码 2", () => {
+    const dir = join(WORK27, "publish-missing-input")
+    const exe = fakeSetup(dir)
+    // 0xD6D0 0xCEC4 是「中文」两个字的 GBK 编码:记事本默认存成「ANSI」就是这种文件
+    const gbkNotes = join(dir, "notes-gbk.md")
+    writeFileSync(gbkNotes, Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]))
+    for (const [args, why] of [
+      [["--exe", join(dir, "missing", NAME), "--notes", gbkNotes], "安装包读不到"],
+      [["--exe", exe, "--notes", join(dir, "nope.md")], "更新说明读不到"],
+      [["--exe", exe, "--notes", gbkNotes], "更新说明不是 UTF-8"],
+    ] as const) {
+      const r = runPublish([...args])
+      expect(r.stderr, why).not.toContain("Traceback")
+      expect(r.status, why + ":" + r.stderr).toBe(2)
+    }
+  }, T)
+  rt("manifest_problems():签对的清单没有问题;签错文件 / 被改过 / 资产名或版本不对 / 钥匙不对,逐条报出来", () => {
+    const K = keys()
+    const dir = join(WORK27, "publish-problems")
+    const exe = fakeSetup(dir)
+    const good = join(dir, "good.json")
+    const goodBytes = signOk(K.a, K.pubA, exe, good)
+    const tampered = join(dir, "tampered.json")
+    writeFileSync(tampered, JSON.stringify({ ...JSON.parse(goodBytes.toString("utf8")), sig: Buffer.alloc(64, 120).toString("base64") }))
+    const drillExe = join(dir, "Setup.exe")
+    writeFileSync(drillExe, Buffer.alloc(64, 1))
+    const drill = join(dir, "drill.json")
+    signOk(K.a, K.pubA, drillExe, drill, { cmd: "drill-sign", extra: ["--asset", "Setup.exe"] })
+    const r = spawnSync(PY.path, [...PY_ARGS, "-", ROOT, WORK27, Buffer.from(JSON.stringify({ exe, good, tampered, drill, drill_exe: drillExe, pub: K.pubA })).toString("base64")], {
+      input: PUBLISH_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 120000,
+    })
+    const got: Record<string, string[]> = emitted(r)
+    expect(got.good, "签对的清单却被挑出问题").toEqual([])
+    expect(got.other_exe.map((x) => x.split(" ")[0])).toEqual(["SHA256", "体积是"])
+    expect(got.tampered.join(" ")).toContain("验签不过")
+    expect(got.wrong_asset.join(" ")).toContain("资产名是 Setup.exe")
+    expect(got.wrong_version.join(" ")).toContain("版本是 v1.2.87,应为 v1.2.88")
+    // 不给测试公钥就是拿仓库里真正的客户端内置公钥验:测试钥匙签的清单必须过不了(发布机的钥匙与内置公钥不是一对时的情形)
+    expect(got.wrong_key.join(" ")).toContain("客户端内置公钥验签不过")
+    expect(got.unreadable.join(" ")).toContain("读不出来")
+  }, T)
+})
+
+/** 把 update_sign.cjs 原样拷进临时目录,旁边放一份只换了 pubkey 的 wb-agent-lib.mjs
+ *  (那一块里其余的注释与字段原样保留:脚本要能从真实形状里把 pubkey 读出来)。返回拷贝的路径。 */
+function trustTree(name: string, pubkeyB64: string): string {
+  const dir = join(WORK27, name)
+  mkdirSync(join(dir, "workbench"), { recursive: true })
+  copyFileSync(SIGNER, join(dir, "workbench", "update_sign.cjs"))
+  const lib = readFileSync(join(ROOT, "wb-agent-lib.mjs"), "utf8")
+  const block = lib.match(/\nexport const UPDATE_TRUST\s*=\s*\{[^}]*\}/)?.[0]
+  if (!block) throw new Error("wb-agent-lib.mjs 里找不到 UPDATE_TRUST 那一块")
+  const at = lib.indexOf(block)
+  const swapped = block.replace(/pubkey:\s*"[^"]+"/, `pubkey: "${pubkeyB64}"`)
+  expect(swapped, "内置公钥没换掉").not.toBe(block)
+  writeFileSync(join(dir, "wb-agent-lib.mjs"), lib.slice(0, at) + swapped + lib.slice(at + block.length))
+  return join(dir, "workbench", "update_sign.cjs")
+}
+
+describe("签名工具 update_sign.cjs(issue #27)", () => {
+  rt("sign:文件名不对 → 退出码 2、说清楚原因、不写清单", () => {
+    const K = keys()
+    const dir = join(WORK27, "sign-wrong-name")
+    mkdirSync(dir, { recursive: true })
+    const exe = join(dir, "Setup.exe")
+    writeFileSync(exe, Buffer.alloc(64, 1))
+    const out = join(dir, "manifest.json")
+    const r = signer(K.a, "sign", ["--exe", exe, "--version", "v1.2.87", "--commit", COMMIT, "--out", out, "--pub", K.pubA])
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("文件名不对")
+    expect(r.stderr).toContain(NAME)
+    expect(existsSync(out), "拒签了却还写出了清单").toBe(false)
+  }, T)
+  rt("sign:文件名对 → 清单里的 asset / size / sha256 就是这份文件的,退出码 0", () => {
+    const K = keys()
+    const dir = join(WORK27, "sign-ok")
+    const exe = fakeSetup(dir)
+    const m = claims(signOk(K.a, K.pubA, exe, join(dir, "manifest.json")))
+    const bytes = readFileSync(exe)
+    expect(m.asset).toBe(NAME)
+    expect(m.size).toBe(bytes.length)
+    expect(m.sha256).toBe(sha256(bytes).toUpperCase())
+  }, T)
+  rt("verify 默认用客户端内置公钥:本地 .pub 对得上也不算数,要 --pub 才用它", () => {
+    const K = keys()
+    const dir = join(WORK27, "verify-default")
+    const exe = fakeSetup(dir)
+    const m = join(dir, "manifest.json")
+    const bytes = signOk(K.a, K.pubA, exe, m)
+    // 仓库里的内置公钥是生产钥匙的,测试钥匙签的清单必须验不过 —— 哪怕钥匙目录里的 .pub 正是签它的那把
+    const d = signer(K.a, "verify", ["--manifest", m])
+    expect(d.status).not.toBe(0)
+    expect(d.stderr).toContain("客户端内置公钥")
+    expect(signer(K.a, "verify", ["--manifest", m, "--pub", K.pubA]).status).toBe(0)
+    // 清单被改过(换签名 / 换正文)、换一把公钥、不给 --manifest:都不过
+    const doc = JSON.parse(bytes.toString("utf8"))
+    const swapped = Buffer.from(JSON.stringify({ ...claims(bytes), sha256: "f".repeat(64) }), "utf8").toString("base64")
+    writeFileSync(join(dir, "bad-sig.json"), JSON.stringify({ ...doc, sig: Buffer.alloc(64, 120).toString("base64") }))
+    writeFileSync(join(dir, "bad-payload.json"), JSON.stringify({ ...doc, payload: swapped }))
+    for (const args of [
+      ["--manifest", join(dir, "bad-sig.json"), "--pub", K.pubA],
+      ["--manifest", join(dir, "bad-payload.json"), "--pub", K.pubA],
+      ["--manifest", m, "--pub", K.pubB],
+    ]) expect(signer(K.a, "verify", args).status, args.join(" ")).not.toBe(0)
+    expect(signer(K.a, "verify", []).status, "没给 --manifest").not.toBe(0)
+    expect(signer(K.a, "verify", ["--manifest", join(dir, "no-such.json")]).status, "清单文件不存在").not.toBe(0)
+  }, T)
+  rt("换过钥匙没改内置公钥(issue 的场景):sign 自验不过、不写清单;把内置公钥改过去才过", () => {
+    const K = keys()
+    const exe = fakeSetup(join(WORK27, "rotate"))
+    const args = (out: string) => ["--exe", exe, "--version", "v1.2.87", "--commit", COMMIT, "--out", out]
+    const treeOf = (name: string, pubPem: string) => trustTree(name, b64pub(readFileSync(pubPem, "utf8")))
+    // 内置公钥 = 钥匙 A:拿 A 签,不给 --pub 也自验通过;verify 不带 --pub 也过
+    const libA = treeOf("trust-a", K.pubA)
+    const outA = join(WORK27, "rotate", "manifest-a.json")
+    const a = signer(K.a, "sign", args(outA), libA)
+    expect(a.status, a.stderr).toBe(0)
+    expect(signer(K.a, "verify", ["--manifest", outA], libA).status).toBe(0)
+    // 换了钥匙(B),内置公钥还是 A:钥匙目录里的 .pub 与私钥明明成对,自验照样不过,清单不写出
+    const outB = join(WORK27, "rotate", "manifest-b.json")
+    const b = signer(K.b, "sign", args(outB), libA)
+    expect(b.status).toBe(2)
+    expect(b.stderr).toContain("客户端内置公钥")
+    expect(existsSync(outB)).toBe(false)
+    // 把内置公钥改成 B:B 的清单验得过、B 签得过;A 签的老清单验不过
+    const libB = treeOf("trust-b", K.pubB)
+    const mB = join(WORK27, "rotate", "manifest-b-pub.json")
+    signOk(K.b, K.pubB, exe, mB) // 先用 --pub B 自验,把 B 的清单造出来
+    expect(signer(K.b, "verify", ["--manifest", mB], libB).status).toBe(0)
+    expect(signer(K.a, "verify", ["--manifest", outA], libB).status).toBe(2)
+    expect(signer(K.b, "sign", args(join(WORK27, "rotate", "manifest-b.json")), libB).status).toBe(0)
+  }, T)
+  rt("drill-sign:演练素材可以写别的资产名(sign 自己没有这个口子),并提醒不能拿去发布", () => {
+    const K = keys()
+    const dir = join(WORK27, "drill")
+    mkdirSync(dir, { recursive: true })
+    const zip = join(dir, "fake.zip")
+    writeFileSync(zip, Buffer.alloc(64, 1))
+    const out = join(dir, "manifest.json")
+    const r = signer(K.a, "drill-sign", ["--asset", "fake.zip", "--exe", zip, "--version", "9.9.9", "--commit", COMMIT, "--out", out, "--pub", K.pubA])
+    expect(r.status, r.stderr).toBe(0)
+    expect(claims(readFileSync(out)).asset).toBe("fake.zip")
+    expect(r.stdout).toContain("不要拿去发布")
+    // 演练通道不放松正式的 sign:同一个假包走 sign 照样被拒
+    expect(signer(K.a, "sign", ["--exe", zip, "--version", "9.9.9", "--commit", COMMIT, "--out", join(dir, "no.json"), "--pub", K.pubA]).status).toBe(2)
+    expect(existsSync(join(dir, "no.json"))).toBe(false)
+  }, T)
+})
+
+describe("文档与口径(issue #27)", () => {
+  const signSrc = read("workbench/update_sign.cjs")
+  test("update_sign.cjs 不再把自己写成 update_sign.mjs,也不再声称私钥「权限仅当前用户」", () => {
+    expect(signSrc).not.toContain("update_sign.mjs")
+    expect(signSrc).not.toContain("权限仅当前用户")
+    expect(signSrc).not.toContain("UPDATE_TRUST_PUBKEY")
+    expect(signSrc).toContain("UPDATE_TRUST.pubkey")
+  })
+  test("验签公钥只有一个出处:不再抄一份内置公钥的字面量,verify 的默认钥匙也不是本地的 .pub", () => {
+    expect(signSrc).not.toContain(UPDATE_TRUST.pubkey)
+    expect(signSrc).toContain('path.join(__dirname, "..", "wb-agent-lib.mjs")')
+    expect(signSrc).toContain('verifyFile(arg("manifest"), arg("pub"))')
+    expect(signSrc).toContain("if (!drill && path.basename(exe) !== NAME)")
+  })
+  test("README 有「签名私钥泄露处置」,如实写:没有撤销机制、老客户端仍信旧钥匙、Windows 上靠 ACL", () => {
+    const md = read("README.md")
+    const start = md.indexOf("#### 签名私钥泄露处置")
+    expect(start, "README 里没有这一小节").toBeGreaterThan(0)
+    const end = md.indexOf("\n## ", start)
+    const section = md.slice(start, end < 0 ? undefined : end)
+    for (const s of ["keygen --force", "UPDATE_TRUST.pubkey", "没有轮换或撤销机制", "旧钥匙无法吊销",
+                     "不与别的凭据放在一起", "0o600", "ACL", "check_release_state.py"]) {
+      expect(section, "泄露处置里缺:" + s).toContain(s)
+    }
+    // 不夸大:没有的撤销机制不能写成有
+    expect(section).not.toMatch(/(支持|提供|内置)[^。\n]{0,12}(吊销|撤销)(列表|机制|功能)/)
+  })
+  test("清单资产名与安装包精确名:三个脚本说的和客户端是同一个", () => {
+    expect(UPDATE_TRUST.manifestAsset).toBe(MANIFEST_NAME)
+    for (const f of ["workbench/update_sign.cjs", "workbench/publish_release.py", "workbench/check_release_state.py"]) {
+      expect(read(f), f + " 里的清单资产名与客户端不一致").toContain(`"${MANIFEST_NAME}"`)
+      expect(read(f), f + " 里的安装包名与别处不一致").toContain(`"${NAME}"`)
+    }
+  })
+  test("check_release_state.py 不再对码云附件取 [0];两端都核清单", () => {
+    const src = read("workbench/check_release_state.py")
+    expect(src).not.toMatch(/== NAME\]\[0\]/)
+    expect(src).toContain('check_manifest("GitHub"')
+    expect(src).toContain('check_manifest("Gitee"')
+  })
+  test("publish_release.py:用法示例是精确名;文件名断言排在碰 git / 凭据 / 网络之前;签完先核对再上传", () => {
+    const src = read("workbench/publish_release.py")
+    expect(src).not.toContain("path\\to\\Setup.exe")
+    expect(src).toContain("--exe path\\to\\" + NAME)
+    expect(src, "对空的 git 输出取最后一行的写法会崩").not.toMatch(/splitlines\(\)\[-1\]/)
+    const body = src.slice(src.indexOf("a = ap.parse_args()"))
+    const at = (s: string) => {
+      const i = body.indexOf(s)
+      expect(i, "publish_release.py 里找不到:" + s).toBeGreaterThan(0)
+      return i
+    }
+    const gate = at("if got_name != NAME:")
+    for (const later of ["with open(a.exe", "cred(", "git_nocred(", "uploads.github.com"]) expect(gate, "文件名断言要排在 " + later + " 之前").toBeLessThan(at(later))
+    // 清单的核对(manifest_problems)必须排在清单上传之前
+    expect(at("bad = manifest_problems(mpath, blob, tag)")).toBeLessThan(at("releases/{rid}/assets?name={MANIFEST_NAME}"))
+  })
+  test("make-setup-iexpress.py 的 --out 帮助与出包提醒都点明精确名;verify-security.cjs 的演练走 drill-sign", () => {
+    const mk = read("workbench/make-setup-iexpress.py")
+    expect(mk).toMatch(/"--out", required=True,\s*help="输出 Setup\.exe 路径。文件名要用 N\.E\.K\.O\.PluginWorkshop-Setup\.exe/)
+    expect(mk).toContain("if os.path.basename(out) != SETUP_NAME:")
+    const drill = read("tools/verify-security.cjs")
+    expect(drill).toContain('"drill-sign", "--asset", DRILL_ASSET')
+    expect(drill, "演练拿假包走正式的 sign 会被文件名断言拒掉").not.toContain('[SIGNER, "sign"')
   })
 })

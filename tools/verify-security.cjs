@@ -102,9 +102,13 @@ function chk(name, ok, detail) {
 
   // ---------- 3) 更新包完整性 + 信任根 ----------
   // 清单素材:用发布机的私钥现场签(演练用,不进包)。定义要放在第一次调用之前。
+  // 走 drill-sign 而不是 sign(issue #27):sign 现在只肯给文件名正好是 N.E.K.O.PluginWorkshop-Setup.exe 的包签
+  // (上传名、清单里的资产名、客户端认的都是这个精确名),而演练的假包叫 fake.zip —— 客户端那关比的是
+  // 「清单里的资产名 == 渠道报的资产名」,两边都是 fake.zip 才对得上,所以这里显式按 --asset 写。
   const SIGNER = path.join(REPO_ROOT, "workbench", "update_sign.cjs")
+  const DRILL_ASSET = "fake.zip"
   function signManifest(exePath, version, outPath) {
-    const r = spawnSync(process.execPath, [SIGNER, "sign", "--exe", exePath, "--version", version, "--out", outPath],
+    const r = spawnSync(process.execPath, [SIGNER, "drill-sign", "--asset", DRILL_ASSET, "--exe", exePath, "--version", version, "--out", outPath],
       { encoding: "utf8" })
     if (r.status !== 0) throw new Error("签清单失败:" + String(r.stderr || r.stdout).slice(0, 200))
     return JSON.parse(fs.readFileSync(outPath, "utf8"))

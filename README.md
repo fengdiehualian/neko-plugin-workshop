@@ -114,6 +114,36 @@ IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报
 和用户双击一样不带参数运行,装到 `%LOCALAPPDATA%\Programs\NEKOWorkshop`。要指定安装位置只能在命令提示符里
 `N.E.K.O.PluginWorkshop-Setup.exe /C:"install.cmd D:\某个文件夹"`——2026-12-06 用同配置的测试包实测。)
 
+### 签名清单与私钥(发布链路)
+
+自更新的信任根是一张 ed25519 签名清单 `N.E.K.O.PluginWorkshop-Manifest.json`:`workbench/update_sign.cjs` 签,
+`workbench/publish_release.py` 随安装包一起传到两端;客户端用 `wb-agent-lib.mjs` 里内置的公钥(`UPDATE_TRUST.pubkey`)验签,
+验不过就拒绝自动安装。安装包的文件名必须是 `N.E.K.O.PluginWorkshop-Setup.exe`——上传名、清单里的资产名、客户端挑资产认的都是它,
+`publish_release.py` 和 `update_sign.cjs` 遇到别的名字直接拒绝、退出码 2。
+
+发布端自己的核对也都用这把内置公钥,不拿发布机本地的 `.pub` 自圆其说:`publish_release.py` 签完清单、上传之前,会核清单里的
+哈希、体积、资产名与手里的安装包一致,并用内置公钥验一遍签;发完再跑 `python -I workbench/check_release_state.py`(需要 node),
+它会把两端的资产下回来核:清单都在、都验得过签,清单里的哈希和体积等于那一端的安装包(有本地安装包时也等于本地的)。
+哪一条没过都单独列一行,并以退出码 1 结束。
+
+#### 签名私钥泄露处置
+
+私钥在发布机的 `%USERPROFILE%\.neko-workshop\update-sign-ed25519`,仓库里没有。怀疑它泄露时:
+
+1. `node workbench/update_sign.cjs keygen --force` 生成新钥匙;
+2. 把新公钥(`node workbench/update_sign.cjs pubkey` 的输出)填进 `wb-agent-lib.mjs` 的 `UPDATE_TRUST.pubkey`;
+3. 发一个带新公钥的版本:改完内置公钥再打包、发布。`update_sign.cjs sign` 和 `publish_release.py` 都会拿内置公钥验新签的清单,
+   内置公钥没改过去时清单签不出来、也发不出去;发完跑一遍 `python -I workbench/check_release_state.py`,确认两端的清单都验得过。
+
+**这之后仍然存在的风险,要说清楚**:客户端里只有一把公钥,清单上也没有 key id,**没有轮换或撤销机制**。
+在装上带新公钥的版本之前,老客户端仍然信任旧钥匙,旧钥匙无法吊销——拿到旧私钥的人照样能签出老客户端认可的清单,
+只要能往任何一个发布渠道塞进一个版本号更高的发行版,老客户端就会当它是真的。
+另外,带新公钥的那个版本是用新钥匙签的,老客户端验不过它的清单,会拒绝自动安装这一次更新:
+要在更新说明里写明请用户手动下载安装一次,之后的版本恢复自动更新。
+
+所以私钥只放在发布机上,不与别的凭据放在一起。脚本按 `0o600` 写私钥,但 Windows 上 `0o600` / `chmod` 只能切只读位,
+拦不住同一台机器上的别的用户,实际靠的是用户目录的 ACL。
+
 ## Linux 版
 
 Linux 版和 Windows 版是同一份代码、同一个版本号,发布页里的资产是 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`

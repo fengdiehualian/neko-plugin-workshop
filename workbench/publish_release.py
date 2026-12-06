@@ -1,7 +1,11 @@
 r"""通用发布脚本:推 tag → GitHub Release+资产 → Gitee 发行版+附件。
 
-用法: python publish_release.py --notes notes.md --exe path\to\Setup.exe
+用法: python publish_release.py --notes notes.md --exe path\to\N.E.K.O.PluginWorkshop-Setup.exe
 版本号取仓库 package.json;标题/说明中自动带上大小与 SHA256。
+--exe 的文件名必须是 N.E.K.O.PluginWorkshop-Setup.exe(issue #27):上传名、签名清单里的资产名和客户端认的都是这个精确名,
+名字不对直接退出码 2,不推 tag、不建发行版。
+签名清单签完后、上传前会核两件事(任何一件不过就不传清单、退出码非 0):清单里的 sha256 / 体积 / 资产名就是手里这份 exe 的;
+清单能用客户端内置公钥验签(发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签)。
 """
 import argparse
 import hashlib
@@ -32,10 +36,56 @@ def cred(host):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from release_tls import cred as _cred, git_nocred, make_context, resolve_git, resolve_node  # noqa: E402
 from release_tls import run_git as git_tls_run  # noqa: E402
+from release_tls import manifest_claims, verify_manifest  # noqa: E402
 
 _opener_ctx = make_context()
 op = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_opener_ctx))
+
+
+def last_line(text):
+    """一段输出里最后一行有字的内容,给「把 git 的结果截成一行」用;没有就返回空串。
+
+    以前是对输出直接 strip().splitlines() 再取最后一行:git 一声不吭、或只吐一个空行时列表是空的,
+    取最后一行抛 IndexError,整个发布脚本带着一屏 traceback 崩在半路(issue #27)。"""
+    lines = [x for x in str(text or "").splitlines() if x.strip()]
+    return lines[-1].strip() if lines else ""
+
+
+def refuse(code, text):
+    """前置检查不过:把话说清楚再退出,不留 traceback。"""
+    print(text, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def manifest_problems(mpath, blob, version, pub_file=""):
+    """签出来的清单能不能发(issue #27)。返回不过的条目,空列表 = 可以发。
+
+    以前签完只看上传的 HTTP 码:清单里写的是不是手里这份 exe、签它的钥匙客户端认不认,全链没有一处断言。
+    这里在上传前补两道:
+      · 内容:清单里的 sha256 / size 必须等于手里这份 exe 的实算值,asset 必须是 NAME,版本必须是这次的 tag
+        (客户端 wb-agent-lib.mjs verifyUpdateManifest 逐项都比这几样,任何一样对不上都按「清单不可信」拒装);
+      · 签名:再用客户端内置公钥独立验一遍 —— 发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签。
+    pub_file 只有单测(临时钥匙)才给;发布时留空,验的就是客户端内置的那把。"""
+    try:
+        with open(mpath, "rb") as f:
+            m = manifest_claims(f.read())
+    except Exception as e:
+        return ["清单读不出来或解不开:%s" % str(e)[:120]]
+    bad = []
+    if str(m.get("asset") or "") != NAME:
+        bad.append("资产名是 %s,应为 %s" % (m.get("asset"), NAME))
+    if str(m.get("version") or "") != str(version):
+        bad.append("版本是 %s,应为 %s" % (m.get("version"), version))
+    want = hashlib.sha256(blob).hexdigest().upper()
+    if str(m.get("sha256") or "").upper() != want:
+        bad.append("SHA256 是 %s,exe 实算是 %s" % (str(m.get("sha256"))[:16], want[:16]))
+    if m.get("size") != len(blob):
+        bad.append("体积是 %r,exe 实际 %d 字节" % (m.get("size"), len(blob)))
+    ok, said = verify_manifest(mpath, REPO_DIR, pub_file)
+    if not ok:
+        bad.append("%s验签不过:%s" % ("指定公钥 " + pub_file if pub_file else "客户端内置公钥", said))
+    return bad
 
 
 def call(url, data=None, method="GET", ctype="application/json", raw=None, headers=None, timeout=900):
@@ -68,12 +118,31 @@ def main():
                          "(脚本会自己去查,不信人说的话)。有 release 引用就一律拒绝")
     a = ap.parse_args()
 
+    # issue #27:上传名固定是 NAME,签名清单里的资产名也只能是它(update_sign.cjs 现在同样拒签别的名字),
+    # 客户端挑资产也按这个精确名 —— 文件名不对时清单与渠道对不上,所有客户端都会拒装,而脚本以前照样返回 0。
+    # 所以在读任何文件、碰 git 和网络之前先把它挡下来。
+    got_name = os.path.basename(a.exe)
+    if got_name != NAME:
+        refuse(2, "!! --exe 的文件名必须是 %s,现在是 %s\n"
+                  "   上传名、签名清单里的资产名和客户端认的都是这个精确名,别的名字发出去所有客户端都会拒装。\n"
+                  "   请用 make-setup-iexpress.py --out build\\%s 重新出包再发。" % (NAME, got_name, NAME))
+    try:
+        with open(a.exe, "rb") as f:
+            blob = f.read()
+    except OSError as e:
+        refuse(2, "!! 读不到安装包 %s:%s" % (a.exe, e))
+    try:
+        with open(a.notes, encoding="utf-8") as f:
+            notes = f.read().strip()
+    except OSError as e:
+        refuse(2, "!! 读不到更新说明 %s:%s" % (a.notes, e))
+    except UnicodeDecodeError:
+        refuse(2, "!! 更新说明 %s 不是 UTF-8 编码:用编辑器「另存为 → UTF-8」重存一份再发" % a.notes)
     ver = json.load(open(os.path.join(REPO_DIR, "package.json"), encoding="utf-8"))["version"]
     tag = f"v{ver}"
-    size = os.path.getsize(a.exe)
-    sha = hashlib.sha256(open(a.exe, "rb").read()).hexdigest().upper()
-    blob = open(a.exe, "rb").read()
-    notes = open(a.notes, encoding="utf-8").read().strip()
+    # 大小与哈希都从同一份字节里算:发布说明、上传的资产、后面核对清单,说的必须是同一份东西
+    size = len(blob)
+    sha = hashlib.sha256(blob).hexdigest().upper()
     body = notes + f"\n\n## 校验\n\n- 大小:{size:,} 字节\n- SHA256:`{sha}`\n"
     title = a.title or f"{tag} 安装包"
     print(f"发布 {tag}  {size:,} 字节  {sha}")
@@ -81,10 +150,17 @@ def main():
     # 1) tag —— issue #11:不再 `tag -f` + `push -f` 重写已发布的 tag。
     #    已装好的客户端按同名 tag 比对内容,tag 被挪动就等于「同一个版本号换了包」,
     #    排查时谁也说不清谁装的是哪一份。出问题时正确做法是换一个新版本号。
+    if not resolve_git():
+        # 以前会在 git_nocred 里抛 RuntimeError("git 不可用") 带一屏 traceback;原因 resolve_git 已经打印过了,这里只说结论
+        refuse(2, "!! 没有 git 就推不了 tag,发不了")
     local_sha = git_nocred(["rev-parse", tag], cwd=REPO_DIR).stdout.strip()
     if not local_sha:
-        git_nocred(["tag", tag], cwd=REPO_DIR)
+        made = git_nocred(["tag", tag], cwd=REPO_DIR)
         local_sha = git_nocred(["rev-parse", tag], cwd=REPO_DIR).stdout.strip()
+    if not local_sha:
+        # issue #27:tag 没打成时以前只打印一行「→ 」就接着往下走。push 必然失败,而两端照样去建 release ——
+        # GitHub 遇到不存在的 tag_name 会拿默认分支的 HEAD 替它建一个,发出去的包和 tag 指的提交就对不上了。
+        refuse(2, "!! 在本地打不出 tag %s:%s" % (tag, last_line(made.stderr) or last_line(made.stdout) or "git 没有输出"))
     print(f"  本仓库 {tag} → {local_sha[:7]}")
 
     def remote_tag_sha(remote):
@@ -133,14 +209,14 @@ def main():
             print(f"  ~ 核实两端均无 release 引用 {tag}(GitHub={gh_used} / Gitee={gt_used}),"
                   f"按 --allow-tag-move 挪动 {cur[:7]} → {local_sha[:7]}")
             r = git_tls_run(["push", "--force", remote, "refs/tags/" + tag], cwd=REPO_DIR, timeout=900)
-            print(f"  tag→{remote}(挪动):", (r.stderr or r.stdout).strip().splitlines()[-1][:90])
+            print(f"  tag→{remote}(挪动):", (last_line(r.stderr) or last_line(r.stdout) or "(git 没有输出)")[:90])
             continue
         if cur == local_sha:
             print(f"  tag→{remote}: 已在 {cur[:7]},无需重复推送")
             continue
         for i in range(4):
             r = git_tls_run(["push", remote, tag], cwd=REPO_DIR, timeout=900)
-            print(f"  tag→{remote}:", (r.stderr or r.stdout).strip().splitlines()[-1][:90])
+            print(f"  tag→{remote}:", (last_line(r.stderr) or last_line(r.stdout) or "(git 没有输出)")[:90])
             if r.returncode == 0:
                 break
             time.sleep(8)
@@ -251,6 +327,7 @@ def main():
     #    私钥只在这台发布机上(%USERPROFILE%\.neko-workshop\update-sign-ed25519),仓库里没有;
     #    客户端用内置公钥验签,验不过就不自动安装。清单没发出去 = 单渠道场景下用户只能手动装,
     #    所以这一步失败要显式报出来,不能悄悄跳过。
+    #    签完还要过 manifest_problems()(issue #27):内容对得上手里这份 exe、客户端内置公钥验得过,才上传。
     MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
 
     def do_manifest():
@@ -263,8 +340,16 @@ def main():
                            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=REPO_DIR)
         print("  签清单:", (r.stdout or "").strip().replace("\n", " | ")[:220] or (r.stderr or "").strip()[:200])
         if r.returncode != 0:
-            return "签清单失败:" + (r.stderr or r.stdout or "")[:180]
-        mblob = open(mpath, "rb").read()
+            return "签清单失败:" + " ".join((r.stderr or r.stdout or "").split())[:300]
+        if not os.path.isfile(mpath):
+            return "签清单退出码 0,却没有写出清单文件:" + mpath
+        # issue #27:签完不等于签对。上传前把清单内容与手里这份 exe 逐项对一遍,
+        # 再用客户端内置公钥独立验一遍签(不信 update_sign.cjs 单方面的退出码);任何一条不过都不传。
+        bad = manifest_problems(mpath, blob, tag)
+        if bad:
+            return "清单核对不过,没有上传:" + "; ".join(bad)
+        with open(mpath, "rb") as f:
+            mblob = f.read()
         errs = []
         # GitHub:作为 release 资产
         H = {"authorization": "token " + cred("github.com"), "user-agent": "neko", "accept": "application/vnd.github+json"}

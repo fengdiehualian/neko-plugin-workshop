@@ -13,7 +13,12 @@
     NEKO_INSECURE_GIT=1  →  git 侧 sslVerify=false
 
 `git_proxy_args()` 顺带把「不走失效代理」这件事集中在一处,别再各脚本自己拼一遍。
+
+发布后的签名清单核对(issue #27)也放在这里共用:manifest_claims() 取清单里被签的声明,
+verify_manifest() 用客户端内置公钥验签 —— publish_release.py 上传前、check_release_state.py 回读后各调一次。
 """
+import base64
+import json
 import os
 import shutil
 import ssl
@@ -180,6 +185,37 @@ def cred(host, cwd=None):
         if line.startswith("password="):
             return line.split("=", 1)[1].strip()
     return ""
+
+
+def manifest_claims(blob):
+    """从签名清单文件里取出被签的那份声明:{version, asset, size, sha256, publishedAt, sourceCommit}。
+
+    只解不验。验签不在这里做:ed25519 不在标准库里,唯一的实现是 workbench/update_sign.cjs verify
+    (与客户端 wb-agent-lib.mjs verifyUpdateManifest 同一套口径),Python 这边手抄一份只会多一处会对不上的地方。"""
+    doc = json.loads(blob.decode("utf-8"))
+    return json.loads(base64.b64decode(doc["payload"]).decode("utf-8"))
+
+
+def verify_manifest(mpath, repo_dir, pub_file=""):
+    """用**客户端内置公钥**验签一份清单文件(issue #27),返回 (是否通过, 一句说明)。
+
+    默认的验签钥匙是 wb-agent-lib.mjs 里的 UPDATE_TRUST.pubkey —— 客户端认的就是它,不是发布机本地的 .pub
+    (拿本地 .pub 自验,换过钥匙忘了改内置公钥时照样过,而清单发出去所有客户端都拒签)。
+    pub_file 只有单测(临时钥匙)和换钥匙演练才给;发布核对不要给。
+    找不到 node 也算不通过:验不了不等于没问题。"""
+    node = resolve_node()
+    if not node:
+        return False, "找不到 node,没法验签(设 NODE_BIN)"
+    cmd = [node, os.path.join(repo_dir, "workbench", "update_sign.cjs"), "verify", "--manifest", mpath]
+    if pub_file:
+        cmd += ["--pub", pub_file]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           cwd=repo_dir, timeout=120)
+    except Exception as e:
+        return False, "验签进程没跑完:%s" % str(e)[:120]
+    said = " ".join(((r.stderr or "") + " " + (r.stdout or "")).split())
+    return r.returncode == 0, said[:300] or ("退出码 %s,没有输出" % r.returncode)
 
 
 def curl_no_revoke():
