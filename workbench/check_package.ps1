@@ -27,10 +27,12 @@ $z = [System.IO.Compression.ZipFile]::OpenRead($payload)
 $names = @($z.Entries | ForEach-Object { $_.FullName })
 Write-Output ("payload.zip entries: " + $names.Count)
 
+# two license texts ride along in _zcode/ (node.exe is MIT, zcode.cjs is Apache-2.0), so they are required as well
 $must = @(
   "wb-studio.mjs", "wb-agent-lib.mjs", "package.json", "start.cmd",
   "BUILD_INFO.json",
   "_zcode/node.exe", "_zcode/zcode.cjs", "_zcode/provider/zcode-builtin.json",
+  "_zcode/LICENSE", "_zcode/LICENSE-APACHE-2.0.txt",
   "packs/neko-plugin/rules.json",
   "experts/neko-plugin-ops/.codebuddy-plugin/plugin.json"
 )
@@ -40,7 +42,7 @@ foreach ($m in $must) {
   if (-not $hit.Count) { $miss += $m }
 }
 if ($miss.Count) { Write-Output ("MISSING REQUIRED: " + ($miss -join ", ")); $FAIL = 1 }
-else { Write-Output "required entries present (incl _zcode)" }
+else { Write-Output "required entries present (incl _zcode and its two license texts)" }
 
 # 禁含条目:第三方语料、本机探针、以及本机配置都绝不能出现在安装包里
 # (wb-studio.config.json 一旦进包,覆盖安装就会把用户的端口/引擎口/模型/界面设定冲回开发机默认值)

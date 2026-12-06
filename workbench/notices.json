@@ -976,6 +976,24 @@
     "upstreamRepo": "",
     "source": "本仓库生成(工坊内置 provider 清单)"
    }
+  ],
+  "licenseTexts": [
+   {
+    "path": "_zcode/LICENSE",
+    "of": "node.exe",
+    "license": "MIT",
+    "size": 159872,
+    "sha256": "8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c",
+    "source": "https://nodejs.org/dist/v24.14.0/node-v24.14.0-win-x64.zip"
+   },
+   {
+    "path": "_zcode/LICENSE-APACHE-2.0.txt",
+    "of": "zcode.cjs",
+    "license": "Apache-2.0",
+    "size": 11358,
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+   }
   ]
  }
 }

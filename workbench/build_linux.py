@@ -239,8 +239,15 @@ def linux_required(payload_required):
         out.append(("_zcode/node" if path == "_zcode/node.exe" else path, minimum))
     if not any(p == "_zcode/node" for p, _ in out):
         raise BuildError("build_payload.py 的 REQUIRED 里找不到 _zcode/node.exe 这一条(改名了?linux_required 要跟着改)")
-    out += [("start.sh", START_SH_MIN), ("_bin/bun", BUN_MIN)] + [tuple(x) for x in LICENSE_FILES]
-    return out
+    out += [("start.sh", START_SH_MIN), ("_bin/bun", BUN_MIN)]
+    # 更新载荷的必查表里也有许可全文(_zcode/LICENSE 与 _zcode/LICENSE-APACHE-2.0.txt:Windows 载荷同样带,issue #17),
+    # 与 LICENSE_FILES 撞了路径。同一路径只留一条、下限取较大的那个——不然缺一件会报两遍一样的话,复核报告里也列两行。
+    # (两端的那两份不是同一串字节:Node 的 LICENSE 各平台发行包行尾不同,分别登记在 linux_bundle.json 与 zcode_bundle.json;
+    #  首装包这一侧认的是 linux_bundle.json 的登记,见 expected_hashes)
+    floors = dict(out)
+    lic_paths = {path for path, _minimum in LICENSE_FILES}
+    return [(p, m) for p, m in out if p not in lic_paths] \
+        + [(path, max(minimum, floors.get(path, 0))) for path, minimum in LICENSE_FILES]
 
 
 def linux_forbidden(payload_forbidden):

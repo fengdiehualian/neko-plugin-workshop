@@ -1,12 +1,13 @@
 {
-  "$comment": "随包 ZCode 底座的来源与完整性登记。build_payload.py 打包时逐项比对 size 与 sha256,对不上或缺登记就拒绝出包;`node workbench/collect_zcode.cjs --verify` 再向官方 SHASUMS256.txt 复核 zip 级哈希。",
+  "$comment": "随包 ZCode 底座的来源与完整性登记。build_payload.py 打包时逐项比对 size 与 sha256,对不上或缺登记就拒绝出包;`node workbench/collect_zcode.cjs --verify` 再向官方 SHASUMS256.txt 复核 zip 级哈希。files 里三件是随包的底座(node.exe、zcode.cjs、provider 清单),另两条(role: license)是随包带的两份许可全文:它们不从 _zcode 来源目录取,从仓库的 workbench/licenses/ 取(见各条的 file),出包时放进 _zcode/ 下与 path 同名的位置。",
   "nodeVersion": "v24.14.0",
   "agentVersion": "0.16.5",
-  "license": "Node.js: MIT(见 Node 官方 LICENSE 与随附第三方许可);zcode.cjs: Apache-2.0(上游 zai-org/ZCode,见其仓库 LICENSE);provider 清单: 本仓库生成",
+  "license": "Node.js: MIT(许可全文随包,见 _zcode/LICENSE);zcode.cjs: Apache-2.0(上游 zai-org/ZCode;许可全文随包,见 _zcode/LICENSE-APACHE-2.0.txt);provider 清单: 本仓库生成",
   "files": [
     {
       "path": "node.exe",
       "role": "runtime",
+      "license": "MIT",
       "upstream": "https://nodejs.org/dist/v24.14.0/",
       "hash_source": "https://nodejs.org/dist/v24.14.0/SHASUMS256.txt",
       "size": 91380224,
@@ -33,6 +34,33 @@
       "hash_source": "本仓库内生成后重新登记",
       "size": 105183,
       "sha256": "0e32ca6e3ec0b538252a5d68c3e621d78b25caf98d55435a0c3f4e5d3abd365b"
+    },
+    {
+      "path": "LICENSE",
+      "role": "license",
+      "license": "MIT",
+      "license_of": "node.exe",
+      "file": "workbench/licenses/node-LICENSE.txt",
+      "member": "node-v24.14.0-win-x64/LICENSE",
+      "upstream": "https://nodejs.org/dist/v24.14.0/node-v24.14.0-win-x64.zip",
+      "hash_source": "官方 node-v24.14.0-win-x64.zip 根目录的 LICENSE,解包后取字节算的(zip 本身的校验和见 node.exe 条目的 zip_sha256,--verify 向官方 SHASUMS256.txt 复核);本条 sha256 是解包后这个文件本身的哈希,build_payload 核它",
+      "size": 159872,
+      "sha256": "8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c",
+      "note": "node.exe 的许可全文:Node.js 的 MIT,连同内嵌的 OpenSSL、ICU、libuv、zlib 等第三方组件的声明。按官方 zip 里的字节原样入库(含 CRLF;.gitattributes 给 workbench/licenses/ 设了 -text,检出与提交都不转换行尾),出包时原样放进 _zcode/LICENSE,不改写、不转 LF。官方 Windows 包与安装实例的 _zcode/ 里没有它,所以随仓库带一份;2026-12-06 从官方 zip 取出并核对"
+    },
+    {
+      "path": "LICENSE-APACHE-2.0.txt",
+      "role": "license",
+      "license": "Apache-2.0",
+      "license_of": "zcode.cjs",
+      "file": "workbench/licenses/Apache-2.0.txt",
+      "upstream": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "upstreamRepo": "https://github.com/zai-org/ZCode",
+      "licenseSource": "https://github.com/zai-org/ZCode/blob/main/LICENSE",
+      "hash_source": "Apache 官方发布的许可全文(zcode.cjs 登记为 Apache-2.0,上游仓库的 LICENSE 见 licenseSource);与 linux_bundle.json 的 zcode.licenseFile 是仓库里同一个文件、同一组 size / sha256",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "note": "zcode.cjs 的许可全文:Apache-2.0 要求随分发附上许可全文,而 ZCode 官方 Windows 发行包里没有。随仓库带一份 Apache 官方的原文(Linux 首装包用的也是这一份),出包时核过哈希原样放进 _zcode/LICENSE-APACHE-2.0.txt"
     }
   ],
   "generatedAt": "2026-11-16"

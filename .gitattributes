@@ -46,6 +46,14 @@ workbench/requirements-linux.txt export-ignore
 # 而它们不在两个出包脚本的白名单里,Windows 载荷与 Linux 首装包都会拒出。
 workbench/licenses export-ignore
 workbench/licenses/** export-ignore
+# 许可全文按字节算,不做换行转换:zcode_bundle.json / win_bundle.json / linux_bundle.json 登记的是这串字节的 sha256,
+# 出包脚本核过才放进包。Node 官方 win-x64 zip 根目录的 LICENSE 本身就是 CRLF(159,872 字节),入库的就是这串字节;
+# Windows 上 core.autocrlf=true 会在提交时把 CRLF 转成 LF,`-text` 让检出与提交都原样,换机器检出哈希也对得上。
+# (目录本身与目录内容两行都写,写法同 market-examples 那一段。已有的克隆里 bun-LICENSE.md / Apache-2.0.txt
+#  若是按 CRLF 检出的,属性变了之后 `git status` 可能显示它们 modified —— 不是内容改动,按路径强制重检出即可;
+#  别把这两份的 CRLF 字节提交进去:它们的登记是 LF 字节的哈希)
+workbench/licenses/** -text
+workbench/licenses -text
 # Windows 首装运行时包(NEKO-runtimes-win-x64.zip)的组装脚本与来源登记:只在 Windows 的发版机上用,不随包。
 # 不排除的话它们会进 git archive 的导出,build_payload.py 按白名单拒出 Windows 载荷。
 # (运行时包本身不是 git 的产物:build_win_runtimes.py 现场组装,make-setup-iexpress.py 把它的 sha256 钉进安装器)

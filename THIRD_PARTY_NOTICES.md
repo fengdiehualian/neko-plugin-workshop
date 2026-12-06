@@ -2,11 +2,12 @@
 
 本文件由 `node workbench/collect_notices.cjs` 生成,记录仓库内**第三方来源**的许可情况。
 改内容后请重跑生成脚本,别手改数字——issue #8/#13 抱怨过「声明与事实不符」。
+要改说法就改生成器:本文件是整文件覆盖写的,手改的内容下一次重跑就没了。提交前跑 `node workbench/collect_notices.cjs --check`,它只比对不写盘,与生成器输出不一致就退 1。
 
 ## 0. 重要:市场语料已不进安装包
 
 自 v1.2.64 起,`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,
-**`git archive` 产出的安装载荷不再包含这份语料**(`tools/check_package.ps1` 会核对载荷里没有 `market-corpus`)。
+**`git archive` 产出的安装载荷不再包含这份语料**(`workbench/check_package.ps1` 会核对载荷里没有 `market-corpus`)。
 原因:这些是第三方插件源码,其中相当一部分没有可识别的许可声明(见下表),
 由我们打包再分发并不合适。语料保留在开发仓库里作为**本地学习材料**;
 需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。
@@ -259,13 +260,13 @@
 
 ## 3. 随包分发的运行时
 
-工坊安装包(`payload.zip`)除本仓库源码外,只额外携带 `workbench/zcode_bundle.json` 登记的三件:
+工坊安装包(`payload.zip`)除本仓库源码外,只额外携带 `workbench/zcode_bundle.json` 登记的三件,以及其中两件的许可全文:
 
-| 条目 | 作用 | 来源与许可 |
-|---|---|---|
-| `_zcode/node.exe` | 跑 ZCode 底座的 Node 运行时 | Node.js 官方发行版二进制,MIT 及随附第三方许可;版本见 zcode_bundle.json 的 nodeVersion |
-| `_zcode/zcode.cjs` | ZCode CLI 主体 | **Apache-2.0**(上游 https://github.com/zai-org/ZCode,见其仓库 LICENSE);版本 0.16.5;随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 |
-| `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 |
+| 条目 | 作用 | 来源与许可 | 许可全文在包里的位置 |
+|---|---|---|---|
+| `_zcode/node.exe` | 跑 ZCode 底座的 Node 运行时 | Node.js 官方发行版二进制(版本 `v24.14.0`,取自 https://nodejs.org/dist/v24.14.0/),MIT 及随附第三方许可 | `_zcode/LICENSE`(官方 win-x64 发行包根目录的 LICENSE `node-v24.14.0-win-x64/LICENSE`,原样,取自 https://nodejs.org/dist/v24.14.0/node-v24.14.0-win-x64.zip) |
+| `_zcode/zcode.cjs` | ZCode CLI 主体 | **Apache-2.0**(上游 https://github.com/zai-org/ZCode,见其仓库 LICENSE);版本 0.16.5;随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 | `_zcode/LICENSE-APACHE-2.0.txt`(Apache-2.0 许可全文,Apache 官方原文,取自 https://www.apache.org/licenses/LICENSE-2.0.txt) |
+| `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 | —(本仓库自己的文件) |
 
 `_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,
 check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.87 之前官方安装包只能给老用户升级,新机器装完启动不了**。
@@ -298,8 +299,10 @@ v1.2.87 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在�
 | `_py/` | CPython 3.11(python-build-standalone 项目的构建,版本 `3.11.18+20261201`),PSF License 2.0 及随附的第三方许可 | `_py/lib/python3.11/LICENSE.txt` |
 | `_site/` | 按 `workbench/requirements-linux.txt` 用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `LINUX-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |
 
-`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`),
-Linux 包里另带 zcode.cjs 的许可全文:`_zcode/LICENSE-APACHE-2.0.txt`。Linux 首装包**不带 `_engine`**。
+`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`)。
+两份许可全文两端都带、放在同名位置:`_zcode/LICENSE` 两端不是同一串字节(各取自本平台官方发行包根目录,哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`);
+`_zcode/LICENSE-APACHE-2.0.txt` 两端是同一串字节(仓库里的 `workbench/licenses/Apache-2.0.txt`)。
+Linux 首装包**不带 `_engine`**。
 
 ## 4. 仓库里的第三方文本与副本(逐条实测)
 
@@ -332,6 +335,17 @@ Linux 包里另带 zcode.cjs 的许可全文:`_zcode/LICENSE-APACHE-2.0.txt`。L
 - 分发口径:**不随包分发**。正文不在仓库里,`market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含这份源码,
   但 `make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里已有拉取的正文,先删除 `market-corpus/reuse_before_build` 再打包,或改用 `build_payload.py`。
   引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明。
+- 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。
+
+### `plugin-forge`(插件制造专家团,`HorizonCloudy/plugin-forge`)
+
+- 上游:`HorizonCloudy/plugin-forge`,**MIT**(依据本机语料的 `src/LICENSE`,每次生成时现读;版权人 `云朵 (HorizonCloudy)`)。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件。
+- **正文在开发仓库里,不进安装包**:上游 `main` 上的完整提交 `4bdf1ce1ac4b28854a40f6e3304236c02139a382`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `7f33b33229dbe0f10d9d2e3f29843628ff01fbc96a1c48f173ea0d6d77787ef4`;树哈希 `computedHash` `7679b1304ffbff7a76091cb1aff187c7811414e40b6bd7e012bf2c96dbabebcc`;共 83 个文件,落盘在 `market-corpus/plugin-forge/src`。
+- **为什么锁提交、不锁标签**(issue #51):工坊的试运行面板要调 forge 的 `sandbox.py run` 子命令,它在 `v2.9.0` 标签之后才加进 `main`,标签指向的提交里还没有。所以 `ref` 如实写 `main`、不写成标签;上游发了含 `run` 的标签就切回标签。
+- 拉取与核对:`node workbench/pull_forge.cjs`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `plugin-forge` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。
+- 分发口径:**不随安装包分发**。语料在开发仓库里(git 跟踪),但 `market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含它,
+  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里带着 `market-corpus`,
+  先删掉再打包,或改用 `build_payload.py`。引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明(连同其 `NOTICE`)。
 - 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。
 
 ### `experts/neko-plugin-ops/`(专家团文本)
@@ -399,4 +413,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-12-05
+生成于:2026-12-06

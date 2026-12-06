@@ -1,19 +1,65 @@
-// 清点 market-corpus 里第三方源码的真实许可证,生成 THIRD_PARTY_NOTICES.md(issue #13/#8)
+// 清点 market-corpus 里第三方源码的真实许可证,生成 THIRD_PARTY_NOTICES.md 与机器可读副本 workbench/notices.json(issue #13/#8)
 // 关键:不写「都是 MIT」这种没核对过的话——#8 就是嫌许可声明与事实不符。
+//
+// 用法:node workbench/collect_notices.cjs            # 覆盖写上面两个文件
+//       node workbench/collect_notices.cjs --check   # 只比对、不写盘:与已提交的文件不一致就退 1,并指出差异从第几行开始
+//
+// 这个脚本是整文件覆盖写,不留手写段。所以声明里的每句话都要在这里有对应的代码:手改进
+// THIRD_PARTY_NOTICES.md 的内容,下一次重跑就没了(v1.2.87 的运行时包说明与「3.1 Windows 首装的运行时包」
+// 那一节此前就只存在于已提交的文件里,生成器里没有对应代码,重跑会被冲掉——issue #17/#29)。
+// 版本号、提交号、文件名这类数据从登记文件读,不在这里抄第二份。
 const fs = require("fs")
 const path = require("path")
 
 const ROOT = path.resolve(__dirname, "..")
 const CORPUS = path.join(ROOT, "market-corpus")
 const OUT = path.join(ROOT, "THIRD_PARTY_NOTICES.md")
+const MACHINE = path.join(ROOT, "workbench", "notices.json")
+const CHECK = process.argv.includes("--check")
+const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch { return null } }
+
+// --check 的比较:渲染结果与已提交的文件逐字节比。只有两处例外,都是「不是内容的差异」——
+//   · 末行「生成于:YYYY-MM-DD」是运行当天的日期,比它的话隔天必红,--check 就没人看了;只差日期时单独说一句,不算漂移;
+//   · 已提交文件的 CRLF 先归一成 LF 再比:THIRD_PARTY_NOTICES.md 没钉 eol,Windows 上 core.autocrlf=true 的检出是 CRLF,
+//     不归一的话 --check 只在 Linux 上能过(生成器自己写出去的永远是 LF;归一发生时会打出来)。
+const DATE_LINE = /^生成于:\d{4}-\d{2}-\d{2}$/
+const maskDate = (s) => s.split("\n").map((l) => (DATE_LINE.test(l) ? "生成于:#" : l)).join("\n")
+function firstDiff(have, want) {
+  const a = maskDate(have).split("\n"), b = maskDate(want).split("\n")
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (a[i] !== b[i]) return { line: i + 1, have: a[i] === undefined ? "(没有这一行)" : a[i], want: b[i] === undefined ? "(没有这一行)" : b[i] }
+  }
+  return null
+}
+/** 已提交的 file 与生成器现在的输出 want 比对;打印结论,返回是否一致。 */
+function checkOne(file, want, shown) {
+  let have = null
+  try { have = fs.readFileSync(file, "utf8") } catch {}
+  if (have === null) { console.log("✗ " + shown + ":还没有这个文件(先不带 --check 跑一次,再提交)"); return false }
+  if (Buffer.from(have, "utf8").equals(Buffer.from(want, "utf8"))) { console.log("✓ " + shown + ":与生成器输出逐字节一致"); return true }
+  const lf = have.replace(/\r\n/g, "\n")
+  const had = (lf.split("\n").find((l) => DATE_LINE.test(l)) || "").slice(4)
+  const now = (want.split("\n").find((l) => DATE_LINE.test(l)) || "").slice(4)
+  if (maskDate(lf) === maskDate(want)) {
+    console.log("✓ " + shown + ":与生成器输出一致" + (have === lf ? "" : "(已提交文件的行尾按 LF 归一后比)")
+      + (had === now ? "" : "(只有末行「生成于」的日期不同:已提交 " + had + ",今天 " + now + ",不计入)"))
+    return true
+  }
+  const d = firstDiff(lf, want)
+  console.log("✗ " + shown + ":与生成器输出不一致,差异从第 " + d.line + " 行开始\n    已提交:" + d.have + "\n    生成器:" + d.want)
+  return false
+}
 
 // _zcode 三件的许可/版本/来源以 workbench/zcode_bundle.json 登记为准(issue #17:
 // 声明里要写得出 zcode.cjs 的许可名/版本/来源,不能再只说「随官方发行」;
 // 登记读不到时如实写「见登记文件」,不在这里编)
-const zbBundle = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(ROOT, "workbench", "zcode_bundle.json"), "utf8")) } catch { return null }
-})()
-const zbAgent = zbBundle && Array.isArray(zbBundle.files) ? zbBundle.files.find((f) => f && f.path === "zcode.cjs") : null
+const zbBundle = readJson(path.join(ROOT, "workbench", "zcode_bundle.json"))
+const zbFiles = zbBundle && Array.isArray(zbBundle.files) ? zbBundle.files : []
+const zbAgent = zbFiles.find((f) => f && f.path === "zcode.cjs") || null
+const zbNode = zbFiles.find((f) => f && f.path === "node.exe") || null
+// 随包两份许可全文的登记(role: license),license_of 指明它是哪一件的
+const zbLicense = (of) => zbFiles.find((f) => f && f.role === "license" && f.license_of === of) || null
+const nodeLic = zbLicense("node.exe"), agentLic = zbLicense("zcode.cjs")
 const zcodeAgent = {
   version: zbBundle && zbBundle.agentVersion ? String(zbBundle.agentVersion) : "",
   license: zbAgent && zbAgent.license ? String(zbAgent.license) : "",
@@ -108,11 +154,12 @@ lines.push("# 第三方内容许可声明(THIRD_PARTY_NOTICES)")
 lines.push("")
 lines.push("本文件由 `node workbench/collect_notices.cjs` 生成,记录仓库内**第三方来源**的许可情况。")
 lines.push("改内容后请重跑生成脚本,别手改数字——issue #8/#13 抱怨过「声明与事实不符」。")
+lines.push("要改说法就改生成器:本文件是整文件覆盖写的,手改的内容下一次重跑就没了。提交前跑 `node workbench/collect_notices.cjs --check`,它只比对不写盘,与生成器输出不一致就退 1。")
 lines.push("")
 lines.push("## 0. 重要:市场语料已不进安装包")
 lines.push("")
 lines.push("自 v1.2.64 起,`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,")
-lines.push("**`git archive` 产出的安装载荷不再包含这份语料**(`tools/check_package.ps1` 会核对载荷里没有 `market-corpus`)。")
+lines.push("**`git archive` 产出的安装载荷不再包含这份语料**(`workbench/check_package.ps1` 会核对载荷里没有 `market-corpus`)。")
 lines.push("原因:这些是第三方插件源码,其中相当一部分没有可识别的许可声明(见下表),")
 lines.push("由我们打包再分发并不合适。语料保留在开发仓库里作为**本地学习材料**;")
 lines.push("需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。")
@@ -161,20 +208,73 @@ for (const r of rows.slice().sort((a, b) => a.slug.localeCompare(b.slug))) {
 lines.push("")
 lines.push("## 3. 随包分发的运行时")
 lines.push("")
-lines.push("工坊安装包(`payload.zip`)除本仓库源码外,只额外携带 `workbench/zcode_bundle.json` 登记的三件:")
+lines.push("工坊安装包(`payload.zip`)除本仓库源码外,只额外携带 `workbench/zcode_bundle.json` 登记的三件,以及其中两件的许可全文:")
 lines.push("")
-lines.push("| 条目 | 作用 | 来源与许可 |")
-lines.push("|---|---|---|")
-lines.push("| `_zcode/node.exe` | 跑 ZCode 底座的 Node 运行时 | Node.js 官方发行版二进制," + (tally["MIT"] ? "MIT 及随附第三方许可" : "MIT(见 Node.js 项目 LICENSE)") + ";版本见 zcode_bundle.json 的 nodeVersion |")
+lines.push("| 条目 | 作用 | 来源与许可 | 许可全文在包里的位置 |")
+lines.push("|---|---|---|---|")
+// Node 的版本号与来源地址读登记。以前这里写「版本见 zcode_bundle.json 的 nodeVersion」,可那个文件是 export-ignore 的,
+// 装好的包里根本查不到(issue #17);许可名也从登记读,不再拿语料表里「有没有 MIT 目录」来决定措辞
+const nodeVersion = zbBundle && zbBundle.nodeVersion ? String(zbBundle.nodeVersion) : ""
+const nodeUpstream = zbNode && zbNode.upstream ? String(zbNode.upstream) : ""
+const nodeLicense = zbNode && zbNode.license ? String(zbNode.license) : "MIT"
+const licCell = (rec, what) => rec && rec.path
+  ? "`_zcode/" + rec.path + "`(" + what + (rec.upstream ? ",取自 " + rec.upstream : "") + ")"
+  : "(未登记:先补 workbench/zcode_bundle.json 里 role: license 的条目)"
+lines.push("| `_zcode/node.exe` | 跑 ZCode 底座的 Node 运行时 | Node.js 官方发行版二进制"
+  + (nodeVersion ? "(版本 `" + nodeVersion + "`" + (nodeUpstream ? ",取自 " + nodeUpstream : "") + ")" : "(版本与来源见 workbench/zcode_bundle.json)")
+  + "," + nodeLicense + " 及随附第三方许可 | "
+  + licCell(nodeLic, "官方 win-x64 发行包根目录的 LICENSE" + (nodeLic && nodeLic.member ? " `" + nodeLic.member + "`" : "") + ",原样") + " |")
 lines.push("| `_zcode/zcode.cjs` | ZCode CLI 主体 | "
   + (zcodeAgent.license ? "**" + zcodeAgent.license + "**(上游 " + (zcodeAgent.repo || "ZCode 官方") + ",见其仓库 LICENSE)" : "许可未登记(先补 workbench/zcode_bundle.json,别在这里编)")
   + (zcodeAgent.version ? ";版本 " + zcodeAgent.version : ";版本见登记文件")
-  + ";随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 |")
-lines.push("| `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 |")
+  + ";随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 | "
+  + licCell(agentLic, (agentLic && agentLic.license ? agentLic.license : zcodeAgent.license || "其") + " 许可全文,Apache 官方原文") + " |")
+lines.push("| `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 | —(本仓库自己的文件) |")
 lines.push("")
-lines.push("`_engine`(OpenCode 编译版)、`_bin`、`_py`、`_site` 自 v1.2.26 起**从不进安装包**;因此**本安装包仅支持覆盖升级**——")
-lines.push("首次安装请使用完整便携包。包内 `start.cmd` 是启动入口,引擎缺失时会明确报错停住")
-lines.push("(issue #30 拍板:start.cmd 留包、依赖目录不进包,check_package 必查与 NOTICES 两条口径就此对齐)。")
+// 下面两段(v1.2.87 起的运行时包、3.1 Windows 首装的运行时包)此前只手写在已提交的 THIRD_PARTY_NOTICES.md 里,
+// 这里的对应代码还是「仅支持覆盖升级 / 首次安装请使用完整便携包」的旧说法,重跑就把手写的冲掉了(issue #17/#29)。
+// 文字照手写的搬进来;包名、版本、文件名从登记读,不抄第二份。v1.2.87 / v1.2.26 是历史版本号,写在这里是对的。
+// Windows 首装运行时包的登记:版本、构建变体、许可全文在包里的位置都以它为准
+const wbBundle = readJson(path.join(ROOT, "workbench", "win_bundle.json"))
+const wbByPath = (p) => wbBundle && Array.isArray(wbBundle.files) ? (wbBundle.files.find((f) => f && f.path === p) || null) : null
+const wbBun = wbByPath("_bin/bun.exe"), wbPy = wbByPath("_py/")
+const wbBunLic = wbBun && wbBun.license ? wbBun.license : null, wbPyLic = wbPy && wbPy.license ? wbPy.license : null
+// 包名是 v1.2.87 那次发布定下的历史事实:登记读不到时也还是这个名字(win_bundle.json 的 nameRule 写明它不许改)
+const wbName = wbBundle && wbBundle.bundle && wbBundle.bundle.name ? String(wbBundle.bundle.name) : "NEKO-runtimes-win-x64.zip"
+// 留痕文件(RUNTIME_INFO.json)的名字定在组装脚本里,登记文件没有记:从源码读那一行常量
+const wrSrc = (() => { try { return fs.readFileSync(path.join(ROOT, "workbench", "build_win_runtimes.py"), "utf8") } catch { return "" } })()
+const wrInfoName = (/^INFO_NAME = "([^"]+)"/m.exec(wrSrc) || [])[1] || ""
+lines.push("`_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,")
+lines.push("check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.87 之前官方安装包只能给老用户升级,新机器装完启动不了**。")
+lines.push("v1.2.87 起这三样另成一个运行时包 `" + wbName + "`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,")
+lines.push("核过钉在安装器里的 SHA256 再解进安装目录;已有的安装不动它原有的运行时。包内 `start.cmd` 是启动入口,只要求随包的 bun、node 与主程序在,不再要求引擎。")
+lines.push("")
+lines.push("### 3.1 Windows 首装的运行时包 `" + wbName + "`")
+lines.push("")
+lines.push("由 `workbench/build_win_runtimes.py` 在 Windows 上组装;下载地址、版本与 sha256 都登记在 `workbench/win_bundle.json`,工坊不修改它们的内容,只随包放置。")
+lines.push("(不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件。)")
+lines.push("")
+lines.push("| 条目 | 来源与许可 | 许可全文在包里的位置 |")
+lines.push("|---|---|---|")
+const verOf = (rec) => rec && rec.version ? "`" + String(rec.version) + "`" : "(版本见登记文件)"
+// 登记读不到时不拿写死的旧值顶上:如实说「见登记的哪个字段」
+const tick = (s, fallback) => (s ? "`" + s + "`" : fallback)
+// Python 构建变体的名字(install_only_stripped)写在登记 variant 字段的开头;CPython 的主版本号取版本串的前两段
+const wbPyVariant = wbPy && wbPy.variant ? (/^[a-z0-9_]+/.exec(String(wbPy.variant)) || [""])[0] : ""
+const wbPyMajor = wbPy && wbPy.version ? String(wbPy.version).split(/[.+]/).slice(0, 2).join(".") : ""
+const wbReq = tick(wbBundle && wbBundle.site && wbBundle.site.requirements, "workbench/win_bundle.json 的 site.requirements 所指的清单")
+const wbNotices = tick(wbBundle && wbBundle.notices && wbBundle.notices.path, "workbench/win_bundle.json 的 notices.path 所指的文件")
+const wbInfo = tick(wrInfoName, "workbench/build_win_runtimes.py 的 INFO_NAME 常量所指的文件")
+lines.push("| `" + (wbBun ? wbBun.path : "_bin/bun.exe") + "` | Bun 官方发行版二进制(版本 " + verOf(wbBun)
+  + (wbBun && wbBun.flavor ? "," + String(wbBun.flavor) + " 构建" : "") + ")。Bun 本身是 MIT;它静态链接的 JavaScriptCore / WebKit 是 LGPL-2,连同静态链接的其它库,许可以 Bun 上游的 LICENSE.md 为准 | "
+  + tick(wbBunLic && wbBunLic.path, "(Bun 的许可全文在包里的位置见登记的 license.path)") + "(Bun 上游 LICENSE.md 原样) |")
+lines.push("| `" + (wbPy ? wbPy.path : "_py/") + "` | CPython " + (wbPyMajor || "3.11") + "(python-build-standalone 项目的构建,版本 " + verOf(wbPy)
+  + (wbPyVariant ? "," + wbPyVariant : "") + "),PSF License 2.0 及随附的第三方许可 | "
+  + tick(wbPyLic && wbPyLic.path, "(CPython 的许可全文在包里的位置见登记的 license.path)") + " |")
+lines.push("| `_site/` | 按 " + wbReq + "(两端共用的清单)用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 " + wbNotices + "(索引与 `_site` 许可表,构建时生成) |")
+lines.push("")
+lines.push("`_py/` 里随包的其它库文件(OpenSSL、libffi、SQLite、Tcl/Tk、zlib 的 `.dll` 与 MSVC 运行库)列在 " + wbNotices + " 的表里,")
+lines.push("与 " + wbInfo + " 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**。")
 lines.push("")
 // Linux 首装包是另一回事:为了「解压即用」,它把 bun / node / Python 运行时和 _site 也打了进去。
 // 上面「从不进安装包」说的是 Windows 的安装包,这里不分开声明的话,声明就与事实不符(#8/#13 的老问题)。
@@ -190,11 +290,10 @@ const lbBun = lbVersion("_bin/bun")
 const lbNode = lbVersion("_zcode/node")
 const lbPython = lbVersion("_py/")
 const lbNodeSame = Boolean(lbNode && zbBundle && zbBundle.nodeVersion && lbNode === String(zbBundle.nodeVersion))
-lines.push("### 3.1 Linux 首装包额外随带的运行时")
+lines.push("### 3.2 Linux 首装包额外随带的运行时")
 lines.push("")
-lines.push("上面「从不进安装包」说的是 Windows 的安装包(`payload.zip`)。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`"
-  + "(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;")
-lines.push("它们仍然不进 Windows 安装包。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。")
+lines.push("上面「不进 `payload.zip`」说的是 Windows 的更新载荷。Linux 首装包 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`(由 `workbench/build_linux.py` 在 Linux 上组装)为了让用户解压后直接能用,**另外随包携带**下表的运行时;")
+lines.push("它们不进 Windows 的 `payload.zip`。下载地址、版本与 sha256 都登记在 `workbench/linux_bundle.json`;工坊不修改它们的内容,只随包放置。")
 lines.push("")
 lines.push("| 条目 | 来源与许可 | 许可全文在包里的位置 |")
 lines.push("|---|---|---|")
@@ -205,8 +304,17 @@ lines.push("| `_zcode/node` | Node.js 官方 linux-x64 发行版" + (lbNode ? "(
 lines.push("| `_py/` | CPython 3.11(python-build-standalone 项目的构建" + (lbPython ? ",版本 `" + lbPython + "`" : "") + "),PSF License 2.0 及随附的第三方许可 | `_py/lib/python3.11/LICENSE.txt` |")
 lines.push("| `_site/` | 按 `workbench/requirements-linux.txt` 用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `LINUX-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |")
 lines.push("")
-lines.push("`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`),")
-lines.push("Linux 包里另带 zcode.cjs 的许可全文:`_zcode/LICENSE-APACHE-2.0.txt`。Linux 首装包**不带 `_engine`**。")
+// 两份许可全文两端都带、放在同名位置(issue #17 把 Windows 这一侧补齐了)。是不是同一串字节,对着两份登记比了再说:
+// Node 的 LICENSE 各平台发行包行尾不同(Windows 包是 CRLF),不能想当然写成「同一份」
+const lbNodeLic = lbBundle && Array.isArray(lbBundle.files) ? ((lbBundle.files.find((x) => x && x.path === "_zcode/node") || {}).license || null) : null
+const lbApache = lbBundle && lbBundle.zcode && lbBundle.zcode.licenseFile ? lbBundle.zcode.licenseFile : null
+const sameBytes = (a, b) => Boolean(a && b && a.sha256 && a.sha256 === b.sha256 && a.size === b.size)
+lines.push("`_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`)。")
+lines.push("两份许可全文两端都带、放在同名位置:`_zcode/LICENSE` "
+  + (sameBytes(lbNodeLic, nodeLic) ? "两端是同一串字节" : "两端不是同一串字节(各取自本平台官方发行包根目录,哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`)") + ";")
+lines.push("`_zcode/LICENSE-APACHE-2.0.txt` "
+  + (sameBytes(lbApache, agentLic) ? "两端是同一串字节(仓库里的 `" + (lbApache.file || agentLic.file) + "`)" : "两端不是同一串字节(哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`)") + "。")
+lines.push("Linux 首装包**不带 `_engine`**。")
 lines.push("")
 let vendored = null
 lines.push("## 4. 仓库里的第三方文本与副本(逐条实测)")
@@ -286,6 +394,45 @@ lines.push("")
       lines.push("")
     }
   }
+  // (a3) plugin-forge:照 rbb 那一段的写法,钉版信息读 forge-pin.json(issue #51:声明里要写得出完整提交号,
+  // 与「为什么锁提交、不锁标签」)。此前这里只有第 2 节通用表里的一行,提交号在声明里零命中。
+  // 与 rbb 有一处必须如实区分:rbb 的正文根本不在仓库里;forge 的语料在开发仓库里(git 跟踪),只是不进安装包。
+  // 许可与版权人从本机语料的 src/LICENSE 现读(读不到就如实说没读到),不凭记忆写。
+  let forge = null
+  try { forge = JSON.parse(fs.readFileSync(path.join(SKILL, "forge-pin.json"), "utf8")) } catch {}
+  if (forge && forge.source) {
+    const forgeRow = rows.find((r) => r.slug === forge.slug)
+    const forgeDir = path.join(CORPUS, String(forge.slug || ""))
+    const forgeLic = (() => { try { return fs.readFileSync(path.join(forgeDir, "src", "LICENSE"), "utf8") } catch { return "" } })()
+    // 版权人取 LICENSE 里的版权行,去掉「Copyright (c) 年份」
+    const forgeOwner = (/^Copyright\s*(?:\(c\))?\s*\d{4}\s*(.+?)\s*$/im.exec(forgeLic) || [])[1] || ""
+    const forgeHasNotice = (() => { try { return fs.statSync(path.join(forgeDir, "src", "NOTICE")).isFile() } catch { return false } })()
+    const forgeRef = String(forge.ref || ""), forgeCommit = String(forge.commit || ""), forgeVersion = String(forge.version || "")
+    // 现状:ref 写的是分支名 main。改钉成标签或提交号之后,「为什么锁提交、不锁标签」那一条就不成立了,要跟着改这段文字
+    const onBranch = forgeRef === "main"
+    lines.push("### `" + forge.slug + "`(插件制造专家团,`" + forge.source + "`)")
+    lines.push("")
+    lines.push("- 上游:`" + forge.source + "`,**" + (forgeRow && forgeRow.license ? forgeRow.license : "许可判定见第 2 节") + "**"
+      + (forgeLic
+        ? "(依据本机语料的 `src/LICENSE`,每次生成时现读" + (forgeOwner ? ";版权人 `" + forgeOwner + "`" : "") + ")"
+          + (forgeHasNotice ? "。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件" : "")
+        : "(本机没有这份语料,`src/LICENSE` 没读到;判定见第 2 节)") + "。")
+    lines.push("- **正文在开发仓库里,不进安装包**:上游 `" + forgeRef + "` 上的完整提交 `" + forgeCommit + "`(版本 `" + forgeVersion
+      + "`,照上游的 `" + String(forge.version_source || "?") + "`);`archive_sha256` `" + String(forge.archive_sha256 || "?")
+      + "`;树哈希 `computedHash` `" + String(forge.computedHash || "?") + "`;共 " + String(forge.files || "?") + " 个文件,落盘在 `"
+      + String(forge.corpus_root || "?") + "`。")
+    lines.push(onBranch
+      ? "- **为什么锁提交、不锁标签**(issue #51):工坊的试运行面板要调 forge 的 `sandbox.py run` 子命令,它在 `v" + forgeVersion
+        + "` 标签之后才加进 `" + forgeRef + "`,标签指向的提交里还没有。所以 `ref` 如实写 `" + forgeRef + "`、不写成标签;上游发了含 `run` 的标签就切回标签。"
+      : "- 钉的是 `" + forgeRef + "` 上的这个提交(`ref` 不是分支名,没有「锁提交、不锁标签」这回事)。")
+    lines.push("- 拉取与核对:`" + String(forge.pull || "node workbench/pull_forge.cjs") + "`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `"
+      + forge.slug + "` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。")
+    lines.push("- 分发口径:**不随安装包分发**。语料在开发仓库里(git 跟踪),但 `market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含它,")
+    lines.push("  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里带着 `market-corpus`,")
+    lines.push("  先删掉再打包,或改用 `build_payload.py`。引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明(连同其 `NOTICE`)。")
+    lines.push("- 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。")
+    lines.push("")
+  }
   // (b) experts/neko-plugin-ops:README 自陈吸收自两个 MIT agent 集
   const EX = path.join(ROOT, "experts/neko-plugin-ops")
   if (fs.existsSync(EX)) {
@@ -354,23 +501,37 @@ if (copyrightLine) {
 lines.push("```")
 lines.push("")
 lines.push("生成于:" + new Date().toISOString().slice(0, 10))
-fs.writeFileSync(OUT, lines.join("\n") + "\n", "utf8")
+const text = lines.join("\n") + "\n"
 
 // 明细表也存一份机器可读版,给测试用;_zcode 随包三件的许可/版本/来源一并镜像进来
-// (来源同为 zcode_bundle.json,声明文档与机器可读副本不会各说各话)
+// (来源同为 zcode_bundle.json,声明文档与机器可读副本不会各说各话)。
+// 随包的两份许可全文另记在 licenseTexts(issue #17):上面「许可全文在包里的位置」那一列读的就是这几条登记
 const zcodeSection = zbBundle && Array.isArray(zbBundle.files)
   ? {
       nodeVersion: zbBundle.nodeVersion || "",
       agentVersion: zbBundle.agentVersion || "",
-      files: zbBundle.files.map((f) => ({
+      files: zbBundle.files.filter((f) => !(f && f.role === "license")).map((f) => ({
         path: f.path, license: f.license || (f.role === "runtime" ? "MIT" : f.role === "provider" ? "本仓库 MIT" : ""),
         upstreamRepo: f.upstreamRepo || (f.role === "runtime" ? f.upstream : ""),
         source: f.upstream || "",
       })),
+      licenseTexts: zbBundle.files.filter((f) => f && f.role === "license").map((f) => ({
+        path: "_zcode/" + f.path, of: f.license_of || "", license: f.license || "",
+        size: f.size || 0, sha256: f.sha256 || "", source: f.upstream || "",
+      })),
     }
   : null
-fs.writeFileSync(path.join(ROOT, "workbench", "notices.json"), JSON.stringify({ total: rows.length, tally, unknown, rows: rows.map((r) => ({ slug: r.slug, license: r.license, file: r.licFile, field: r.meta.licenseField || "" })), vendored, zcode: zcodeSection }, null, 1) + "\n", "utf8")
+const machine = JSON.stringify({ total: rows.length, tally, unknown, rows: rows.map((r) => ({ slug: r.slug, license: r.license, file: r.licFile, field: r.meta.licenseField || "" })), vendored, zcode: zcodeSection }, null, 1) + "\n"
 console.log("目录总数:" + rows.length)
 console.log("许可分布:" + JSON.stringify(tally))
 console.log("未声明清单(前 20):" + unknown.slice(0, 20).join(", "))
+if (CHECK) {
+  // 只比对、不写盘:声明文档与机器可读副本都要对得上(只比文档的话,副本停在旧版也能过)
+  const ok = [checkOne(OUT, text, "THIRD_PARTY_NOTICES.md"), checkOne(MACHINE, machine, "workbench/notices.json")].every(Boolean)
+  console.log(ok ? "--check 通过:两个文件都与生成器输出一致"
+    : "--check 没过:重跑 node workbench/collect_notices.cjs 后提交(要改说法就改生成器,别手改生成物)")
+  process.exit(ok ? 0 : 1)
+}
+fs.writeFileSync(OUT, text, "utf8")
+fs.writeFileSync(MACHINE, machine, "utf8")
 console.log("已写 " + OUT + " 与 workbench/notices.json")

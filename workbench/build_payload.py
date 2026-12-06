@@ -5,6 +5,10 @@ provider/zcode-builtin.json)**,发出去的包小 30 多 MB、ZCode 底座直接
 所以这里把「源码 + _zcode」写成一条命令,并在收尾**强制核对 _zcode 三项齐全、体积合理**,
 少了就当场报错,绝不让缺件的安装包出厂。
 
+随包还带两份许可全文(issue #17):node.exe 是 MIT、zcode.cjs 是 Apache-2.0,两种许可都要求随分发附上许可全文,
+而官方 Windows 包与安装实例的 _zcode/ 里都没有。它们随仓库带一份(workbench/licenses/),出包时对着
+workbench/zcode_bundle.json 的登记核过 size 与 sha256,写进 _zcode/LICENSE 与 _zcode/LICENSE-APACHE-2.0.txt。
+
 用法:
     python workbench/build_payload.py [--tag v1.2.63] [--out build/payload.zip]
                                       [--zcode "<带 _zcode 的目录>"]
@@ -44,7 +48,17 @@ FORBIDDEN = ["market-corpus/", "tools/probes/",
 # 冲回开发机默认值(隔离实例被改成真实例的 5099/4096 就是当场证据)。工作室读不到该文件会走 defaultConfig,
 # 所以「包里不带」才是对的:首启默认值,用户改过的东西随升级保留。
 NOT_PACKAGED = ["wb-studio.config.json"]
-# 载荷里必须出现的条目:底座三件 + 工坊入口
+# _zcode 三件(相对 _zcode/ 的路径):从 --zcode 指的目录(默认是本机安装实例)取
+ZCODE_FILES = ("node.exe", "zcode.cjs", "provider/zcode-builtin.json")
+# 随包的两份许可全文(issue #17):(包内相对 _zcode/ 的路径, 仓库里的文件)。
+# 官方 Windows 包与安装实例的 _zcode/ 里都没有,所以随仓库带一份;workbench/licenses/ 整目录 export-ignore(不进源码归档),
+# 出包时在这里对着 zcode_bundle.json 的登记核过 size 与 sha256 再写进 _zcode/(写法同 build_win_runtimes.py 带上 Bun 的 LICENSE)。
+# Node 那份按官方 zip 的字节原样入库(含 CRLF):.gitattributes 给 workbench/licenses/ 设了 -text,换机器检出行尾也不会被转换。
+ZCODE_LICENSES = (
+    ("LICENSE", "workbench/licenses/node-LICENSE.txt"),               # Node.js 官方 win-x64 zip 根目录的 LICENSE
+    ("LICENSE-APACHE-2.0.txt", "workbench/licenses/Apache-2.0.txt"),   # Apache-2.0 全文(zcode.cjs 的许可)
+)
+# 载荷里必须出现的条目:底座三件 + 两份许可全文 + 工坊入口
 REQUIRED = [
     ("wb-studio.mjs", 100_000),
     ("wb-agent-lib.mjs", 10_000),
@@ -60,6 +74,10 @@ REQUIRED = [
     ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件(这是 Windows 包的口径;Linux 首装包见 build_linux.py)
     ("_zcode/zcode.cjs", 1_000_000),
     ("_zcode/provider/zcode-builtin.json", 10_000),
+    # 许可全文(issue #17):数字是下限——Node 官方 win-x64 包的 LICENSE 实际 159,872 字节,
+    # Apache-2.0 全文实际 11,358 字节;比它小就是放了残件或空文件
+    ("_zcode/LICENSE", 100_000),
+    ("_zcode/LICENSE-APACHE-2.0.txt", 8_000),
     # 出处凭证:哪个提交打的包。缺它就等于"包来路不明",下游不许继续
     ("BUILD_INFO.json", 60),
 ]
@@ -95,8 +113,39 @@ def git_archive(tag, out):
         sys.exit("git archive 失败:%s" % ((r.stderr or r.stdout).strip()[:400]))
 
 
+def license_source(rel, repo_file, rec):
+    """仓库里那份许可全文的路径,先对着 zcode_bundle.json 的登记核过 size 与 sha256(核不上就停手,不返回)。
+    rel 是它在包里的位置(相对 _zcode/),repo_file 是仓库里的路径,rec 是登记里的那一条。
+    与三件同一个口径:登记没写对、文件不在、对不上,都是拒绝出包,不是一句警告。"""
+    arc = "_zcode/" + rel
+    if not isinstance(rec, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(rec.get("sha256") or "")) \
+            or isinstance(rec.get("size"), bool) or not isinstance(rec.get("size"), int):
+        sys.exit(
+            "workbench/zcode_bundle.json 里 %s 这条登记没写对 size / sha256(许可全文也要逐字节核对),拒绝出包\n"
+            "  补齐后重跑:node workbench/collect_zcode.cjs" % arc
+        )
+    src = os.path.join(ROOT, *repo_file.split("/"))
+    if not os.path.isfile(src):
+        sys.exit(
+            "仓库里找不到 %s(zcode_bundle.json 里 %s 的登记指向它),拒绝出包\n"
+            "  node.exe 是 MIT、zcode.cjs 是 Apache-2.0,两种许可都要求随分发附上许可全文,\n"
+            "  而官方 Windows 包与安装实例的 _zcode/ 里没有,只能随仓库带一份。" % (repo_file, arc)
+        )
+    h = hashlib.sha256(open(src, "rb").read()).hexdigest()
+    if h != rec["sha256"]:
+        sys.exit(
+            "%s(许可全文)哈希与登记不符,拒绝出包!\n  期望 %s\n  实算 %s\n"
+            "  文件 %s 被改动,或行尾被转换?(.gitattributes 给 workbench/licenses/ 设了 -text,检出与提交都不该转换行尾)\n"
+            "  确认来源后恢复文件,或更新 workbench/zcode_bundle.json。" % (arc, rec["sha256"][:24] + "…", h[:24] + "…", repo_file)
+        )
+    if rec["size"] != os.path.getsize(src):
+        sys.exit("%s(许可全文)体积与登记不符,拒绝出包(登记 %s,实际 %s)" % (arc, rec["size"], os.path.getsize(src)))
+    return src
+
+
 def add_zcode(zip_path, zcode_dir):
-    """把 _zcode 三件补进货载荷,并逐项比对 workbench/zcode_bundle.json 登记的哈希。
+    """把 _zcode 三件补进货载荷,并逐项比对 workbench/zcode_bundle.json 登记的哈希;
+    三件核过之后,再把两份许可全文(随仓库带的 workbench/licenses/)核过登记写进 _zcode/(issue #17)。
     issue #13:以前只是「从本机安装实例拷一份」,拷贝来源、版本、完整性一概没记录——
     拷错一份旧版或中途被改动都不会被发现,而且包变小 30MB 那次也没人拦得住。"""
     if not os.path.isdir(zcode_dir):
@@ -108,7 +157,7 @@ def add_zcode(zip_path, zcode_dir):
     want = {f["path"]: f for f in (prov.get("files") or [])}
     # 没有来源登记 = 我们不知道这份 91MB 的运行时的哪来的、该是哪个哈希 → 不允许出包。
     # 以前这里是「打印一句警告继续」,那等于登记形同虚设(issue #6 指出的就是这种「说了但没拦」)
-    missing_prov = [p for p in ("node.exe", "zcode.cjs", "provider/zcode-builtin.json") if p not in want]
+    missing_prov = [p for p in ZCODE_FILES + tuple(rel for rel, _f in ZCODE_LICENSES) if p not in want]
     if missing_prov:
         sys.exit(
             "workbench/zcode_bundle.json 缺少这些条目的来源登记:%s\n"
@@ -129,15 +178,17 @@ def add_zcode(zip_path, zcode_dir):
                  "  补齐并复核:node workbench/collect_zcode.cjs && node workbench/collect_zcode.cjs --verify")
     if not re.search(r"^v\d+\.\d+\.\d+$", str(prov.get("nodeVersion") or "")):
         sys.exit("nodeVersion 不是确切版本号:%r" % (prov.get("nodeVersion"),))
+    # 两份许可全文:登记不全、仓库里的文件对不上,都在往包里写任何东西之前停手
+    lic_src = {rel: license_source(rel, repo_file, want.get(rel)) for rel, repo_file in ZCODE_LICENSES}
     n = 0
     with zipfile.ZipFile(zip_path, "a", zipfile.ZIP_DEFLATED) as z:
         existing = set(z.namelist())
-        for rel in ("node.exe", "zcode.cjs", os.path.join("provider", "zcode-builtin.json")):
-            src = os.path.join(zcode_dir, rel)
+        for rel in ZCODE_FILES:
+            src = os.path.join(zcode_dir, *rel.split("/"))
             if not os.path.isfile(src):
                 sys.exit("_zcode 缺文件:%s" % src)
-            arc = "_zcode/" + rel.replace(os.sep, "/")
-            rec = want.get(rel.replace(os.sep, "/"))
+            arc = "_zcode/" + rel
+            rec = want.get(rel)
             if rec:
                 h = hashlib.sha256(open(src, "rb").read()).hexdigest()
                 if h != rec["sha256"]:
@@ -152,8 +203,19 @@ def add_zcode(zip_path, zcode_dir):
                 continue
             z.write(src, arc)
             n += 1
+        # 三件核过之后写两份许可全文。不从 zcode_dir 取:官方 Windows 包与安装实例的 _zcode/ 里没有它们。
+        # 源码归档里若已有同名条目就停手——那份没核过,盖上去或留着都会让包里出现两份(两份还会互相打架)
+        for rel, _repo_file in ZCODE_LICENSES:
+            arc = "_zcode/" + rel
+            if arc in existing:
+                sys.exit(
+                    "源码归档里已经有 %s:许可全文由本脚本从 workbench/licenses/ 写入,仓库里不该再有一份,拒绝出包" % arc
+                )
+            z.write(lic_src[rel], arc)
+            n += 1
     if want:
         print("  _zcode 三项哈希与登记一致 ✓(%s / %s)" % (prov.get("nodeVersion", "?"), prov.get("agentVersion", "?")))
+        print("  _zcode 两份许可全文与登记一致 ✓:" + ", ".join("_zcode/" + rel for rel, _f in ZCODE_LICENSES))
     return n
 
 

@@ -547,6 +547,24 @@ emit({"required": [list(x) for x in g["REQUIRED"]], "allow": list(g["allow_prefi
     expect(lreq.get("_bin/bun")).toBe(50_000_000)
   }, 60_000)
 
+  pyTest("更新载荷的必查表里也有两份许可全文(issue #17):Linux 的必查表同一路径只留一条,下限取较大的那个", () => {
+    const r = py(String.raw`
+g = bl.payload_gates(open(os.path.join(ROOT, "workbench", "build_payload.py"), encoding="utf-8").read())
+emit({"real": [list(x) for x in bl.linux_required(g["REQUIRED"])],
+      # 载荷那边给的下限一个更大、一个更小:都该取较大的那个
+      "synth": [list(x) for x in bl.linux_required([("_zcode/node.exe", 50_000_000), ("_zcode/LICENSE", 5_000_000), ("_zcode/LICENSE-APACHE-2.0.txt", 1)])]})
+`)
+    const count = (req: [string, number][], p: string) => req.filter(([x]) => x === p).length
+    for (const p of ["_zcode/LICENSE", "_zcode/LICENSE-APACHE-2.0.txt"]) {
+      // 两个来源都列了它(更新载荷的 REQUIRED 与首装包的 LICENSE_FILES):只该出现一次,不然缺一件会报两遍一样的话
+      expect(count(r.real as [string, number][], p), p + " 在 Linux 的必查表里该恰好一条").toBe(1)
+    }
+    const syn = new Map(r.synth as [string, number][])
+    expect(syn.get("_zcode/LICENSE"), "载荷那边给的下限更大就取大的").toBe(5_000_000)
+    expect(syn.get("_zcode/LICENSE-APACHE-2.0.txt"), "LICENSE_FILES 的下限更大就取大的").toBe(8_000)
+    expect(count(r.synth as [string, number][], "_zcode/LICENSE"), "合成的那棵也只留一条").toBe(1)
+  }, 60_000)
+
   pyTest("合成的 build_payload 源码:白名单在模块级、带类型标注、放在函数里都读得到;读不懂就报错,不退回旧表", () => {
     const r = py(String.raw`
 head = "FORBIDDEN = []\nNOT_PACKAGED = []\n"
