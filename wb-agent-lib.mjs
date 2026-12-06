@@ -1510,17 +1510,33 @@ const GH_WRITE_SCOPES = ["issue", "pr", "release", "repo", "workflow", "run", "a
 const GIT_GLOBAL_VALUED = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"]
 const GIT_GLOBAL_BARE = ["--no-pager", "--literal-pathspecs", "--no-optional-locks", "--bare", "--paginate", "-m", "-v", "-q"]
 const GH_GLOBAL_VALUED = ["-R", "--repo", "--hostname", "--json", "--jq", "--template"]
-// 写数据的形态:除显式 -X METHOD 外,还要认 curl/wget 的短写与 POST 专用参数(issue #10 复核第二轮:
-// 之前只认 --data/--json/-F,`curl https://hook -d '{...}'` 这种不带 -X 的写法被判成「非外发」自动放行)
-const HTTP_WRITE_RE = /(-X\s*['"]?(POST|PUT|PATCH|DELETE)|--data\b|--data-raw\b|--data-binary\b|--json\b|--form\b|-F\s|-d\b|--upload-file|-T\s|--post-data\b|--post-file\b|--content-post\b|--method\s*=\s*['"]?(POST|PUT|PATCH|DELETE)|-Method\s+(Post|Put|Patch|Delete))/i
+// HTTP 写请求的形态(issue #10 复核第二轮:之前只认 --data/--json/-F,`curl https://hook -d '{...}'` 这种不带 -X 的写法
+// 被判成「非外发」自动放行)。issue #26 起拆成三支,由 httpWriteEvidence 合起来判:
+//   - 短选项 -d / -F / -T 单独一条区分大小写的规则:以前整条带 /i,`curl -f <地址>`、`curl -D h.txt <地址>` 这种只读 GET
+//     也被 -F / -d 命中。值可以直接粘在后面(-dk=1、-Ff=@a、-Ta),也可以和别的无参短选项合写(-sd、-sSd);
+//   - 长选项与 PowerShell 的 -Method / -Body 不分大小写、动词可带引号;补上 --request、wget 的 --body-data / --body-file,
+//     工具名单补上 irm(Invoke-RestMethod 的别名);
+//   - 指定方法的选项后面只放行只读动词,清单外的 LOCK、MKCOL 这类一律按写请求。
+const HTTP_TOOL_RE = /\b(curl|wget|Invoke-RestMethod|Invoke-WebRequest|iwr|irm)\b/i
+const HTTP_READ_VERB_RE = /^(?:get|head|options|default)$/i
+// 短选项:-d / -F / -T 必须是词里最后一个字母(它后面跟的是值)。前面允许合写别的无参短选项
+// (字符类里那串字母:curl 的 -a、-f、-i、-k、-s、-S、-L、-O 这些);-u、-o、-H、-A 自己带值,不在其中,
+// 所以 `-uadmin`、`-oFile.txt` 这种「带值选项粘着值」的写法不会被读成写请求
+const HTTP_SHORT_WRITE_RE = /(?:^|[\s"'(={,$])-(?:[a0-6fGghijJklLMnNOpqRsSvVZ#])*[dFT]/
+const HTTP_LONG_WRITE_RE = /--data\b|--data-raw\b|--data-binary\b|--json\b|--form\b|--form-string\b|--upload-file\b|--post-data\b|--post-file\b|--content-post\b|--body-data\b|--body-file\b|-Bo(?:dy)?\b|-Form\b/i
+// 指定方法的选项:curl 的 -X / --request、wget 的 --method、PowerShell 的 -Method(参数名可以缩写到 -Me)。
+// 第二个捕获组是后面的动词:没有动词、或动词不在只读清单里,都按写请求
+const HTTP_METHOD_RE = /(?:^|[\s"'(={,$])(-[A-Za-z]*X|--request|--method|-Method(?![-\w])|-Me(?:t(?:h(?:o)?)?)?(?![-\w]))["']?[=\s:]*["']?([A-Za-z]*)/g
+// 小写的 -x 是 curl 的代理选项,不是方法。改之前整条正则不分大小写,`-x POST` 也判外发;这一条照旧留着,不放松
+const HTTP_LOWER_X_RE = /-x\s*['"]?(POST|PUT|PATCH|DELETE)/i
 // 注意:正则里的斜杠必须转义,否则字面量被 // 提前截断(踩过)
-const LOCAL_HOST_RE = /(?:127\.0\.0\.1|localhost|\[::1\]|0:0:0:0:0:0:0:1|:\/\/(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.))/i
 const REMOTE_URL_RE = /https?:\/\/[^/"'\s]+/i
 const OUTWARD_TEXT_VERB = /(推送|推上|推给|推到|发到|发布到|上传到|传到|同步到|提交\s*(一个|这个)?\s*(issue|工单)|新建\s*(一个|这个)?\s*(issue|工单|PR)|创建\s*(一个|这个)?\s*(issue|工单|PR|合并请求)|开\s*(一个|这个)?\s*(PR|issue|工单|合并请求)|合并\s*(PR|合并请求)|提\s*(一个)?\s*issue|publish)/i
 const OUTWARD_TEXT_TARGET = /(github|gitee|码云|远端|远程仓库|仓库|线上|公开|issue|工单|\bPR\b|合并请求|release|registry|npm|镜像仓库|插件市场|marketplace)/i
 // 解释器内联代码走网络:python -c "requests.post(...)" / node -e "fetch(...)" 这类
 // 用命令正则永远列不全,所以这里按「解释器 + 内联代码开关 + 远端 URL/写方法」三件同时命中才算
-const INLINE_INTERP_RE = /(?:\bpython[0-9.]*\b|\bpy\.exe\b|\bnode\b|\bbun\b|\bdeno\b|\bpwsh\b|\bpowershell\b|\bphp\b|\bperl\b|\bruby\b|\bbash\b|\bsh\b)(?=[\s\S]{0,40}(?:\s-c\s|\s-e\s|--command\s|--eval\s|--input-string\s|-EncodedCommand\s))/i
+// (py 是 Windows 上的 Python 启动器,py -c 与 python -c 是同一回事;issue #26 补上)
+const INLINE_INTERP_RE = /(?:\bpython[0-9.]*\b|\bpy\b|\bnode\b|\bbun\b|\bdeno\b|\bpwsh\b|\bpowershell\b|\bphp\b|\bperl\b|\bruby\b|\bbash\b|\bsh\b)(?=[\s\S]{0,40}(?:\s-c\s|\s-e\s|--command\s|--eval\s|--input-string\s|-EncodedCommand\s))/i
 const REMOTE_CALL_CODE_RE = /(requests\.(post|put|patch|delete)|httpx\.(post|put|patch|delete)|urllib\.request|urlopen|http\.client|aiohttp|fetch\s*\(|axios|invoke-restmethod|invoke-webrequest|newman|webhook)/i
 // 其它「把东西送到机器外面」的通道(issue #1 补充):对象存储、镜像仓库、包索引、远端复制
 const OTHER_OUTWARD_RE = [
@@ -1544,17 +1560,30 @@ const GIT_ALIAS_RE = /\bgit\b[^\n]{0,80}\balias[.=][^\n]{0,40}\bpush\b/i
 // 单个 `&`(后台/并列,如 `git status & git push`)同样是分隔符——以前只拆 &&/||/;/|/换行,
 // 于是 `git status & git push origin main` 整段被判成非外发并自动回 once(issue #10 复核第二轮)。
 const SEGMENT_SPLIT = /(?:&&|\|\||[;\n|&])/
-// 但重定向写法里的 & 不是分隔符:`2>&1`、`>&2`、`&>`、`>>&`,遮掉后再拆,免得把日常命令读成外发
-const REDIRECT_RE = /(?:\d*\s*>+\s*&\s*\d*|&\s*>\s*\d*)/g
+// 但重定向里的 & 不是分隔符:`2>&1`、`>&2` 遮掉后再拆,免得把日常命令读成外发。
+// issue #26 收紧成只遮「确实是一个运算符」的写法(cmd 与 PowerShell 5.1 拿 echo 命令实试过;本机没有 bash,
+// 涉及 bash 的说法是按它的语法写的,没有实跑):
+//   - `>` 与 `&` 必须挨着:中间隔空格(`2> &1`)在 cmd 与 PowerShell 里都是语法错误,遮掉它没有意义;
+//   - 前后不吃换行:以前 `\s*` 能跨行,`git status 2` 换行 `>&2 git push` 被并成一段,首个子命令是 status 就整条放行
+//     (cmd 里第二行 `>&2 <命令>` 照样执行那个命令:实测 `echo a 2` 换行 `>&2 echo b`,两行都执行了);
+//   - `&>` 不再整段遮掉。在 bash / PowerShell 7 里它是一个重定向运算符,但在 cmd 里就是分隔符加 `>nul`:
+//     `echo a &>nul echo b` 只打印 a。遮掉它等于吃掉分隔符,`git status &>nul git push` 照样是绕过。
+//     拆开以后多出来的那一段是 `> /dev/null` 这种,不含外发形态,`echo a &> /dev/null` 不会被误判。
+const REDIRECT_RE = /(?:\d|\*)*[ \t]*>+&[ \t]*\d*/g
 function splitCommandSegments(s) {
   // 遮掉重定向再拆;段文本本身少了 `2>&1` 之类不影响判定(那些不是外发形态)
   return String(s || "").replace(REDIRECT_RE, " ").split(SEGMENT_SPLIT)
 }
+// 续行(issue #26):行尾的 `^`(cmd)、`\`(bash)、反引号(PowerShell)接换行,把程序名和子命令拆在两行
+// (`git ^` 换行 `push`),按行拆段以后哪一行都不像推送。shell 执行前会把续行符连同换行一起去掉,这里照做
+function joinContinuations(s) {
+  return String(s || "").replace(/\^\r?\n/g, "").replace(/[\\]\r?\n/g, "").replace(/`\r?\n/g, "")
+}
 
 // 命令替换体提取(issue #26):`$(git push)`、`git push` 反引号包裹的内层是会被 shell 真执行的命令,
-// 但拆段逻辑看不见 $() 内部,subcommandAfter 的 token 正则 `[^\s"']+` 又会把 `push)` 连右括号一起吃掉,
-// 于是真实推送被当成普通文本放行(实测 `echo $(git push)` 被自动回 once)。
-// 这里把每个替换体单独拎出来按整命令判;嵌套 $() 至少能解出最内层,拦推送形态够用。
+// 拆段逻辑看不见 $() 内部;以前取子命令时 `push)` 连右括号一起被取走,真实推送被当成普通文本放行
+// (实测 `echo $(git push)` 被自动回 once)。这里把每个替换体单独拎出来按整命令判,判不出再逐段判;
+// 嵌套 $() 至少能解出最内层,拦推送形态够用。
 function commandSubstitutionBodies(s) {
   const out = []
   const re = /\$\(([^()]*)\)|`([^`]*)`/g
@@ -1566,22 +1595,74 @@ function commandSubstitutionBodies(s) {
 // 但判定上宁可多问一次,也不让「把 git push 包一层就溜过去」成为可依赖的绕法。
 const WRAPPED_PUSH_RE = /\(\s*git\s+(?:push|send-email)\b[^()]{0,60}\)/i
 
-// 跳过命令行前导的全局选项,返回 { 子命令, 之后剩余部分 }
-function subcommandAfter(s, bin, valued, bare) {
-  const head = new RegExp("\\b" + bin + "\\b", "i")
-  if (!head.test(s)) return null
-  // 从 bin 出现的位置往后逐 token 扫
-  const idx = s.search(head)
-  const rest = s.slice(idx + bin.length)
+// 词的清洗:去掉两侧引号 → 在 < > 处截断(push>out.log → push)→ 去掉首尾括号(push) → push)
+function cleanToken(t) {
+  return String(t || "").replace(/^["']|["']$/g, "").replace(/[<>].*$/, "").replace(/^[({]+/, "").replace(/[)}]+$/, "")
+}
+// gh 的动词用同一个清洗,但不去引号:`gh pr "list"` 以前按「不是只读动词」判外发,这里不放松
+function cleanVerb(t) {
+  return String(t || "").replace(/[<>].*$/, "").replace(/^\(+/, "").replace(/[)}]+$/, "")
+}
+// 子命令是变量或间接取值(而且必须跟程序名之间隔着空白,见 parseAfter 的 glued):
+// cmd 的 %X% / !X!、bash 与 PowerShell 的 $x / ${x} / $args、PowerShell 的 @args、命令替换 $(…) 或反引号
+const INDIRECT_TOKEN_RE = /^[$%!@`]/
+// git 认子命令的唯一前缀缩写:pus 只对应 push,send… 只对应 send-email
+const SEND_EMAIL_PREFIX_RE = /^send(?:-e(?:m(?:a(?:i(?:l)?)?)?)?)?$/i
+
+// 找程序名、取子命令,返回 [{ 子命令, 之后剩余部分, glued }, …](没出现程序名时是空数组)
+// issue #26:同一个根因(子命令取错)下留着好几条绕过,取错就判成非外发、自动放行,这里一并取准:
+//   - 程序名允许带 .exe 后缀、后面紧跟收尾引号(git.exe push、"C:\Program Files\Git\cmd\git.exe" push、"git" push、
+//     & "git" push),剩余部分按匹配到的整段长度来切——以前 \bgit\b 命中的是 git.exe 里的 git,切出来的是 .exe;
+//     「"git" push」则因为 git 后面紧跟收尾引号,一个词都取不到;
+//   - 重定向不是子命令:2>&1 这类先遮掉,其余的 >、>>、< 连同目标整个跳过(git 2>nul push、git > out.log push);
+//   - 子命令先在 < > 处截断(git push>out.log、git push>>out.log),再去掉首尾括号((git push) 取到的是 push));
+//     引号里是空的词、单独成词的转义或续行符(^、\、反引号)跳过;
+//   - 比较子命令时不分大小写(Windows 的 cmd 不分大小写,git PUSH 照样是 push),git 认的子命令前缀缩写也算。
+// 程序名有两种找法:严的只认「前后是开头、空白、引号、分隔符、重定向符」的那个(带路径时
+// `…\Program Files\Git\cmd\git.exe` 里的目录名 Git 不算);松的是以前的 \bgit\b。严的找到的就按它切;
+// 松的找到而严的没找到(--git-dir=x push、x.git push 这种拿不准是不是 git 的写法)照旧按松的判;
+// 两种找法位置不一样时两个都判。只加不减:以前认得出是推送的,现在照样认得出。
+// 拿不准的不在这里猜:子命令是个变量或间接取值时照原样返回,由 gitGhWhy 判成「应询问」。
+function subcommandCandidates(s, bin, valued, bare) {
+  const found = []
+  // 严的:捕获组 1 是名字前面的那个字符,2 是开头的引号,3 是程序名
+  const strict = new RegExp("(^|[^\\w.-])([\"']?)(" + bin + ")(?:\\.exe)?[\"']?(?=$|[\\s\"'<>;&|)])", "i").exec(s)
+  const loose = new RegExp("\\b(" + bin + ")\\b(?:\\.exe)?[\"']?", "i").exec(s)
+  for (const [m, lead] of [[strict, strict ? strict[1].length + strict[2].length : 0], [loose, 0]]) {
+    if (!m) continue
+    const nameAt = m.index + lead
+    if (found.some((f) => f.nameAt === nameAt)) continue
+    found.push({ nameAt, end: m.index + m[0].length })
+  }
+  return found.map((f) => parseAfter(s, f.end, valued, bare))
+}
+
+// 从程序名(连同 .exe 与收尾引号)之后逐 token 扫,跳过全局选项,取到子命令为止。
+// glued=true 表示取到的子命令跟程序名之间没有空白(ssh -T git@github.com 里的 @github.com、
+// 文档里的 `.git` 后面紧跟反引号):那不是 git 的子命令,只当普通文本判
+function parseAfter(s, from, valued, bare) {
+  // 2>&1 这类重定向先遮掉
+  const rest = s.slice(from).replace(REDIRECT_RE, " ")
   const toks = rest.match(/^\s*((?:(?:-\S+|"[^"]*"|'[^']*'|[^\s"']+)\s*)*)/)
   const list = (toks ? toks[1] : "").trim().split(/\s+/).filter(Boolean)
+  // 重定向连同它的目标整个去掉:>out.log 的目标是粘着的,> out.log 的目标在下一个词
+  const items = []
   for (let i = 0; i < list.length; i++) {
     const t = list[i]
+    if (!/^["']/.test(t) && /^(?:\d*\*?)?[<>]/.test(t)) {
+      if (!t.replace(/^[\d*]*[<>]+&?/, "")) i++
+      continue
+    }
+    items.push(t)
+  }
+  const glued = !/^\s/.test(rest)
+  for (let i = 0; i < items.length; i++) {
+    const t = items[i]
     if (/^--[^=]+=/.test(t)) {
       const k = t.split("=")[0]
       if (valued.includes(k)) continue
       if (bare.includes(k) || /^-/.test(k)) continue
-      return { sub: t, rest: list.slice(i + 1).join(" ") } // --git-dir=x push 形式:等号后不是子命令
+      return { sub: t, rest: items.slice(i + 1).join(" "), glued } // --git-dir=x 形式:等号后不是子命令
     }
     if (/^-/.test(t)) {
       if (valued.includes(t)) { i++; continue }   // -C <值>
@@ -1589,64 +1670,269 @@ function subcommandAfter(s, bin, valued, bare) {
       // 未知选项:后面还可能是子命令,继续扫但不能越过它猜
       continue
     }
-    return { sub: t.replace(/^["']|["']$/g, ""), rest: list.slice(i + 1).join(" ") }
+    const sub = cleanToken(t)
+    // 跳过两种不是词的东西:只有一个引号的词(如 "git" 后面紧跟的那个收尾引号被取成空词);
+    // 单独成词的转义/续行符(^、\、反引号),例如 `git ` 换行 `push` 里 git 后面紧跟的那个行尾反引号
+    if (!sub || /^[`\\^]$/.test(sub)) continue
+    return { sub, rest: items.slice(i + 1).join(" "), glued }
   }
-  return { sub: "", rest: "" }
+  return { sub: "", rest: "", glued }
 }
 
-// 命令文本 → 外发原因(空串=不是外发)
+// git / gh 两条判定,单独成函数:cmd 的 ^ 转义、PowerShell 的反引号转义去掉之后还要再判一遍(见 outwardEvidence)
+function gitGhWhy(s) {
+  for (const g of subcommandCandidates(s, "git", GIT_GLOBAL_VALUED, GIT_GLOBAL_BARE)) {
+    if (!g.sub) continue
+    const sub = String(g.sub).toLowerCase()
+    if (sub === "push" || sub === "pus") return "git push(推送到远端仓库)"
+    if (SEND_EMAIL_PREFIX_RE.test(sub)) return "git send-email(往外发邮件)"
+    if (sub === "lfs" && /^\s*push\b/i.test(g.rest)) return "git lfs push(推送到远端仓库)"
+    if (!g.glued && INDIRECT_TOKEN_RE.test(String(g.sub))) return "git 的子命令是变量或间接取值(" + g.sub + "),执行前看不出是不是推送"
+  }
+  for (const h of subcommandCandidates(s, "gh", GH_GLOBAL_VALUED, [])) {
+    if (!h.sub) continue
+    const scope = String(h.sub).toLowerCase()
+    const verb = cleanVerb(String(h.rest || "").split(/\s+/)[0])
+    if (scope === "api") return "gh api(可直接调远端写接口)"
+    if (!h.glued && INDIRECT_TOKEN_RE.test(String(h.sub))) return "gh 的子命令是变量或间接取值(" + h.sub + "),执行前看不出是不是写操作"
+    if (GH_WRITE_SCOPES.includes(scope) && !GH_READ_VERBS.includes(String(verb).toLowerCase())) {
+      return "gh " + scope + " " + verb + "(改远端仓库内容)"
+    }
+  }
+  return ""
+}
+
+// 逐段判(不含 HTTP 写:那一条在整条命令上按调用分组判,见 httpWriteOutward)
+function segmentsWhy(text) {
+  for (const seg of splitCommandSegments(text)) {
+    const why = outwardEvidenceOne(String(seg || "").trim(), true)
+    if (why) return why
+  }
+  return ""
+}
+
+// ---------- HTTP 写请求:形态、本机豁免、按「一次调用」分组 ----------
+// 一次调用里有没有写请求的形态(空串=没有)。只认形态,目标是不是本机另见 allAddressesLocal
+function httpWriteEvidence(s) {
+  const t = String(s || "")
+  // 短选项只对 curl 认:它的 -d / -F / -T 是单个字母。wget 没有这样的短选项;PowerShell 的参数是整词,
+  // -Method、-OutFile 的词尾同样是 d / F / T,套同一条规则会把下载网页也读成写请求
+  if (/\bcurl(?:\.exe)?\b/i.test(t) && HTTP_SHORT_WRITE_RE.test(t)) return "curl 的短选项 -d / -F / -T"
+  if (HTTP_LONG_WRITE_RE.test(t)) return "带数据的长选项或 -Body"
+  for (const m of t.matchAll(HTTP_METHOD_RE)) {
+    if (!HTTP_READ_VERB_RE.test(m[2])) return "方法 " + (m[2] || "(缺)") + "(" + m[1] + ")"
+  }
+  if (HTTP_LOWER_X_RE.test(t)) return "方法(小写 -x 后面跟着写动词)"
+  return ""
+}
+
+// 一个主机是不是本机。schemed=true 表示它取自带 scheme、前面没有 user@ 的 URL。
+// 内网段(10. / 192.168. / 172.16–31.)只在那种 URL 里算本机——改之前就是这样判的,这里不放宽
+function isLocalHost(host, schemed) {
+  const raw = String(host || "").toLowerCase()
+  const v6 = /^\[([0-9a-f:]+)\](?::\d+)?$/.exec(raw)
+  if (v6) return v6[1] === "::1"
+  if (/^0(?::0){7}:1(?::\d+)?$/.test(raw)) return true
+  if (/^\[/.test(raw)) return false
+  // 端口在第一个冒号后面(PowerShell 的 `http://127.0.0.1:$port` 冒号后面不一定是数字)
+  const h = raw.includes(":") ? raw.slice(0, raw.indexOf(":")) : raw
+  if (h === "localhost" || h.endsWith(".localhost")) return true
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (!m) return false
+  const ip = m.slice(1).map(Number)
+  if (ip.some((x) => x > 255)) return false
+  if (ip[0] === 127 && ip[1] === 0 && ip[2] === 0 && ip[3] === 1) return true
+  return !!schemed && (ip[0] === 10 || (ip[0] === 192 && ip[1] === 168) || (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31))
+}
+// 带 scheme 的地址:取到第一个 / 引号 空白之前的主机部分。字符类里的 ] 不能列进去(方括号 IPv6 地址
+// `http://[::1]:5099/` 的主机部分带着右括号),其它需要排除的括号照常排除
+const SCHEME_URL_RE = /\bhttps?:\/\/([^/"'\s<>)}\x60?#]*)/gi
+const QUOTED_SPAN_RE = /"[^"]*"|'[^']*'/g
+const QUOTE_PLACEHOLDER = "\u0001"
+// 不带 scheme 时,什么样的词算一个主机:点分名字或 IPv4(可带端口)、localhost、方括号里的 IPv6、带端口的主机名
+const HOSTLIKE_RE = /^(?:(?:[a-z0-9-]+\.)+[a-z0-9-]+|localhost|(?=[0-9a-f:]*:[0-9a-f:]*:)\[?[0-9a-f:]+\]?|[a-z0-9_-]+:\d{1,5})(?::\d{1,5})?$/i
+
+// 本机豁免(issue #26):这一段里出现的地址**全部**是本机地址才豁免;一个地址都没有也不豁免(看不出往哪发)。
+// 以前是「段里出现任意一个本机地址就整条豁免」,于是
+// `curl -d "$(curl -s http://127.0.0.1:5099/api/x)" https://hook.example.com/` 被判成非外发自动放行;
+// `https://127.0.0.1.evil.com/`、`https://localhost.evil.com/` 这种主机名里带着本机地址字样的也一样。
+// 地址分两种:带 scheme 的 URL,和不带 scheme 的主机。后者要避开文件名,下面这些不算地址:
+//   以 - 开头的选项、紧跟在选项后面的值(-o out.json、-T a.zip、--data 的值)、@文件、带 = 的值、带路径分隔符的词
+//   (.\body.json、/tmp/a.json)、引号里的内容(JSON 数据体里的 a.b)。
+function allAddressesLocal(s) {
+  const text = String(s || "")
+  const addresses = []
+  // 1) 带 scheme 的地址
+  const rest = text.replace(SCHEME_URL_RE, (all, host) => {
+    const at = String(host).lastIndexOf("@")
+    addresses.push([at >= 0 ? String(host).slice(at + 1) : String(host), at < 0])
+    return " "
+  })
+  // 2) 不带 scheme 的主机
+  const tokens = rest.replace(QUOTED_SPAN_RE, " " + QUOTE_PLACEHOLDER + " ").split(/\s+/)
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (!tok || tok.includes(QUOTE_PLACEHOLDER) || /^[-@]/.test(tok)) continue
+    const head = tok.split(/[\\/]/)[0].replace(/^[([{,;]+|[)\]},;.]+$/g, "")
+    if (!head || /[="`]/.test(head)) continue
+    if (/^-/.test(tokens[i - 1] || "")) continue   // 选项的值
+    if (HOSTLIKE_RE.test(head)) addresses.push([head, false])
+  }
+  return addresses.length > 0 && addresses.every(([host, schemed]) => isLocalHost(host, schemed))
+}
+
+// 一次调用里 HTTP 写(含内联脚本发 HTTP)的证据,连带本机豁免;空串=不是
+function httpWriteWhy(s) {
+  const w = httpWriteEvidence(s)
+  if (w && HTTP_TOOL_RE.test(s) && !allAddressesLocal(s)) return "往外部接口写数据(" + w + ")"
+  // 解释器内联代码 + 远端调用:典型 `python -c "import requests;requests.post(...)"`
+  if (INLINE_INTERP_RE.test(s) && REMOTE_URL_RE.test(s) && (w || REMOTE_CALL_CODE_RE.test(s)) && !allAddressesLocal(s)) {
+    return "用内联脚本往外部接口写数据(" + (w || "代码里有网络调用") + ")"
+  }
+  return ""
+}
+
+// 拆段不认引号和括号:一段里的引号、圆括号、花括号没闭合,说明分隔符落在它们里面(`curl -d 'a;b' https://hook`
+// 被拆成两段,`curl -d "$(date; echo x)" …` 的 $() 里带分号),下一段还是同一次调用;都闭合了,后面的段才是别的命令
+// (本机 POST 之后接一条只读的远端 GET 不该被连坐)。反斜杠转义的引号(\"、\')不算开合
+function groupOpen(t) {
+  let dq = 0
+  let sq = 0
+  let paren = 0
+  let brace = 0
+  const s = String(t)
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === "\\" && (s[i + 1] === '"' || s[i + 1] === "'")) { i++; continue }
+    if (ch === '"') dq ^= 1
+    else if (ch === "'") sq ^= 1
+    else if (ch === "(") paren++
+    else if (ch === ")") paren = Math.max(0, paren - 1)
+    else if (ch === "{") brace++
+    else if (ch === "}") brace = Math.max(0, brace - 1)
+  }
+  return dq !== 0 || sq !== 0 || paren > 0 || brace > 0
+}
+// 分号在各家 shell 里不一样:bash / PowerShell 拿它分隔命令,cmd 不认它(`curl https://x/a;b -d q` 在 cmd 里是
+// 一次调用)。看不出是哪种 shell,所以整条命令按两种读法各判一遍:分号算分隔符的,和不算的
+const STRONG_SPLIT = /(?:&&|\|\||[\n|&])/
+// 整条命令里的 HTTP 写按「一次调用」分组判:一段可能同时有本机地址和远端地址(要拦),也可能只是两条命令拼在一起
+function httpWriteOutward(text) {
+  const masked = String(text || "").replace(REDIRECT_RE, " ")
+  for (const split of [SEGMENT_SPLIT, STRONG_SPLIT]) {
+    const groups = []
+    for (const seg of masked.split(split)) {
+      const s = String(seg || "").trim()
+      if (!s) continue
+      const last = groups.length ? groups[groups.length - 1] : ""
+      if (last && groupOpen(last)) groups[groups.length - 1] = last + " " + s
+      else groups.push(s)
+    }
+    for (const g of groups) {
+      const why = httpWriteWhy(g)
+      if (why) return why
+    }
+  }
+  return ""
+}
+
+// 变量里存着 git / gh,再拿变量去起命令(issue #26):set G=git 换行 %G% push、$g = 'git'; & $g push。
+// 判法:整条命令里有「变量名 = git / gh(可带 .exe、可带路径前缀)」的赋值,并且赋值之后有一段是以这个变量开头的命令
+// (后面还带着参数)。只是把变量打印出来(echo %G%)、或者在赋值自己那一行里引用(set PATH=…\git;%PATH%)不算。
+// 不追踪值是怎么拼出来的:分两步拼的(set G=gi 换行 set G=%G%t)认不出来,这是照实记下的边界
+const VAR_ASSIGN_GIT_RE = /(?:^|[\s(;&|])((?:set\s+|\$env:|\$)?)["']?([A-Za-z_]\w*)["']?\s*=\s*["']?(?:[^"'\r\n|&;<>]{0,80}[\\/])?(?:git|gh)(?:\.exe)?["']?(?=\s*(?:[\r\n;&|)]|$))/gi
+function indirectProgramWhy(s) {
+  const text = String(s || "")
+  for (const m of text.matchAll(VAR_ASSIGN_GIT_RE)) {
+    const ref = /^\$env:/i.test(m[1])
+      ? "\\$env:" + m[2] + "(?![\\w])"
+      : "(?:[%!]" + m[2] + "[%!]|[$@]\\{?" + m[2] + "\\}?(?![\\w]))"
+    const call = new RegExp("^[\\s({]*(?:(?:call|iex|Invoke-Expression)\\s+)?[\"']?" + ref + "[\"']?\\s+\\S", "i")
+    const after = text.slice(m.index + m[0].length)
+    if (splitCommandSegments(after).some((seg) => call.test(String(seg || "").trim()))) {
+      return "变量里存着 git/gh,又拿它去起命令(" + m[0].trim() + "),执行前看不出是不是推送"
+    }
+  }
+  return ""
+}
+
+// 内联脚本里起子进程(issue #26):node -e "require('child_process').execFileSync('git', ['push'])"、
+// python -c "import subprocess; subprocess.run(['git', 'push'])"、os.system(…)。子命令要运行时才拼得出来,
+// 文本里连「git push」两个字都不挨着,按文本判不出是不是推送,一律询问;只读的内联代码(console.log、print)不在这条里
+const SPAWN_API_RE = /\b(?:child_process|execSync|execFileSync|spawnSync|execFile|subprocess|popen|shell_exec|os\.system|os\.exec|os\.spawn|Runtime\.exec|ProcessBuilder|Start-Process)\b|\b(?:exec|spawn|system)\s*\(/
+// 内联脚本是编码过的:powershell -EncodedCommand、base64 解码之后再看不出内容
+const ENCODED_CODE_RE = /-enc(?:odedcommand)?\b|FromBase64String|atob\s*\(|base64\b|base85\b/i
+
+// 文本 → 外发原因(空串=不是外发),只看这一种写法(原文 / 续行接上之后)
 //
 // 两层判定,缺一不可:
 //   1) **整串**:有些形态必须看到全句才成立,比如 `python -c "import requests;requests.post(url)"`
 //      —— 拆段之后解释器与网络调用被切散,反而会漏判(踩过);
 //   2) **逐段**:复合命令 `git add . && git push` 里,推送不是句首,
 //      引擎的通配又不跨空格,glob 拦不住,只能靠按 && / || / ; / | / 换行 拆开逐段判(issue #1)。
-function outwardEvidence(text) {
-  const whole = String(text || "")
-  if (!whole) return ""
-  const byWhole = outwardEvidenceOne(whole)
-  if (byWhole) return byWhole
-  // issue #26:命令替换体是 shell 会真执行的内容,单独判一遍(`X=$(git push) && echo done` 实测曾放行)
+// 命令替换体与括号/编号包裹排在整串之前:issue #26 的用例钉着 why 里的路径标记,
+// 子命令取准以后 `echo $(git push)` 在整串这一层也认得出来了,先判替换体才能保住「藏在命令替换里」这个标记。
+function outwardEvidenceText(whole) {
+  // issue #26:命令替换体是 shell 会真执行的内容,单独判一遍(`X=$(git push) && echo done` 实测曾放行)。
+  // 替换体里也可以是复合命令(`git add . && git push`),整串判不出时再逐段判
   for (const body of commandSubstitutionBodies(whole)) {
-    const why = outwardEvidenceOne(body)
+    const why = outwardEvidenceOne(body) || segmentsWhy(body)
     if (why) return why + "(藏在命令替换里)"
   }
   // issue #26:`#26 (git push)` 这类括号/编号包裹形态也命中
   if (WRAPPED_PUSH_RE.test(whole)) return "git push(括号/编号包裹形态)"
-  for (const seg of splitCommandSegments(whole)) {
-    const why = outwardEvidenceOne(String(seg || "").trim())
-    if (why) return why
+  // 整串。HTTP 写不在这里判:它要按「一次调用」分组(见 httpWriteOutward)
+  const byWhole = outwardEvidenceOne(whole, true)
+  if (byWhole) return byWhole
+  // 变量赋值与引用常不在同一段(换行分开的),要在整条命令上判
+  const byVar = indirectProgramWhy(whole)
+  if (byVar) return byVar
+  const byHttp = httpWriteOutward(whole)
+  if (byHttp) return byHttp
+  // 逐段。HTTP 写已经在上面按调用分组判过了:拆段不认引号,`curl -d 'a;b' http://127.0.0.1/x` 的前半段
+  // 单独看是「有写请求的形态、却没有地址」,逐段再判一次会把本机请求判成外发
+  return segmentsWhy(whole)
+}
+
+function outwardEvidence(text) {
+  const whole = String(text || "")
+  if (!whole) return ""
+  const byText = outwardEvidenceText(whole)
+  if (byText) return byText
+  // issue #26:续行把程序名和子命令拆在两行。先按原文判,没有证据再把续行接上判一遍——只做加法,
+  // 原文认得出来的一样认得出来(why 也照旧),接上以后多认出来的才标「续行拆开的写法」
+  const joined = joinContinuations(whole)
+  if (joined !== whole) {
+    const why = outwardEvidenceText(joined)
+    if (why) return why + "(续行拆开的写法)"
+  }
+  // cmd 的 ^ 转义(实测 `echo g^it p^ush` 打印的就是 git push)与 PowerShell 的反引号转义能把程序名、子命令拆开。
+  // 去掉以后只对 git / gh 的子命令判定再判一遍,文案规则不做:把反引号去掉,「用公开 `props…`」这种说明文字
+  // 会被读成「开 PR」(拿仓库语料逐行对比时实测到)
+  if (/[\^`]/.test(joined)) {
+    const why = gitGhWhy(joined.replace(/[\^`]/g, ""))
+    if (why) return why + "(去掉 ^ / 反引号转义之后)"
   }
   return ""
 }
 
-function outwardEvidenceOne(s) {
+// skipHttp=true 时不判 HTTP 写(整条命令那一层由 httpWriteOutward 按调用分组判)
+function outwardEvidenceOne(s, skipHttp) {
   if (!s) return ""
-  const g = subcommandAfter(s, "git", GIT_GLOBAL_VALUED, GIT_GLOBAL_BARE)
-  if (g && g.sub) {
-    if (g.sub === "push") return "git push(推送到远端仓库)"
-    if (g.sub === "send-email") return "git send-email(往外发邮件)"
-  }
-  const h = subcommandAfter(s, "gh", GH_GLOBAL_VALUED, [])
-  if (h && h.sub) {
-    const scope = String(h.sub).toLowerCase()
-    const verb = String(h.rest || "").split(/\s+/)[0] || ""
-    if (scope === "api") return "gh api(可直接调远端写接口)"
-    if (GH_WRITE_SCOPES.includes(scope) && !GH_READ_VERBS.includes(String(verb).toLowerCase())) {
-      return "gh " + scope + " " + verb + "(改远端仓库内容)"
-    }
-  }
+  const byGitGh = gitGhWhy(s)
+  if (byGitGh) return byGitGh
   // 别名/配置绕道:git -c alias.x=push、git config alias.push 'push --mirror' 之后跑 git x
   if (GIT_ALIAS_RE.test(s)) return "用 git 别名/配置绕道推送"
   if (/\bhub\s+sync\b/i.test(s)) return "同步到远端分支"
   for (const [re, why] of OTHER_OUTWARD_RE) if (re.test(s)) return why
   if (/\b(npm|pnpm|yarn|bun)\s+publish\b/i.test(s)) return "发布包到 registry"
-  if (/\b(curl|wget|Invoke-RestMethod|Invoke-WebRequest|iwr)\b/i.test(s) && HTTP_WRITE_RE.test(s) && !LOCAL_HOST_RE.test(s)) {
-    return "往外部接口写数据"
+  if (!skipHttp) {
+    const why = httpWriteWhy(s)
+    if (why) return why
   }
-  if (INLINE_INTERP_RE.test(s) && (REMOTE_CALL_CODE_RE.test(s) || (HTTP_WRITE_RE.test(s) && !LOCAL_HOST_RE.test(s)))) {
-    // 解释器内联代码 + 远端调用:典型 `python -c "import requests;requests.post(...)"`
-    if (REMOTE_URL_RE.test(s) && !LOCAL_HOST_RE.test(s)) return "用内联脚本往外部接口写数据"
+  if (INLINE_INTERP_RE.test(s)) {
+    if (SPAWN_API_RE.test(s)) return "内联脚本里起子进程(命令要运行时才拼得出来,拿不准)"
+    if (ENCODED_CODE_RE.test(s)) return "内联脚本是编码过的,看不出内容(拿不准)"
   }
   if (OUTWARD_TEXT_VERB.test(s) && OUTWARD_TEXT_TARGET.test(s)) return "文案里明确要往仓库外发布/推送"
   return ""
@@ -1760,17 +2046,43 @@ export function enginePermissionConfig() {
   return { edit: "allow", webfetch: "allow", bash }
 }
 
-// 从权限/提问事件里挖出命令文本:字段名各版本不一样,全量序列化再扫最稳
+// 把事件里所有字符串叶子按字段值解码后收进 out(字段名各版本不一样,不按键名筛)。already 里是按字段判过的整段文本,跳过
+function collectEventText(v, out, already, depth) {
+  if (v == null || depth > 12) return
+  if (typeof v === "string") {
+    if (v && !already.includes(v)) out.push(v)
+    return
+  }
+  if (Array.isArray(v)) {
+    for (const x of v) collectEventText(x, out, already, depth + 1)
+    return
+  }
+  if (typeof v === "object") {
+    for (const x of Object.values(v)) collectEventText(x, out, already, depth + 1)
+    return
+  }
+  out.push(String(v))
+}
+
+// 从权限/提问事件里挖出命令文本:字段名各版本不一样,先按点名的字段逐个判,再把整个事件的文本兜底扫一遍
 export function detectOutwardWrite(evt) {
   const p = evt || {}
   const named = [p.patterns, p.pattern, p.command, p.cmd, p.text, p.input?.command, p.metadata?.command, p.args, p.title, p.description]
+  const judged = []
   for (const v of named) {
     const t = Array.isArray(v) ? v.join(" ") : String((v && typeof v === "object" && v.text) || v || "")
     if (!t) continue
     const why = outwardEvidence(t)
     if (why) return { outward: true, why, evidence: t.slice(0, 400) }
+    judged.push(t)
   }
-  const all = (() => { try { return JSON.stringify(p) } catch { return "" } })()
+  // 兜底:命令藏在没点名的字段里时,把所有字段的值解码后拼起来再扫(同一条命令不再重判第二遍)。
+  // 以前是 JSON.stringify(p) 之后扫,issue #26 改完本机豁免后这么扫会走样:序列化把引号变成 \"、换行变成 \n,
+  // 外壳还多出一层引号——带引号的那半段像是「引号没闭合」,本机 POST 后面接一条远端 GET 的两条命令被并成一次调用,
+  // 数据体里被转义的引号又把 a.b 这类词漏成主机名,本机请求在兜底这一遍被判成外发
+  const leaves = []
+  try { collectEventText(p, leaves, judged, 0) } catch { leaves.length = 0 }
+  const all = leaves.join(" ")
   const why = outwardEvidence(all)
   return why ? { outward: true, why, evidence: (p.patterns ? String(p.patterns) : all).slice(0, 400) } : { outward: false, why: "", evidence: "" }
 }
