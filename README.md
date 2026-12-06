@@ -104,13 +104,16 @@ python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build
 ```
 
 发布页上**两个文件要一起发**:`N.E.K.O.PluginWorkshop-Setup.exe` 与 `NEKO-runtimes-win-x64.zip`。v1.2.26 起安装包不带
-`_bin`(bun)、`_py`(Python)、`_site`,`start.cmd` 离了 bun 起不来,所以 v1.2.86 之前新机器用官方安装包装完启动不了;
+`_bin`(bun)、`_py`(Python)、`_site`,`start.cmd` 离了 bun 起不来,所以 v1.2.87 之前新机器用官方安装包装完启动不了;
 现在安装器发现缺运行时(新机器),会到同一个发布页下载运行时包(先码云、再 GitHub),核过钉在安装器里的 SHA256 再解进安装目录。
 已有的安装不动它原有的运行时,老用户更新时下载量不变(还是那一个 Setup.exe)。运行时不并进 Setup.exe 的原因、
 运行时包的名字不能撞上更新客户端挑资产正则的原因,都写在 `workbench/win_bundle.json` 的 `bundle` 段里,
 `test/win-runtimes.test.ts` 钉着这些口径。OpenCode 引擎(`_engine`)仍然不带:底座默认是随包的 ZCode。
 
-(旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。)
+(旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。
+IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报「命令行选项语法错误」,什么都不会装;工坊的内置更新
+和用户双击一样不带参数运行,装到 `%LOCALAPPDATA%\Programs\NEKOWorkshop`。要指定安装位置只能在命令提示符里
+`N.E.K.O.PluginWorkshop-Setup.exe /C:"install.cmd D:\某个文件夹"`——2026-12-06 用同配置的测试包实测。)
 
 ## Linux 版
 

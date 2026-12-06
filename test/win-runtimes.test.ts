@@ -324,6 +324,19 @@ describe("安装器 make-setup-iexpress.py:运行时包是必填,sha256 钉进 i
     expect(src).toContain('GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"')
     expect(read("workbench/build_win_runtimes.py")).toMatch(/for host in \("gitee\.com\/" \+ gitee_repo, "github\.com\/" \+ gh_repo\)/)
   })
+  test("安装包不接受普通参数:说明里不许再写「把文件夹拖到安装包上」,装到别处走外壳的 /C:", () => {
+    // 2026-12-06 用同配置的 IExpress 测试包实测:拖文件夹上去只会弹「命令行选项语法错误」,install.cmd 根本不运行;
+    // Setup.exe /C:"install.cmd D:某个文件夹" 才能把安装位置传进去(末尾的反斜杠原样传进来,所以模板开头去掉了它)
+    for (const rel of ["使用说明.txt", "README.md"]) {
+      const doc = read(rel)
+      expect(doc, rel + " 里又出现了把文件夹拖到安装包上的说法").not.toContain("把目标文件夹拖到安装包上")
+      expect(doc, rel + " 要写明装到别处的办法").toContain('/C:"install.cmd D:')
+    }
+    expect(read("使用说明.txt")).toContain("不接受普通参数")
+    expect(src).toContain("IExpress 外壳不接受普通参数")
+    // 工坊自己的内置更新也是不带参数启动安装器的
+    expect(read("wb-studio.mjs")).toContain('`"${sys}\\\\cmd.exe" /c start "" /wait "${filePath}"`')
+  })
 })
 
 describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的那些", () => {

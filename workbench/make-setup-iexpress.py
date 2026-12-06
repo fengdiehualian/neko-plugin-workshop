@@ -18,6 +18,14 @@ IExpress 是 Windows 自带的自解压打包器,产物同样是一个 exe,双�
 
 发布页地址由载荷里 BUILD_INFO.json 的 ref(发版时就是 vX.Y.Z 的标签)拼出来:ref 不是版本标签的
 开发构建没有可下载的运行时包,拒绝打安装器。
+
+安装包怎么被启动(2026-12-06 拿同配置的测试包实测,见 README「打包」一节):
+  * IExpress 外壳不接受普通参数——把文件夹拖到 Setup.exe 上,只会弹「命令行选项语法错误」,install.cmd
+    根本不会运行。用户双击、工坊的内置更新(start "" /wait Setup.exe)都是不带参数启动的,装到默认位置。
+  * 要装到别的文件夹,只能在命令提示符里用外壳自带的  Setup.exe /C:"install.cmd D:\某个文件夹" ;
+    这个路径末尾的反斜杠会原样传进来,所以 install.cmd 开头去掉了它。
+  * 双击时 install.cmd 的控制台窗口是可见的(ShowInstallProgramWindow=0 实测并不隐藏它):首装的下载
+    进度、失败后的提示和 pause 都靠这个窗口给人看。
 """
 import argparse
 import hashlib

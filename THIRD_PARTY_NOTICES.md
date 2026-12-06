@@ -268,8 +268,8 @@
 | `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 |
 
 `_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,
-check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.86 之前官方安装包只能给老用户升级,新机器装完启动不了**。
-v1.2.86 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,
+check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.87 之前官方安装包只能给老用户升级,新机器装完启动不了**。
+v1.2.87 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,
 核过钉在安装器里的 SHA256 再解进安装目录;已有的安装不动它原有的运行时。包内 `start.cmd` 是启动入口,只要求随包的 bun、node 与主程序在,不再要求引擎。
 
 ### 3.1 Windows 首装的运行时包 `NEKO-runtimes-win-x64.zip`
