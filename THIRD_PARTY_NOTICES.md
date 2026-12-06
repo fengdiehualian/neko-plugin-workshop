@@ -359,7 +359,7 @@ Linux 首装包**不带 `_engine`**。
 
 | 文件 | 字节 | SHA-256(现算) |
 |---|---|---|
-| `experts/neko-plugin-ops/references/neko-market-patterns.md` | 4484 | `f33a8c716f58c87ef239dab78c62a62d9f647cb7e3be6fc4838fd2b0f415d768` |
+| `experts/neko-plugin-ops/references/neko-market-patterns.md` | 4548 | `3d894196387c8d073d24e3f5ad1c2a5c7754f09a4bd6157d658a5ead1fd97d4b` |
 | `experts/neko-plugin-ops/references/neko-sources.md` | 4321 | `f1141873df69bd9fdf0587fcb0ee70c00758f10e36758dd6d4cef7515c318d8c` |
 | `experts/neko-plugin-ops/references/plugin-system-prompt-template.md` | 4591 | `9cac202208b9f5478e8e0c9df62f9061f6f504b57f4d41d8d41471605a87a617` |
 | `experts/neko-plugin-ops/references/system.llm` | 50125 | `82e012e0c7510af66e7b690370e1c8e79ff38b0bcd892f5e5adcb199d7a6d9d1` |

@@ -48,6 +48,11 @@ jobs:
       - name: 语料锁校验(离线,不联网)
         run: node workbench/fetch_corpus.cjs --locked --verify-only
 
+      # 第三方声明(issue #29 的漂移检查):THIRD_PARTY_NOTICES.md 与 workbench/notices.json 由 collect_notices.cjs 生成。
+      # 手改过已提交的声明、或改了被登记的文件却没重新生成,这里会红。只比对不写盘,不联网。
+      - name: 第三方声明漂移检查(生成器 --check)
+        run: node workbench/collect_notices.cjs --check
+
       - name: 静态交叉检查(页面 id / fetch 路由 / 标签配对 / 面板结构)
         run: python tools/static_check.py
 
