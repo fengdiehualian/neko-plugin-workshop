@@ -7,6 +7,11 @@ on:
     branches: [main]
   pull_request:
 
+# issue #29:按最小权限声明。这个工作流只读仓库、不发布、不写包,默认的写权限用不上,
+# 少给一份就少一份被第三方 action 滥用的面(linux-package.yml 早就是 contents: read)。
+permissions:
+  contents: read
+
 jobs:
   gates:
     name: 单测 + 静态门禁
