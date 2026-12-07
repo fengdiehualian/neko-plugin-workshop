@@ -444,8 +444,9 @@ config.nekoRepo = detectNekoRepo()
 if (!config.nekoRepo) {
   console.error("[wb-studio] ⚠ 未找到 N.E.K.O(插件 check/build 需要它)。")
   // 设置页「🧩 底座」页签里有「N.E.K.O 安装路径」这个输入框(保存即生效),先指到那里:
-  // 新装的机器上根本没有 wb-studio.config.json 这个文件,让人去填它等于指了一条不存在的路
-  console.error("[wb-studio]   请把本工坊文件夹放到 N.E.K.O 旁边,或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径")
+  // 新装的机器上根本没有 wb-studio.config.json 这个文件,让人去填它等于指了一条不存在的路;
+  // 用 Setup.exe 安装的工坊在固定的位置,也不再叫人挪文件夹
+  console.error("[wb-studio]   请到 设置 → 🧩 底座 里填 N.E.K.O 安装路径(用 Setup.exe 安装的工坊不用挪动文件夹)")
 } else {
   console.log(`[wb-studio] N.E.K.O: ${config.nekoRepo}`)
 }
@@ -2969,7 +2970,7 @@ loadCurrent();
 // 任务进行中(刷新页面后):恢复停止键并禁用发送,免得「停止键消失、再发消息 429」
 (async()=>{try{const h=await(await fetch('/api/health')).json();
   if(h.engineError){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ '+h.engineError;chat.insertBefore(d,chat.firstChild);}
-  if(h.neko===null||h.neko===undefined||h.neko===''){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ 未找到 N.E.K.O(插件的 check/build 需要它):请把工坊文件夹放到 N.E.K.O 旁边,或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径';chat.insertBefore(d,chat.firstChild);}
+  if(h.neko===null||h.neko===undefined||h.neko===''){const d=document.createElement('div');d.className='msg bot err';d.style.maxWidth='100%';d.textContent='⚠ 未找到 N.E.K.O(插件的 check/build 需要它):到 设置 → 🧩 底座 里填 N.E.K.O 的安装路径(用 Setup.exe 安装的工坊放在原处就行,不用挪)';chat.insertBefore(d,chat.firstChild);}
   if(h.busy){
     stopbtn.style.display='';
     b.disabled=true;
@@ -3308,6 +3309,8 @@ const HELP_DOC=[
   ]},
   {t:'排查指引',ls:[
     ${process.platform === "win32" ? "'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。'" : "'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,翻到最后几行——有报错就照着改(常见:这台机器没有图形桌面、或桌面没设默认浏览器;N.E.K.O 路径不对)。'"},
+    '没看到工坊窗口,或者工坊是在你平时的浏览器里以一个标签页打开的:这台电脑上没找到能开工坊窗口的浏览器,工坊就改用系统浏览器打开了,照常能用;这时工坊在后台运行,关掉标签页不会退出。',
+    '想再打开工坊页面:在浏览器地址栏输入 http://'+location.host+' 。想用工坊自己的窗口:在工坊文件夹里新建 wb-studio.config.json,内容写 {"browserExe": "浏览器的完整路径"}(路径里的 \\\\ 要写成 /),保存后重新打开工坊。',
     '想看完整说明:打开工坊文件夹里的「使用说明.txt」。'
   ]}
 ];
@@ -3357,7 +3360,7 @@ function renderBackend(){
   // N.E.K.O 探测结果一并亮出来:填没填、找没找到一目了然(check/build 插件都靠它)
   const nekoLine=baseState.nekoRepo
     ?'✅ N.E.K.O:'+esc(baseState.nekoRepo)
-    :'⚠️ 未找到 N.E.K.O(插件的 check/build 需要它):把工坊文件夹放到它旁边,或填上面的安装路径';
+    :'⚠️ 未找到 N.E.K.O(插件的 check/build 需要它):在上面的「N.E.K.O 安装路径」里填好,点「保存」(用 Setup.exe 安装的工坊不用挪动文件夹)';
   if(baseState.mode!=='zcode'){st.innerHTML='当前使用内置 OpenCode 引擎,与之前完全一致。<br>'+nekoLine;return}
   const z=baseState.zcode||{};
   const lbl=document.getElementById('baseZcodeLabel');

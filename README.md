@@ -241,7 +241,7 @@ MIT
 - 安装 ZCode 命令行版(`zcode` 在 PATH 里,或安装后在设置里填绝对路径)
 - 工坊 设置 → 🧩 底座 → 选 **ZCode** → 保存,下一个任务即由 ZCode 执行,无需重启
 - 调用契约:`zcode --prompt <任务书> --cwd <工作区> --mode yolo --output-format json [--resume <会话>]`
-- 模型与密钥由 ZCode 自己的配置管理,工坊的 API 设置只对 opencode 底座生效
+- 模型与密钥用的是工坊「🔌 API」页里**当前启用的那套**:每次发任务前,工坊按它现场生成 `runtime/zcode-provider.json`,经环境变量 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 交给 ZCode(接口类型固定写成 `openai-chat-completions`,服务地址、密钥、模型名取自那套 API);在工坊里换一套启用即可,不用另外配置 ZCode。新装的工坊默认就是 ZCode 底座,所以「首次配置」页照常要填
 - 会话续接走 `--resume`(工坊按会话存 `zcodeSessionId`,压缩上下文时一并重置)
 - 停止按钮 = 连子进程整树 taskkill;产物/改动文件沿用同一套扫描
 
