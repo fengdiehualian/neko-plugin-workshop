@@ -14,15 +14,35 @@ import { fileURLToPath } from "node:url"
 //   id 双保险     → 引导页 JS 引用的 id 在 HTML 全有定义(与 tools/static_check.py 的
 //                   $('x') 检查同一套口径;#probeTip 缺失那类「点按钮 null.style 抛错」
 //                   的回归要在测试层再被抓住一次)
+//   版本号        → 卡片上方那行「插件工坊 版本 X.Y.Z」(页面顶部,首屏就看得到):占位符 __WB_VERSION__ 已换成
+//                   APP_VERSION (= 实例目录 package.json 的 version,实例目录带上它与安装目录一致),
+//                   响应里不残留占位符;主页(PAGE)上没有这一行
 //   POST /api/setup → 假地址(127.0.0.1:1,连接立刻被拒)属软失败,配置照样落盘
 //   GET /         → 配置完成后变主页
+//   第一屏的结构   → 源码断言(不起实例):「模型名称」那一行的布局写法、两段折叠说明默认展开、卡片不比视口宽、
+//                   版本行在卡片上方
 //
-// 不覆盖:#probeBtn 的真网络点击(要真浏览器,由 tools/check-page.mjs 的引导页场景负责);
-// 这里只保证点击所依赖的 DOM(id 全有定义)真实存在。
+// 不覆盖:#probeBtn 的真网络点击与真实渲染下的几何尺寸(都要真浏览器,由 tools/check-page.mjs 的引导页场景负责);
+// 这里只保证点击所依赖的 DOM(id 全有定义)真实存在。真实布局(输入框宽度、按钮是否探出卡片、窄视口换行)
+// 的量测也在 tools/check-page.mjs(「引导页布局」各项),不进 CI —— 所以下面另有一条源码断言把关键写法钉住。
 // 起实例惯例照抄 wb-studio-upload.test.ts:临时目录 + 随机端口 + engineMode "cli" 不拉引擎,
 // token 落在 <临时目录>/runtime/studio-token.txt。
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+/** 与 APP_VERSION 同源:wb-studio.mjs 读的就是根目录 package.json 的 version。 */
+const APP_VER = String((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version?: string }).version || "")
+
+/** 从源码里抠出 SETUP_PAGE 模板求值后的 HTML(做法同 wb-studio-surface.test.ts:唯一插值 PROVIDER_PRESETS 用空数组打桩)。 */
+function setupPageHtml(): string {
+  const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+  const marker = "const SETUP_PAGE = `"
+  const start = src.indexOf(marker)
+  if (start < 0) throw new Error("SETUP_PAGE 模板没找到")
+  const bodyStart = start + marker.length
+  const bodyEnd = src.indexOf("`", bodyStart)
+  if (bodyEnd < 0) throw new Error("SETUP_PAGE 的收尾反引号没找到")
+  return eval("var PROVIDER_PRESETS=[];(`" + src.slice(bodyStart, bodyEnd) + "`)") as string
+}
 
 /** 拿一个空闲端口:先让 OS 分配,立刻释放,再交给被测进程。 */
 function freePort(): Promise<number> {
@@ -67,6 +87,8 @@ async function startStudio(): Promise<Setup> {
     copyFileSync(join(ROOT, "wb-studio.mjs"), join(dir, "wb-studio.mjs"))
     copyFileSync(join(ROOT, "wb-agent-lib.mjs"), join(dir, "wb-agent-lib.mjs"))
     cpSync(join(ROOT, "src"), join(dir, "src"), { recursive: true })
+    // package.json 也带上(安装目录里就有):引导页的版本号取自它(缺了只会落到兜底值 0.0.0,测不出占位符换得对不对)
+    copyFileSync(join(ROOT, "package.json"), join(dir, "package.json"))
     mkdirSync(join(dir, "workspace"), { recursive: true })
 
     const port = await freePort()
@@ -175,6 +197,12 @@ describe("wb-studio 首次配置页", () => {
       const missing = refs.filter((r) => !ids.has(r))
       expect(missing, "引导页 JS 引用了 HTML 没有的 id(点按钮会 null 抛错)").toEqual([])
 
+      // 2.5) 版本号:卡片上方那行「插件工坊 版本 X.Y.Z」。占位符 __WB_VERSION__ 必须已换成 APP_VERSION
+      //      (与 __WB_TOKEN__ 同一处替换),响应里不残留占位符;显示的就是 package.json 里的 version
+      expect(html, "__WB_VERSION__ 占位符没被替换(服务端漏了 .split().join(APP_VERSION) 那一步)").not.toContain("__WB_VERSION__")
+      expect(APP_VER, "package.json 里读不到 version,这条断言没法定版本号").toMatch(/^\d+\.\d+\.\d+/)
+      expect(html, "引导页应在卡片上方显示「插件工坊 版本 <package.json 的 version>」").toContain('<div class="ver">插件工坊 版本 ' + APP_VER + '</div>')
+
       // 3) POST /api/setup:地址用 127.0.0.1:1(连接立刻被拒)
       //    软失败不拦保存(isHardTestFail 只拦 401/403),配置照样落盘
       const r = await fetch(s.base + "/api/setup", {
@@ -209,6 +237,8 @@ describe("wb-studio 首次配置页", () => {
       const html2 = await home2.text()
       expect(html2, "配置完成后首页应变回主页").toContain('id="chat"')
       expect(html2, "引导页不该再出现").not.toContain('id="presets"')
+      // 版本行只加在引导页上:主页自己有更新页签显示版本,这里不该跟着多出一行
+      expect(html2, "主页(PAGE)不该出现引导页的版本行").not.toContain("插件工坊 版本")
 
       // 6) 全程服务没崩
       expect(s.child.exitCode).toBeNull()
@@ -216,4 +246,41 @@ describe("wb-studio 首次配置页", () => {
       await s.stop()
     }
   }, 90000)
+
+  test("第一屏的结构钉在源码里:「模型名称」一行不被挤扁、两段说明默认展开、卡片不比视口宽、版本行在卡片上方", () => {
+    // 为什么要有这条:首装第一屏曾经「模型名称」输入框只剩 30px 宽(提示字一个都看不见)、「探测可用模型」按钮占满一行
+    // 还探出卡片 5px,而上面那条端到端(只看 HTTP 与 id)和 tools/check-page.mjs 的点击用例全是绿的 —— 布局坏了,
+    // 点击照样点得动。真实几何由 tools/check-page.mjs 的「引导页布局」各项在浏览器里量(不进 CI);
+    // 这里钉住源码里的关键写法,改样式时不许静默退回去。
+    const html = setupPageHtml()
+
+    // 盒模型:卡片和输入框/下拉框/按钮一律 border-box。输入框曾比卡片内容区宽出内边距+边框 30px,顶着卡片右边框;
+    // 卡片的 560px 曾只是内容区宽,加上内边距和边框总宽 622px,视口窄于约 775px 时卡片比窗口还宽
+    expect(html, "卡片和 input/select/button 应统一 box-sizing:border-box").toContain(".card,input,select,button{box-sizing:border-box}")
+    expect(html, ".card 的宽度应仍是 min(560px,92vw)(现在含内边距和边框)").toContain(".card{width:min(560px,92vw);")
+
+    // 「模型名称」一行:允许换行;探测按钮宽度随内容、不伸不缩(不再沿用 button 的 width:100% —— 按钮不收缩,
+    // 会把同一行里 flex:1 的输入框压到内容宽 0);输入框有最小宽度,放不下就换行,而不是被挤扁。
+    // min-width 写成 min(<下限>px,100%):100% 是兜底,卡片再窄输入框也不会溢出。下限与 check-page 的
+    // 「输入框宽度 ≥ 200px」同一口径(提示字实测约 272px 宽,现值 320 让提示字完整可见)
+    expect(html, "「模型名称」一行应允许换行(flex-wrap:wrap)").toMatch(/<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">\s*<input id="m"/)
+    const minW = Number((html.match(/<input id="m"[^>]*style="flex:1;min-width:min\((\d+)px,100%\)">/) || [])[1])
+    expect(minW, "#m 的 min-width 应写成 min(<下限>px,100%),下限不小于 200").toBeGreaterThanOrEqual(200)
+    expect(html, "#probeBtn 应宽度随内容、不伸不缩").toMatch(/<button id="probeBtn"[^>]*style="width:auto;flex:0 0 auto;white-space:nowrap">/)
+
+    // 两段折叠说明默认展开,「怎么获得 API Key」里带费用说明
+    expect(html.match(/<details open[ >]/g)?.length, "两段折叠说明都应带 open").toBe(2)
+    expect(html, "不带 open 的 <details> 不该再有").not.toMatch(/<details(?: style="[^"]*")?>/)
+    expect(html).toContain("模型服务一般按用量计费,不少服务商提供免费额度,具体以服务商官网为准")
+
+    // 术语解释:副标题说清哈基米是谁;接口类型下面解释中转站
+    expect(html).toContain("第一次使用,先用 1 分钟告诉哈基米(工坊里的 AI 助手)怎么连模型服务")
+    expect(html, "id=protoTip 应解释中转站").toMatch(/id="protoTip">[^<]*中转站是替你转接模型服务的第三方平台/)
+
+    // 版本行在卡片上方(<body> 之后、卡片之前);body 是纵向 flex,它才排在卡片正上方并居中 —— 这页比一屏高,
+    // 放卡片下面要滚到最底才看得到。占位符原样写进模板,服务首页时替换(替换对不对见上面端到端那一条);
+    // 真实几何(版本行在卡片上边之上、首屏可见)由 tools/check-page.mjs 量
+    expect(html, "版本行应紧接在 <body> 之后、卡片之前").toMatch(/<body>\s*<div class="ver">插件工坊 版本 __WB_VERSION__<\/div>\s*<div class="card">/)
+    expect(html, "body 应是纵向 flex 且水平居中(版本行才会排在卡片正上方)").toMatch(/body\{[^}]*flex-direction:column;align-items:center;justify-content:center\}/)
+  })
 })

@@ -1525,16 +1525,32 @@ function softWarning(test) {
 }
 
 // ---------- 引导页(首次配置模型服务) ----------
+// 这页是新用户装好工坊看到的第一屏。说明写在模板外面:写进模板的注释会跟着发到页面上。
+// 「模型名称」那一行(输入框 + 「探测可用模型」按钮)的布局要点,改之前先看:
+//   · 探测按钮不能沿用 button 的 width:100%:按钮不收缩,会把同一行里 flex:1 的输入框压到内容宽 0
+//     (输入框只剩内边距+边框共 30px,提示字一个都看不见),自己占满一整行还探出卡片边框。
+//     现在它宽度随内容(flex:0 0 auto),输入框占剩余宽度。
+//   · 输入框的 min-width 是个下限(min(320px,100%)):放不下时整行 flex-wrap 换行,按钮掉到下一行,
+//     而不是把输入框挤扁。320 的来历:提示字「例如 gpt-4o / deepseek-chat / kimi-k3 等」实测约 272px 宽,
+//     加左右内边距和边框 30px —— 比这再窄提示字就被截断了。写回 min-width:0 就永远不换行,等于回到第一种坏法。
+//   · 卡片和 input/select/button 一律 border-box:输入框不再比卡片内容区宽出内边距+边框那 30px;
+//     卡片的 560px 含内边距和边框(内容区 498px),窄窗口下随 92vw 收缩。以前内容区 560px、总宽 622px,
+//     视口窄于约 775px 时卡片比窗口还宽:左边框被裁掉,底下出横向滚动条。
+//   · 卡片正上方的版本号是占位符 __WB_VERSION__,服务首页时换成 APP_VERSION(与 __WB_TOKEN__ 同一处替换)。
+//     放在卡片上方是因为这页比一屏高:放卡片下面要滚到最底才看得到。
+//     body 是纵向 flex(column):版本行在上、卡片在下,各自水平居中;内容比一屏高时从页面顶部排下来。
 const SETUP_PAGE = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>N.E.K.O. 插件工坊 · 首次配置</title>
 <style>
-  body{margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;background:#fff7f9;color:#3d2b33;min-height:100vh;display:flex;align-items:center;justify-content:center}
+  body{margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;background:#fff7f9;color:#3d2b33;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center}
   .card{width:min(560px,92vw);background:#fff;border:1px solid #ffd3e2;border-radius:20px;padding:28px 30px;box-shadow:0 8px 30px rgba(226,81,127,.12)}
+  .ver{margin:14px 0 10px;font-size:12px;color:#a08a92}
   h1{margin:0 0 4px;font-size:20px}.sub{color:#b86b8a;font-size:13px;margin-bottom:20px}
   label{display:block;font-size:13px;font-weight:700;margin:14px 0 6px}
   .tip{font-size:12px;color:#a08a92;margin-top:4px}
+  .card,input,select,button{box-sizing:border-box}
   input,select{width:100%;border:2px solid #ffc3d8;border-radius:12px;padding:11px 13px;font-size:14px;font-family:inherit;outline:none;background:#fff}
   input:focus,select:focus{border-color:#ff7ba9}
   button{width:100%;margin-top:22px;border:0;background:#ff7ba9;color:#fff;border-radius:14px;padding:13px;font-size:15px;font-weight:700;cursor:pointer;font-family:inherit}
@@ -1551,9 +1567,10 @@ const SETUP_PAGE = `<!doctype html>
   .pchip{display:inline-block;border:1px solid #f3b0c4;background:#fff;border-radius:999px;padding:6px 13px;font-size:12.5px;cursor:pointer;user-select:none;color:#8a4a63}
   .pchip:hover{background:#fdeef4;border-color:#e2517f;color:#c93a68}
 </style></head><body>
+<div class="ver">插件工坊 版本 __WB_VERSION__</div>
 <div class="card">
   <h1>🐱 欢迎来到插件工坊</h1>
-  <div class="sub">第一次使用,先用 1 分钟告诉哈基米怎么连模型服务</div>
+  <div class="sub">第一次使用,先用 1 分钟告诉哈基米(工坊里的 AI 助手)怎么连模型服务</div>
   <div class="tip" style="margin-top:14px">💡 常用服务商,点一下自动填好服务地址(密钥和模型名称去官网查):</div>
   <div id="presets" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 2px"></div>
   <div class="tip" id="presetTip" style="display:none"></div>
@@ -1568,22 +1585,22 @@ const SETUP_PAGE = `<!doctype html>
     <option value="xai">xAI (Grok)</option>
     <option value="openai_official">OpenAI 官方</option>
   </select>
-  <div class="tip" id="protoTip">不清楚选哪个就保持默认「OpenAI 兼容」——DeepSeek、Kimi、通义、智谱、各类中转站都属于它</div>
+  <div class="tip" id="protoTip">不清楚选哪个就保持默认「OpenAI 兼容」——DeepSeek、Kimi、通义、智谱、各类中转站都属于它。中转站是替你转接模型服务的第三方平台</div>
   <label>模型服务地址(Base URL)<span id="urlReq" style="color:#e2517f"> *必填</span></label>
   <input id="u" placeholder="例如 https://api.example.com/v1" autocomplete="off">
   <div class="tip" id="urlTip">服务商文档给到的接口地址,通常以 /v1 结尾(具体以你的服务商说明为准)</div>
   <label>API 密钥(API Key)<span style="color:#e2517f"> *必填</span></label>
   <input id="k" type="password" placeholder="粘贴你的密钥" autocomplete="off">
   <div class="tip">在你的模型服务商控制台创建,一般以 sk- 开头</div>
-  <details style="margin-top:2px"><summary style="cursor:pointer;color:#a08a92;font-size:12.5px">这是什么?怎么获得 API Key?</summary>
+  <details open style="margin-top:2px"><summary style="cursor:pointer;color:#a08a92;font-size:12.5px">这是什么?怎么获得 API Key?</summary>
     <div class="tip" style="margin-top:6px">
-      API Key 是模型服务商发给你的「进门钥匙」,一串以 sk- 开头的字符。获得步骤:① 注册服务商账号(点上面的常用服务商可自动填服务地址)→ ② 完成实名认证,充值或使用免费额度 → ③ 到控制台的「API Key / 密钥管理」页面创建一个 → ④ 复制粘贴到上面的输入框。密钥只保存在本机的 runtime 文件夹里,不会上传。
+      API Key 是模型服务商发给你的「进门钥匙」,一串以 sk- 开头的字符。模型服务一般按用量计费,不少服务商提供免费额度,具体以服务商官网为准。获得步骤:① 注册服务商账号(点上面的常用服务商可自动填服务地址)→ ② 完成实名认证,充值或使用免费额度 → ③ 到控制台的「API Key / 密钥管理」页面创建一个 → ④ 复制粘贴到上面的输入框。密钥只保存在本机的 runtime 文件夹里,不会上传。
     </div>
   </details>
   <label>模型名称(Model ID)<span style="color:#e2517f"> *必填</span></label>
-  <div style="display:flex;gap:6px;align-items:center">
-    <input id="m" placeholder="例如 gpt-4o / deepseek-chat / kimi-k3 等" autocomplete="off" style="flex:1;min-width:0">
-    <button id="probeBtn" class="ghost" style="white-space:nowrap;flex-shrink:0">🔍 探测可用模型</button>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+    <input id="m" placeholder="例如 gpt-4o / deepseek-chat / kimi-k3 等" autocomplete="off" style="flex:1;min-width:min(320px,100%)">
+    <button id="probeBtn" class="ghost" style="width:auto;flex:0 0 auto;white-space:nowrap">🔍 探测可用模型</button>
   </div>
   <select id="modelSelect" style="display:none;width:100%;margin-top:4px"></select>
   <div class="tip" id="probeTip" style="display:none"></div>
@@ -1591,7 +1608,7 @@ const SETUP_PAGE = `<!doctype html>
   <button id="go">保存并进入工坊 →</button>
   <button id="try" class="ghost">🔌 先测一下能不能连上</button>
   <div id="msg" class="msg"></div>
-  <details><summary>什么是「OpenAI 兼容格式」?</summary>
+  <details open><summary>什么是「OpenAI 兼容格式」?</summary>
     <div style="line-height:1.9;margin-top:8px">
       大多数模型服务商都提供 OpenAI 兼容接口:只要有<b>接口地址(Base URL)</b>、<b>API 密钥</b>和<b>模型名称</b>
       这三样就能接入。具体取值请查看你的服务商文档,或询问你的服务商客服。
@@ -5458,8 +5475,9 @@ const srv = createServer(async (req, res) => {
       // 断点续装:页面第一次被打开(=窗口真起来了)再查没装完的已验证更新
       if (!pendingResumeArmed) { pendingResumeArmed = true; setTimeout(() => { resumePendingUpdate() }, 2500) }
       // 未配置密钥时优先展示引导页;页面内嵌启动时随机 token(__WB_TOKEN__ 占位符注入)
+      // 引导页卡片上方的版本号(__WB_VERSION__ 占位符)在同一处换成 APP_VERSION;主页没有这个占位符,不受影响
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      res.end(((hasValidKey() || cliEngineReady()) ? PAGE : SETUP_PAGE).split("__WB_TOKEN__").join(API_TOKEN))
+      res.end(((hasValidKey() || cliEngineReady()) ? PAGE : SETUP_PAGE).split("__WB_TOKEN__").join(API_TOKEN).split("__WB_VERSION__").join(APP_VERSION))
       return
     }
     if (req.method === "POST" && url.pathname === "/api/setup") {

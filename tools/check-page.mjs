@@ -227,10 +227,13 @@ await send("Log.enable")
 
 // ---------- 3. 打开页面 ----------
 // --viewport 1024x700:模拟不同窗口尺寸(缩放相关的 bug 往往只在窄屏/矮屏出现)
+// VIEW_METRICS 留着:引导页的窄视口检查会临时把视口切到 400px 宽,量完按它还原
 const VIEW = arg("viewport", "")
+let VIEW_METRICS = null
 if (VIEW && /^\d+x\d+$/.test(VIEW)) {
   const [w, h] = VIEW.split("x").map(Number)
-  await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false })
+  VIEW_METRICS = { width: w, height: h, deviceScaleFactor: 1, mobile: false }
+  await send("Emulation.setDeviceMetricsOverride", VIEW_METRICS)
 }
 await send("Page.navigate", { url: BASE + "/" })
 await send("Runtime.evaluate", { expression: "1" }) // 触发一次,确保上下文就绪
@@ -295,6 +298,55 @@ if (EVAL_ONLY) {
 let result
 if (isSetup) {
   // 首次配置页(没配密钥时出现):预设芯片 / 协议联动 / 先测一下 / 保存
+  // 布局检查(首装缺陷的回归网):新用户看到的第一屏曾经是「模型名称」输入框只剩 30px 宽(提示字一个都看不见)、
+  // 「探测可用模型」按钮占满一行还探出卡片 5px,而这一支的点击用例全绿 —— 点击看得出「能不能用」,
+  // 看不出「挤成什么样」。所以先量几何再点,分两段:
+  //   · 当前视口(发布流程不传 --viewport,就是起无头浏览器用的那个 1280×900 窗口):在下面页面内函数的开头量;
+  //   · 窄视口(400px 宽):这里先把视口切过去量,量完还原。
+  // 两段都在所有点击之前:「保存并进入」与 403 自愈会让页面 reload,reload 之后量的就不是首屏了。
+  // 卡片内容区的右边缘 = 卡片右边缘 - 右边框 - 右内边距;输入框和按钮是 border-box,右边缘不该越过它。
+  const narrow = await (async () => {
+    await send("Emulation.setDeviceMetricsOverride", { width: 400, height: 900, deviceScaleFactor: 1, mobile: false })
+    await sleep(300)
+    const rows = await evalJs(`(() => {
+      const R = [];
+      const pass = (n, d = '') => R.push({ name: n, ok: true, detail: d });
+      const fail = (n, d = '') => R.push({ name: n, ok: false, detail: d });
+      const $ = (s) => document.querySelector(s);
+      const r1 = (v) => Math.round(v * 10) / 10;
+      const vw = '视口 ' + window.innerWidth + 'px';
+      const card = $('.card');
+      if (!card || !$('#m') || !$('#probeBtn')) {
+        fail('引导页布局(窄视口 400px) 量不到卡片/输入框/按钮', 'card=' + !!card + ' m=' + !!$('#m') + ' btn=' + !!$('#probeBtn'));
+        return R;
+      }
+      const cs = getComputedStyle(card), cr = card.getBoundingClientRect();
+      const contentLeft = cr.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+      const contentRight = cr.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight);
+      const m = $('#m').getBoundingClientRect(), btn = $('#probeBtn').getBoundingClientRect();
+      btn.top >= m.bottom
+        ? pass('引导页布局(窄视口 400px) 「探测可用模型」按钮换到下一行', '输入框底 ' + r1(m.bottom) + ' / 按钮顶 ' + r1(btn.top) + '(' + vw + ')')
+        : fail('引导页布局(窄视口 400px) 「探测可用模型」按钮换到下一行', '按钮还在输入框同一行:输入框宽 ' + r1(m.width) + ' 按钮宽 ' + r1(btn.width) + '(' + vw + ')');
+      Math.min(m.left, btn.left) >= contentLeft - 0.5 && Math.max(m.right, btn.right) <= contentRight + 0.5
+        ? pass('引导页布局(窄视口 400px) 整行不超出卡片', '行 ' + r1(Math.min(m.left, btn.left)) + '~' + r1(Math.max(m.right, btn.right)) + ' 内容区 ' + r1(contentLeft) + '~' + r1(contentRight))
+        : fail('引导页布局(窄视口 400px) 整行不超出卡片', '行 ' + r1(Math.min(m.left, btn.left)) + '~' + r1(Math.max(m.right, btn.right)) + ' 内容区 ' + r1(contentLeft) + '~' + r1(contentRight));
+      // 卡片自己也不许比视口宽:卡片是 border-box(560px 含内边距和边框),窄窗口下随 92vw 收缩。
+      // 以前内容区就 560px、总宽 622px,400px 宽的视口里左边框被裁掉,底下还出横向滚动条
+      const de = document.documentElement;
+      const cardPos = '卡片 ' + r1(cr.left) + '~' + r1(cr.right) + '(' + vw + '),scrollWidth ' + de.scrollWidth + ' / clientWidth ' + de.clientWidth;
+      cr.left >= -0.5 && cr.right <= window.innerWidth + 0.5 && de.scrollWidth <= de.clientWidth
+        ? pass('引导页布局(窄视口 400px) 卡片不超出视口、无横向滚动条', cardPos)
+        : fail('引导页布局(窄视口 400px) 卡片不超出视口、无横向滚动条', cardPos);
+      return R;
+    })()`)
+    // 还原视口:调用方传了 --viewport 就还原成它,否则清掉覆盖(回到窗口自身的大小)
+    if (VIEW_METRICS) await send("Emulation.setDeviceMetricsOverride", VIEW_METRICS)
+    else await send("Emulation.clearDeviceMetricsOverride")
+    await sleep(300)
+    return rows
+  })()
+  // 版本号:页面上显示的要与服务端一致。GET /api/update 是只读快照(POST action=check 才联网),current 即 APP_VERSION
+  const REAL_VERSION = String(((await localReq("/api/update", { timeout: 8000 })).json || {}).current || "")
   result = await evalJs(`(async () => {
     const R = [];
     const pass = (n, d = '') => R.push({ name: n, ok: true, detail: d });
@@ -303,6 +355,65 @@ if (isSetup) {
     const $$ = (s) => [...document.querySelectorAll(s)];
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const calls = () => window.__calls || [];
+
+    // 布局(当前视口;所有点击之前先量,此时 DOM 还是首屏)。取法与上面窄视口那段相同:各元素的 getBoundingClientRect(),
+    // 以卡片为参照
+    {
+      const card = $('.card');
+      if (!card || !$('#m') || !$('#probeBtn') || !$('#u') || !$('#k')) {
+        fail('引导页布局 量不到卡片/输入框/按钮', 'card=' + !!card + ' m=' + !!$('#m') + ' btn=' + !!$('#probeBtn') + ' u=' + !!$('#u') + ' k=' + !!$('#k'));
+      } else {
+        const r1 = (v) => Math.round(v * 10) / 10;
+        const vw = '视口 ' + window.innerWidth + 'px';
+        const cs = getComputedStyle(card), cr = card.getBoundingClientRect();
+        const contentRight = cr.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight);
+        const m = $('#m').getBoundingClientRect(), btn = $('#probeBtn').getBoundingClientRect();
+        const urlIn = $('#u').getBoundingClientRect(), keyIn = $('#k').getBoundingClientRect();
+        m.width >= 200
+          ? pass('引导页布局 「模型名称」输入框宽度 ≥ 200px', '宽 ' + r1(m.width) + 'px(' + vw + ')')
+          : fail('引导页布局 「模型名称」输入框宽度 ≥ 200px', '宽只有 ' + r1(m.width) + 'px(' + vw + ')');
+        btn.right <= cr.right + 0.5
+          ? pass('引导页布局 「探测可用模型」按钮不探出卡片', '按钮右 ' + r1(btn.right) + ' / 卡片右 ' + r1(cr.right) + ',按钮宽 ' + r1(btn.width) + 'px')
+          : fail('引导页布局 「探测可用模型」按钮不探出卡片', '按钮右 ' + r1(btn.right) + ' 超出卡片右 ' + r1(cr.right) + ' ' + r1(btn.right - cr.right) + 'px,按钮宽 ' + r1(btn.width) + 'px');
+        Math.max(urlIn.right, keyIn.right) <= contentRight + 0.5
+          ? pass('引导页布局 Base URL / API 密钥输入框不超出卡片内容区', '右 ' + r1(urlIn.right) + ' / ' + r1(keyIn.right) + ',内容区右 ' + r1(contentRight))
+          : fail('引导页布局 Base URL / API 密钥输入框不超出卡片内容区', '右 ' + r1(urlIn.right) + ' / ' + r1(keyIn.right) + ' 超出内容区右 ' + r1(contentRight) + ' ' + r1(Math.max(urlIn.right, keyIn.right) - contentRight) + 'px');
+      }
+    }
+    // 两段折叠说明默认展开(新用户第一眼就该看到「怎么获得 API Key」和「什么是 OpenAI 兼容格式」)
+    {
+      const dts = $$('.card details');
+      const shut = ['怎么获得 API Key', 'OpenAI 兼容格式'].filter((t) => !dts.some((d) => (d.querySelector('summary') || { textContent: '' }).textContent.includes(t) && d.open));
+      shut.length === 0
+        ? pass('引导页布局 两段折叠说明默认展开', dts.length + ' 段')
+        : fail('引导页布局 两段折叠说明默认展开', '没展开: ' + shut.join('、') + '(共 ' + dts.length + ' 段)');
+    }
+    // 版本号:卡片上方那行「插件工坊 版本 X.Y.Z」,X.Y.Z 要与服务端一致(占位符 __WB_VERSION__ 没换掉 / 换错都在这里红)
+    {
+      const verEl = $('.ver');
+      const verTxt = verEl ? (verEl.textContent || '').trim() : '';
+      const shown = (verTxt.match(/^插件工坊 版本 (\\d+\\.\\d+\\.\\d+)$/) || [])[1] || '';
+      const real = '${REAL_VERSION}';
+      shown && shown === real
+        ? pass('引导页布局 显示版本号(与服务端一致)', verTxt)
+        : fail('引导页布局 显示版本号(与服务端一致)', (verEl ? '页面是 ' + JSON.stringify(verTxt) : '找不到 .ver') + (real ? ',服务端是 ' + JSON.stringify(real) : ';GET /api/update 没取到 current,服务端版本不明'));
+    }
+    // 版本号的位置:卡片正上方、水平居中,整行在卡片上边之上,并且落在首屏里。这页比一屏高,
+    // 版本行放卡片下面时要滚到最底才看得到 —— 挪到上方就是为了首屏能知道版本
+    {
+      const r1 = (v) => Math.round(v * 10) / 10;
+      const cardEl = $('.card'), verEl = $('.ver');
+      if (!cardEl || !verEl) {
+        fail('引导页布局 版本行在卡片正上方居中(首屏可见)', 'card=' + !!cardEl + ' ver=' + !!verEl);
+      } else {
+        const cr = cardEl.getBoundingClientRect(), vr = verEl.getBoundingClientRect();
+        const off = Math.abs((vr.left + vr.right) / 2 - (cr.left + cr.right) / 2);
+        const where = '版本行 ' + r1(vr.top) + '~' + r1(vr.bottom) + ',卡片 top ' + r1(cr.top) + ',间距 ' + r1(cr.top - vr.bottom) + 'px,居中偏差 ' + r1(off) + 'px,视口高 ' + window.innerHeight;
+        vr.bottom <= cr.top + 0.5 && off <= 1 && vr.bottom <= window.innerHeight
+          ? pass('引导页布局 版本行在卡片正上方居中(首屏可见)', where)
+          : fail('引导页布局 版本行在卡片正上方居中(首屏可见)', where);
+      }
+    }
 
     const chips = $$('.pchip');
     chips.length >= 4 ? pass('服务商预设芯片', chips.length + ' 个') : fail('服务商预设芯片', '只有 ' + chips.length + ' 个');
@@ -434,6 +545,8 @@ if (isSetup) {
 
     return R;
   })()`)
+  // 窄视口那两项先量(时间上在前),排在本支结果末尾:报告里先读首屏(当前视口)的布局,再读窄屏的
+  result = [...result, ...narrow]
 } else {
 result = await evalJs(`(async () => {
   const R = [];
