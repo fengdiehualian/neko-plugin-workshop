@@ -422,7 +422,10 @@ describe("第三方声明的生成器与手写段(issue #17/#29/#51)", () => {
         "  if (mode === \"edit\") return out.replace(\"## 0. \u91cd\u8981\", \"## 0. \u91cd\u8981(\u624b\u6539\u8fc7)\")",
         "  if (mode === \"date\") return out.replace(/\u751f\u6210\u4e8e:\\d{4}-\\d{2}-\\d{2}/, \"\u751f\u6210\u4e8e:1999-01-01\")",
         "  if (mode === \"crlf\") return out.replace(/\\r\\n/g, \"\\n\").replace(/\\n/g, \"\\r\\n\")",
-        "  return out",
+        // none / shuffle:把已提交文件末行的「生成于」换成今天的日期(与生成器同一个算法)。过了生成那一天,这一行必然
+        // 与生成器输出的不同,而那不是内容的差异(由下面 date 那条用例单独验);对齐成同一天,这两条用例才能钉住
+        // 「逐字节一致」这句原话——否则它们只在生成文件的那一天能过
+        "  return out.replace(/\u751f\u6210\u4e8e:\\d{4}-\\d{2}-\\d{2}/, \"\u751f\u6210\u4e8e:\" + new Date().toISOString().slice(0, 10))",
         "}",
         // shuffle:目录列表一律倒着给。Windows 的 NTFS 与 Linux 的 ext4 给的顺序本来就不同(CI 上红过一次),
         // 生成器自己排好序之后,结果不能随文件系统的顺序变

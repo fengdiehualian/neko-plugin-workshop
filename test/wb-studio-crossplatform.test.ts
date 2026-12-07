@@ -771,10 +771,10 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     expect(openWin).toContain('child.on("error", (e) => {')
     expect(openWin).toContain("if (spawnFailed) return")
     // 找不到浏览器时锁文件写空串;浏览器起不来时把已经写进去的路径改回空串(启动脚本下次见到空串会改走系统浏览器:
-    // start.sh 对空串、失效路径都这样处理,start.cmd 现在同样)——
-    // 这一步只在别的平台上做,Windows 那边不动(原因见源码那一段注释)
+    // start.sh 对空串、失效路径都这样处理,start.cmd 现在同样)——两个平台一起改,不分 Windows
     expect(openWin).toContain('writeFileSync(STUDIO_LOCK, exe || "", "utf8")')
-    expect(openWin).toContain('if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {} }')
+    expect(openWin).toContain('try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {}')
+    expect(openWin).not.toContain('if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK')
   })
 
   /** 把 findChromium 的函数体原文抠出来,换上桩再跑。
@@ -922,10 +922,11 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     const baseTab = between('<div class="sp-body" id="tab-base"', '<div class="sp-body" id="tab-run"')
     expect(baseTab).toContain("N.E.K.O 安装路径")
     expect(baseTab).toContain('<input id="nekoRepo"')
-    expect(src).toContain("或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径")
+    // 日志里那句:先指到设置页;用 Setup.exe 安装的工坊在固定的位置,不再叫人挪文件夹,也不指默认不存在的配置文件
+    expect(src).toContain("请到 设置 → 🧩 底座 里填 N.E.K.O 安装路径(用 Setup.exe 安装的工坊不用挪动文件夹)")
     expect(src).not.toContain("或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
-    // 页面上那条同义的横幅说的也是「填上面的安装路径」,和这句口径一致
-    expect(src).toContain("把工坊文件夹放到它旁边,或填上面的安装路径")
+    // 页面上那条同义的横幅说的也是「到设置里填」,和这句口径一致
+    expect(src).toContain("到 设置 → 🧩 底座 里填 N.E.K.O 的安装路径")
     // 语料提示:开头就写明可以忽略;给开发者留 fetch_corpus.cjs 这条线索
     const notice = between("function corpusNotice()", "function currentProvider()")
     expect(notice).toContain("[提示,可忽略] 安装包不带市场语料 market-corpus,不影响使用")

@@ -8016,10 +8016,9 @@ function openWorkshopWindow(url) {
       spawnFailed = true
       console.warn(`[wb-studio] 内置窗口起不来(${e.message}),改用系统浏览器`)
       // 锁文件是在起浏览器之前写下的浏览器路径。这个浏览器起不来,启动脚本下次照着它还是开不了 —— 改回空串,
-      // start.sh 见到空串会改用系统浏览器(找不到浏览器时写的本来就是空串,是同一种状态)。
-      // 只在非 Windows 上改:Windows 这一支保持原样,锁里仍留着这个起不来的路径(start.cmd 下次照它去开,开不了,
-      // 也不退回系统浏览器)。两边因此不一致;要对齐得连同 test/wb-studio-crossplatform.test.ts 里钉着这一行的断言一起改
-      if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {} }
+      // start.cmd / start.sh 见到空串都会改用系统浏览器(找不到浏览器时写的本来就是空串,是同一种状态)。
+      // 以前 Windows 上不改,因为那时 start.cmd 把空串当成过期锁;现在它对空串也是改用系统浏览器,所以两个平台一起改
+      try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {}
       openSystemBrowser(url)
     })
     // 关窗即安全退出:用户关掉工坊窗口 = 停引擎 + 释放端口 + 收干净子进程
