@@ -366,7 +366,7 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
     return { pidFile, argsFile }
   }
 
-  test.skipIf(WIN)("找不到浏览器也找不到 xdg-open(精简桌面/WSL):日志里说一声,服务照常活着,锁文件不写浏览器路径", async () => {
+  test.skipIf(WIN)("强制走系统浏览器、又找不到 xdg-open(精简桌面/WSL):日志里说清原因,服务照常活着,锁文件只写真找到的浏览器路径", async () => {
     const s = await startStudio({
       prepare: (dir) => { emptyBin(dir) },
       // openMode browser:不管机器上装没装浏览器都走「系统浏览器」这条回退
@@ -383,16 +383,23 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       expect(s.out()).toContain("没能打开系统浏览器(找不到 xdg-open,或这个桌面没设默认浏览器)")
       expect(s.out()).not.toContain("没能打开系统浏览器(xdg-open 退出码")
       expect(s.out()).toContain(`请在终端里执行 xdg-open "${s.base}"`)
-      // 回退不再静默(以前这一支一个字都不写):日志里说清是没找到浏览器才改用系统浏览器、地址是多少、
-      // 关标签页不会退出工坊、怎么退出、想换回应用窗口该填什么
-      expect(s.out()).toContain(`没找到能开工坊窗口的浏览器,改用系统默认浏览器打开对话页: ${s.base}(没弹出来的话,把这个地址粘到浏览器里打开)`)
+      // 回退不再静默(以前这一支一个字都不写):日志里说清为什么改用系统浏览器、地址是多少、关标签页不会退出工坊、怎么退出。
+      // 原因照实际写,分两种。常见路径上有浏览器的机器(GitHub 的 runner 就有:LINUX_CHROMIUM_FILES 不看 PATH,这个用例拦不住)
+      // 走到系统浏览器只可能是因为配置选了 openMode=browser——照实说;一台都没有(精简桌面/WSL)才说「没找到」,
+      // 并教人想换回应用窗口该填什么
+      const fixed = FIXED.find((p) => existsSync(p))
+      if (fixed) {
+        expect(s.out()).toContain(`配置 openMode=browser:用系统默认浏览器打开对话页: ${s.base}`)
+        expect(s.out()).not.toContain("没找到能开工坊窗口的浏览器")
+      } else {
+        expect(s.out()).toContain(`没找到能开工坊窗口的浏览器,改用系统默认浏览器打开对话页: ${s.base}(没弹出来的话,把这个地址粘到浏览器里打开)`)
+        expect(s.out()).toContain("把 browserExe 填成浏览器的完整路径,再重新打开工坊")
+        // 没选 openMode=browser,原因就不许说成是配置选的
+        expect(s.out()).not.toContain("配置 openMode=browser")
+      }
       expect(s.out()).toContain("关掉浏览器标签页不会退出它;要退出:先等手头的任务做完,再在终端里运行 pkill -f wb-studio.mjs")
-      expect(s.out()).toContain("把 browserExe 填成浏览器的完整路径,再重新打开工坊")
-      // 没选 openMode=browser,原因就不许说成是配置选的
-      expect(s.out()).not.toContain("配置 openMode=browser")
       // 锁文件照写(没准是上次异常退出留下的),但浏览器路径只在真找到时才写
       const lock = readFileSync(join(s.dir, "runtime", "studio.lock"), "utf8")
-      const fixed = FIXED.find((p) => existsSync(p))
       expect(lock).toBe(fixed || "")
     } finally {
       await s.stop()
