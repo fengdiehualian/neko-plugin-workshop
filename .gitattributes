@@ -34,6 +34,7 @@ workbench/sync_instance.py export-ignore
 workbench/update_sign.cjs export-ignore
 workbench/collect_notices.cjs export-ignore
 workbench/notes-*.md export-ignore
+workbench/code-signing-signpath.md export-ignore
 workbench/cr_*.cjs export-ignore
 # Linux 首装包的组装脚本与来源登记:同样只在构建机(GitHub Actions 的 ubuntu runner)上用,
 # 不随包。不排除的话它们会进 git archive 的导出,build_payload.py 按白名单拒出 Windows 载荷。
