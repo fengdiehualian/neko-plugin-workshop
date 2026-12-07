@@ -26,7 +26,7 @@ CLI 入口  →  发布  →  校验  →  生成  →  契约  →  外部依�
 | **校验** | `/api/test`、`neko_plugin_cli check` 调用、结构化 issues | 未拆 |
 | **发布** | `update` 检查、`build_payload`、`verifyUpdateManifest` | 未拆 |
 | **外部依赖** | 引擎（zcode / opencode / cli）、Chromium 探测、venv | 未拆 |
-| **CLI 入口** | `boot()`、`openWorkshopWindow`、`studio.lock`、退出清理 | 未拆 |
+| **CLI 入口** | `boot()`、`openWorkshopWindow`、`studio.lock` / `studio.pid`（自己的进程号，安装器更新时只停这一个进程）、退出清理 | 未拆 |
 | **纯工具**（不属于六块，先落地） | `writeJsonAtomic` / `estTokens` / `sessionTokens` / `openaiEffort` / `THINK_LEVELS` | **已搬**（`util.mjs`） |
 | **试运行沙箱**（不属于六块） | 设置面板最后一个页签的后端：forge 脚本发出的事件行怎么解析、怎么下结论（`sandbox-events.mjs`）；核对 forge、起进程、切行、按 PID 杀树（`sandbox-runner.mjs`） | **已落**（新增的两个模块，不是从主文件搬的） |
 

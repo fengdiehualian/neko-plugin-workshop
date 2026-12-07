@@ -7876,6 +7876,8 @@ const boot = async () => {
       // 试运行还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py run(方案 6.6)。
       // 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到;面板上的停止按钮才是主要手段
       const sbKilled = killSandboxTreeSync(sandboxState)
+      // 自己的进程号摘掉(被强杀时摘不到也不碍事:安装器会先核对这个号码还在不在、跑的是不是本文件夹里的程序)
+      clearStudioPid()
       try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
     })
   } catch {}
@@ -7896,8 +7898,9 @@ const boot = async () => {
     }
   }
   srv.listen(config.port, "127.0.0.1", () => {
-    // 只有真正在服务的进程才公布自己的 token(见 publishLocalToken 上方注释)
+    // 只有真正在服务的进程才公布自己的 token(见 publishLocalToken 上方注释);进程号同理,记在同一个地方
     publishLocalToken()
+    recordStudioPid()
     const url = `http://127.0.0.1:${config.port}`
     console.log(`[wb-studio] 对话页: ${url}`)
     console.log(`[wb-studio] 工作区: ${config.workspace}`)
@@ -7916,6 +7919,24 @@ const boot = async () => {
 
 // ---------- 内置窗口(Edge/Chrome 等 Chromium 系浏览器 --app 模式)与退出管理 ----------
 const STUDIO_LOCK = join(__dirname, "runtime", "studio.lock")
+// 工坊自己的进程号,开始服务时写进去、退出时摘掉。安装器更新时只停这一个进程(见 make-setup-iexpress.py 生成的
+// install.cmd),不再按名字结束电脑上所有的 bun.exe——别的项目也在用它
+const STUDIO_PID = join(__dirname, "runtime", "studio.pid")
+
+/** 把自己的进程号记到 runtime\studio.pid。只在真正开始监听之后写:端口被占、起不来的那一个不写,
+ *  免得盖掉正在服务的那个实例的号码。写不成也不碍事——安装器找不到这个文件时按端口找(同样是先核对
+ *  进程是不是从本安装文件夹里跑起来的才动手) */
+function recordStudioPid() {
+  try { require("node:fs").writeFileSync(STUDIO_PID, String(process.pid), "utf8") } catch {}
+}
+
+/** 退出时摘掉;文件里已经不是自己的号码就不动 */
+function clearStudioPid() {
+  try {
+    const fs = require("node:fs")
+    if (fs.readFileSync(STUDIO_PID, "utf8").trim() === String(process.pid)) fs.unlinkSync(STUDIO_PID)
+  } catch {}
+}
 // Linux 上能开 --app 窗口的浏览器,按这个次序找:先看 PATH 上的命令(发行版自带的、snap/flatpak 的包装脚本都在 PATH 上),
 // 再看几处常见路径。Windows 的安装位置是固定的,见 findChromium() 的 candidates
 const LINUX_CHROMIUM_CMDS = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]
@@ -8055,7 +8076,8 @@ function openWorkshopWindow(url) {
         : `[wb-studio] 想用工坊窗口:在工坊文件夹里新建(或打开)wb-studio.config.json,把 browserExe 填成浏览器的完整路径,再重新打开工坊`)
     }
     // 退出办法按实际写。Windows:工坊是 start.cmd 用 bun.exe 起的,界面上没有「退出」入口,关标签页也不会退出它,
-    // 要结束就到任务管理器的「详细信息」页里结束 bun.exe(安装/更新时安装器也是这样结束它的)。
+    // 要结束就到任务管理器的「详细信息」页里结束 bun.exe(安装 / 更新时安装器只停工坊记在 runtime\studio.pid 里的
+    // 那一个进程,不按名字结束所有的 bun.exe)。
     // 别的平台:start.sh 把工坊放到后台,退法同 README / 使用说明里写的 pkill -f wb-studio.mjs
     console.log(`[wb-studio] 这种模式下工坊在后台运行,关掉浏览器标签页不会退出它;要退出:先等手头的任务做完,再${process.platform === "win32" ? "打开任务管理器的「详细信息」页,结束 bun.exe" : "在终端里运行 pkill -f wb-studio.mjs"}`)
     openSystemBrowser(url)

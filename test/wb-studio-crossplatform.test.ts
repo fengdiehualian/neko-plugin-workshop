@@ -522,6 +522,8 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       // 「窗口开了 8 秒内就退出」算启动失败(不走退出流程),所以要等过这 8 秒再关窗
       await sleep(9500)
       expect(s.alive()).toBe(true)
+      // 开始服务时记下自己的进程号(安装器更新时只停这一个进程)
+      expect(readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8")).toBe(String(s.proc.pid))
       process.kill(browserPid, "SIGKILL")
       const exitDeadline = Date.now() + 8000
       while (s.alive() && Date.now() < exitDeadline) await sleep(100)
@@ -529,6 +531,7 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       expect(s.proc.exitCode).toBe(0)
       expect(s.out()).toContain("工坊窗口已关闭,正在安全退出")
       expect(existsSync(join(s.dir, "runtime", "studio.lock")), "退出时要把锁文件清掉").toBe(false)
+      expect(existsSync(join(s.dir, "runtime", "studio.pid")), "正常退出时要把自己的进程号摘掉").toBe(false)
       browserPid = 0 // 已经收掉了
     } finally {
       if (browserPid) { try { process.kill(browserPid, "SIGKILL") } catch { /* 已经没了 */ } }

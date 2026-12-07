@@ -5,6 +5,9 @@ IExpress 是 Windows 自带的自解压打包器,产物同样是一个 exe,双�
 
 打包内容 = payload.zip + install.cmd(纯 ASCII,解压到 %LOCALAPPDATA%\\Programs\\NEKOWorkshop
 并启动 start.cmd;runtime/ 与 workspace/ 不在包内,升级时保留)。
+更新时 install.cmd 先停掉本文件夹里正在运行的工坊:只停 runtime\\studio.pid 记下的那一个进程(先核对那个
+进程还在、程序是从本文件夹里跑起来的),不按名字结束电脑上所有的 bun.exe——别的项目也在用它。写法与取舍
+见模板里的 :stop_workshop;真跑的结果记在发版记录里(test/install-stop.test.ts 在 Windows 上拿真进程验)。
 
 新机器首装还缺运行时(v1.2.26 起不进安装包的 _bin / _py / _site,没有它们 start.cmd 起不来):
 运行时另出一个 NEKO-runtimes-win-x64.zip(workbench/build_win_runtimes.py 组装,放在同一个发布页)。
@@ -73,11 +76,9 @@ if "%MODE%"=="update" (
 )
 if not exist "%DST%" mkdir "%DST%" >nul 2>&1
 
-tasklist /FI "IMAGENAME eq bun.exe" 2>nul | "%SystemRoot%\System32\findstr.exe" /I "bun.exe" >nul
-if not errorlevel 1 (
-  taskkill /IM bun.exe /F >nul 2>&1
-  ping -n 3 127.0.0.1 >nul
-)
+rem ---- Stop the workshop of this folder (updates only; see :stop_workshop below) ----
+rem Never every bun.exe on the computer: other projects run their own bun.
+if "%MODE%"=="update" call :stop_workshop
 
 "%SystemRoot%\System32\tar.exe" -xf "%~dp0payload.zip" -C "%DST%"
 if errorlevel 1 exit /b 1
@@ -95,6 +96,21 @@ call :runtimes
 if not defined RT_OK exit /b 3
 
 start "" "%DST%\start.cmd"
+exit /b 0
+
+:stop_workshop
+rem The workshop writes its own process id into runtime\studio.pid when it starts. Only that one process is
+rem ended, together with its children, and only while that process id still runs a program from inside this
+rem folder: Windows reuses process ids, so an id that now belongs to something else is left alone.
+rem A workshop of a version older than v1.2.88 does not write the file yet; it is then found by the port it
+rem listens on (wb-studio.config.json, 5099 by default), with the same check that it runs from inside this
+rem folder. Nothing is ever matched by image name or by command line.
+rem The PowerShell line must stay free of percent signs and double quotes (cmd would eat them) and must not sit
+rem inside a bracketed block. It exits 0 when nothing had to be stopped or the process is gone, 1 otherwise.
+set "NEKO_STOP_DST=%DST%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $root=$env:NEKO_STOP_DST; $how=''; $id=0; $f=Join-Path $root 'runtime\studio.pid'; if (Test-Path -LiteralPath $f) { $t=[string](Get-Content -LiteralPath $f -Raw); $t=$t.Trim(); if ($t -match '^[0-9]+$') { $id=[int]$t; $how='pid file' } else { Write-Output 'runtime\studio.pid does not hold a process id: ignored' } }; if ($id -eq 0) { $port=5099; $cfg=Join-Path $root 'wb-studio.config.json'; if (Test-Path -LiteralPath $cfg) { $j=Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json; if ($j.port -ge 1 -and $j.port -le 65535) { $port=[int]$j.port } }; $pat='\sTCP\s+[0-9.]+:' + $port + '\s+\S+\s+LISTENING\s+([0-9]+)\s*$'; foreach ($l in (& netstat.exe -ano -p TCP)) { if ($l -match $pat) { $id=[int]$Matches[1]; $how='port ' + $port } } }; if ($id -eq 0) { Write-Output 'The workshop of this folder is not running: nothing to stop'; exit 0 }; $p=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $exe=[string]$p.ExecutablePath; if (-not $exe.ToLowerInvariant().StartsWith(($root.TrimEnd('\') + '\').ToLowerInvariant())) { Write-Output ('Process ' + $id + ' (found by ' + $how + ') is gone or does not run from inside this folder: left alone'); exit 0 }; Write-Output ('Stopping the workshop of this folder: process ' + $id + ' (found by ' + $how + ')'); & taskkill.exe /PID $id /T /F | Out-Null; $n=0; while ($n -lt 50) { $g=Get-Process -Id $id; if (-not $g -or $g.HasExited) { break }; Start-Sleep -Milliseconds 200; $n=$n+1 }; $g=Get-Process -Id $id; if ($g -and -not $g.HasExited) { Write-Output '  [!] It is still running after 10 seconds'; exit 1 }; Write-Output '  Stopped.'; exit 0"
+if errorlevel 1 echo   [!] Could not confirm that the workshop of this folder is stopped. If its window is still open, close it and double-click start.cmd.
+ping -n 2 127.0.0.1 >nul
 exit /b 0
 
 :runtimes

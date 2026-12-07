@@ -297,8 +297,8 @@ describe("安装器 make-setup-iexpress.py:运行时包是必填,sha256 钉进 i
     expect(src).toMatch(/cmd_text = install_cmd\(source\)/)
     expect(src).toContain('f.write(cmd_text)')
   })
-  test("install.cmd 的步骤顺序:解载荷 → 缺运行时才下载并核 sha256 → 齐了才启动;缺着就退出码 3、不启动", () => {
-    expect(at("taskkill /IM bun.exe /F")).toBeLessThan(at('tar.exe" -xf "%~dp0payload.zip" -C "%DST%"'))
+  test("install.cmd 的步骤顺序:更新时先停本文件夹里的工坊 → 解载荷 → 缺运行时才下载并核 sha256 → 齐了才启动;缺着就退出码 3、不启动", () => {
+    expect(at('if "%MODE%"=="update" call :stop_workshop')).toBeLessThan(at('tar.exe" -xf "%~dp0payload.zip" -C "%DST%"'))
     expect(at('tar.exe" -xf "%~dp0payload.zip"')).toBeLessThan(at("call :runtimes"))
     expect(at("call :runtimes")).toBeLessThan(at("if not defined RT_OK exit /b 3"))
     expect(at("if not defined RT_OK exit /b 3")).toBeLessThan(at('start "" "%DST%\\start.cmd"'))
@@ -537,6 +537,8 @@ out["mb_line"] = [l for l in lines if "about " in l and " MB" in l]
 out["short"] = "neko-runtime-" + "ab" * 6 + ".zip" in text
 out["gitee_line"] = [l for l in lines if "gitee:" in l and l.startswith("echo")]
 out["github_line"] = [l for l in lines if "github:" in l and l.startswith("echo")]
+out["stop_line"] = [l for l in lines if l.startswith("powershell -NoProfile")]
+out["by_name"] = [l for l in lines if "/IM " in l or "IMAGENAME eq bun.exe" in l]
 out["crlf"] = "\r" in mk.INSTALL_TEMPLATE
 out["template_ascii"] = mk.INSTALL_TEMPLATE.encode("ascii").decode("ascii") == mk.INSTALL_TEMPLATE
 emit(out)
@@ -562,6 +564,12 @@ emit(out)
     expect(r.github_line[0]).toMatch(new RegExp("^echo\\s+github:\\s+" + escapeRe(r.urls[1]) + "$"))
     expect(r.crlf).toBe(false)
     expect(r.template_ascii).toBe(true)
+    // 填完占位符之后,停工坊的那一行原样在(它不含占位符),按名字结束 bun.exe 的旧写法一行都不剩
+    const tpl = read("workbench/make-setup-iexpress.py")
+    const stopLine = tpl.slice(tpl.indexOf('INSTALL_TEMPLATE = r"""'), tpl.indexOf("\nSED = ")).split("\n").find((l) => l.startsWith("powershell -NoProfile"))
+    expect(stopLine).toBeTruthy()
+    expect(r.stop_line).toEqual([stopLine])
+    expect(r.by_name).toEqual([])
   }, 60_000)
 
   pyTest("打安装器前对运行时包的复核:名字、出厂检查、tag 与版本,任何一样不对都不许打", () => {
