@@ -126,6 +126,12 @@ IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报
 它会把两端的资产下回来核:清单都在、都验得过签,清单里的哈希和体积等于那一端的安装包(有本地安装包时也等于本地的)。
 哪一条没过都单独列一行,并以退出码 1 结束。
 
+#### 安装包本身的 Authenticode 签名
+
+上面说的是自更新清单的签名;安装包 `N.E.K.O.PluginWorkshop-Setup.exe` 自己没有 Authenticode 签名,所以 Windows 会提示
+未知发布者。不花钱的办法是 SignPath Foundation 给开源项目提供的免费签名——条件、怎么接、我们现在还差什么,
+见 `workbench/code-signing-signpath.md`(目前只是方案:没有申请,发布流程没有改)。
+
 #### 签名私钥泄露处置
 
 私钥在发布机的 `%USERPROFILE%\.neko-workshop\update-sign-ed25519`,仓库里没有。怀疑它泄露时:
