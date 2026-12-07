@@ -49,8 +49,13 @@ export const defaultConfig = {
   uiFont: "default", // 界面字体预设 id(见页面 FONT_PRESETS)
   uiFontSize: 100, // 界面字号百分比(85~130),用 CSS zoom 整体缩放
   openBrowser: true,
-  openMode: "app", // "app"=内置窗口(Edge/Chrome --app,关窗即退出);"browser"=系统浏览器(不随窗口退出)
+  openMode: "app", // "app"=内置窗口(Edge/Chrome 等 Chromium 系浏览器 --app,关窗即退出);"browser"=系统浏览器(不随窗口退出)
   appWindow: "1200x860",
+  // 开工坊窗口用的浏览器可执行文件(完整路径;以 ./ 开头的相对工坊根解析,同 engineExe)。
+  // 留空 = 按常见安装位置自动找(先 Edge/Chrome,再 CentBrowser、Brave、Vivaldi、Chromium)。
+  // 填了且文件在就用它,不再自动找——自动找不到浏览器、或想换一个 Chromium 系浏览器时用;
+  // 填了但文件不在:启动日志里提醒一句,仍按常见安装位置找(见 wb-studio.mjs 的 findChromium)
+  browserExe: "",
   // 试运行沙箱:沙箱根目录(相对工坊根;几百 MB,放在 runtime\ 下:更新时保留、不进安装包)
   sandboxRoot: "./runtime/sandbox",
   // 起 forge 脚本用的 Python;空串=不单独指定,退回 pythonPath,再不行用 PATH 上的 python
@@ -65,7 +70,7 @@ export function resolvePath(p, root) {
 }
 
 /** 这些键里存的是路径,加载后要相对 root 解析。 */
-export const PATH_KEYS = ["workspace", "engineExe", "bunPath", "pythonPath", "opencodeRepo", "nekoRepo", "sandboxRoot", "sandboxPython"]
+export const PATH_KEYS = ["workspace", "engineExe", "bunPath", "pythonPath", "opencodeRepo", "nekoRepo", "sandboxRoot", "sandboxPython", "browserExe"]
 
 /** 读 <root>/wb-studio.config.json 并合并默认值,返回一份独立对象。
  *  文件不存在(=首次启动)按默认值走且**不出声**;只有文件在却读不动/JSON 坏才提示。

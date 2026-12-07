@@ -2,6 +2,10 @@
 rem N.E.K.O. Plugin Workshop launcher (console auto-hides)
 rem lock branch: if a live studio is serving, just open a window to it;
 rem              if the lock is stale (service dead), clear it and start fresh.
+rem              The lock file holds the browser the studio opened its window with.
+rem              Empty lock, or a browser that is no longer there: open the workshop page
+rem              in the default browser instead. The studio then runs in a browser tab,
+rem              which is the same rule start.sh follows.
 chcp 65001 >nul
 title N.E.K.O. Workshop
 set "PATH=%~dp0_py;%PATH%"
@@ -79,8 +83,11 @@ pause
 exit /b 1
 
 :main
+rem The PowerShell line below always exits 0 when the studio answers: the lock is kept and
+rem no second studio is started. It exits 1 only when nothing answers on port 5099, which
+rem is the stale-lock case handled underneath.
 if exist "%~dp0runtime\studio.lock" (
-  powershell -NoProfile -Command "$alive=$false;try{Invoke-WebRequest -Uri 'http://127.0.0.1:5099/api/health' -UseBasicParsing -TimeoutSec 2|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content '%~dp0runtime\studio.lock' -Raw;if($c){$exe=$c.Trim();if(Test-Path $exe){Start-Process $exe -ArgumentList ('--user-data-dir=\"'+$env:LOCALAPPDATA+'\Programs\NEKOWorkshop\runtime\edge-profile\"','--app=http://127.0.0.1:5099','--window-size=1200,860','--no-first-run')}};exit 0};exit 1"
+  powershell -NoProfile -Command "$alive=$false;try{Invoke-WebRequest -Uri 'http://127.0.0.1:5099/api/health' -UseBasicParsing -TimeoutSec 2|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content '%~dp0runtime\studio.lock' -Raw;$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){Start-Process $exe -ArgumentList ('--user-data-dir=\"'+$env:LOCALAPPDATA+'\Programs\NEKOWorkshop\runtime\edge-profile\"','--app=http://127.0.0.1:5099','--window-size=1200,860','--no-first-run')}else{try{Start-Process 'http://127.0.0.1:5099'}catch{}};exit 0};exit 1"
   if errorlevel 1 (
     rem stale lock: studio dead, clear and start a fresh one
     del /q "%~dp0runtime\studio.lock" >nul 2>&1

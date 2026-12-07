@@ -76,6 +76,7 @@
     "openBrowser",
     "openMode",
     "appWindow",
+    "browserExe",
     "sandboxRoot",
     "sandboxPython"
   ],

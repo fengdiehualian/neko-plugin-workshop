@@ -349,6 +349,22 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
   }
   /** 让工坊只认 fake-bin 里的程序。必须是函数:对象写法 { PATH: bin } 在 prepare 之前就取值,bin 那时是空串(见 startStudio) */
   const onlyFakeBin = (dir: string) => ({ PATH: join(dir, "fake-bin") })
+  /** 一个会一直开着的假浏览器(写法同下面「PATH 上有浏览器」那条):记下自己的 pid 和收到的参数,
+   *  然后 exec 成随包运行时跑的一个空转脚本 —— pid 不变,按 pid 杀得到 */
+  const livingFakeBrowser = (dir: string, file: string) => {
+    const browserJs = join(dir, "fake-browser.js")
+    const pidFile = join(dir, "browser-pid")
+    const argsFile = join(dir, "browser-args")
+    writeFileSync(browserJs, "setTimeout(() => process.exit(0), 120000)", "utf8")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, [
+      "#!/bin/sh",
+      `printf '%s\\n' "$$" > "${pidFile}"`,
+      `printf '%s\\n' "$@" > "${argsFile}"`,
+      `exec "${process.execPath}" "${browserJs}"`,
+    ].join("\n"), { mode: 0o755 })
+    return { pidFile, argsFile }
+  }
 
   test.skipIf(WIN)("找不到浏览器也找不到 xdg-open(精简桌面/WSL):日志里说一声,服务照常活着,锁文件不写浏览器路径", async () => {
     const s = await startStudio({
@@ -367,6 +383,13 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       expect(s.out()).toContain("没能打开系统浏览器(找不到 xdg-open,或这个桌面没设默认浏览器)")
       expect(s.out()).not.toContain("没能打开系统浏览器(xdg-open 退出码")
       expect(s.out()).toContain(`请在终端里执行 xdg-open "${s.base}"`)
+      // 回退不再静默(以前这一支一个字都不写):日志里说清是没找到浏览器才改用系统浏览器、地址是多少、
+      // 关标签页不会退出工坊、怎么退出、想换回应用窗口该填什么
+      expect(s.out()).toContain(`没找到能开工坊窗口的浏览器,改用系统默认浏览器打开对话页: ${s.base}(没弹出来的话,把这个地址粘到浏览器里打开)`)
+      expect(s.out()).toContain("关掉浏览器标签页不会退出它;要退出:先等手头的任务做完,再在终端里运行 pkill -f wb-studio.mjs")
+      expect(s.out()).toContain("把 browserExe 填成浏览器的完整路径,再重新打开工坊")
+      // 没选 openMode=browser,原因就不许说成是配置选的
+      expect(s.out()).not.toContain("配置 openMode=browser")
       // 锁文件照写(没准是上次异常退出留下的),但浏览器路径只在真找到时才写
       const lock = readFileSync(join(s.dir, "runtime", "studio.lock"), "utf8")
       const fixed = FIXED.find((p) => existsSync(p))
@@ -506,6 +529,107 @@ describe("Linux 版:开窗口的回退路径不把服务带崩(规格 3)", () =>
       try { rmSync(dir, { recursive: true, force: true }) } catch { /* 只是收尾 */ }
     }
   }, 90000)
+
+  test.skipIf(WIN)("配置 browserExe 指向包里的浏览器(相对路径):不再自动找,就用它开窗口;锁文件、--app= 参数、日志里都是它的路径", async () => {
+    let autoLog = ""
+    let custom = ""
+    let handle = { pidFile: "", argsFile: "" }
+    let browserPid = 0
+    const s = await startStudio({
+      prepare: (d) => {
+        // PATH 上放一个「自动找得到」的浏览器:browserExe 生效的话不该轮到它(它被拉起就会留下记号)。
+        // 记号用 shell 内建的重定向写:它的 PATH 上只有 fake-bin,调不了 touch
+        autoLog = join(d, "auto-found.log")
+        writeFileSync(join(emptyBin(d), "chromium"), `#!/bin/sh\n: > "${autoLog}"\nexit 0\n`, { mode: 0o755 })
+        custom = join(d, "_bin", "my-browser")
+        handle = livingFakeBrowser(d, custom)
+      },
+      config: { openBrowser: true, openMode: "app", browserExe: "./_bin/my-browser" },
+      env: onlyFakeBin,
+      nowindow: false,
+    })
+    try {
+      const deadline = Date.now() + 15000
+      while (!existsSync(handle.argsFile) && Date.now() < deadline) await sleep(50)
+      expect(existsSync(handle.argsFile), "browserExe 指的浏览器没被拉起来。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(readFileSync(handle.argsFile, "utf8").split("\n")).toContain(`--app=${s.base}`)
+      // 相对路径按包根解析:锁文件里写的是解析后的绝对路径(start.sh 下次照它重开窗口)
+      expect(readFileSync(join(s.dir, "runtime", "studio.lock"), "utf8")).toBe(custom)
+      // 日志直接写出可执行文件的完整路径,没有「文件不在」的提醒
+      expect(await waitOut(s, /内置窗口: /), "日志里应当写出用的是哪个浏览器。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(s.out()).toContain(`内置窗口: ${custom}`)
+      expect(s.out()).not.toContain("browserExe 指的文件不在")
+      // 自动找的那条路没走:PATH 上的 chromium 没被拉起
+      expect(existsSync(autoLog), "browserExe 生效时不该再去自动找浏览器").toBe(false)
+      browserPid = Number(readFileSync(handle.pidFile, "utf8").trim())
+      expect(s.alive()).toBe(true)
+    } finally {
+      if (browserPid) { try { process.kill(browserPid, "SIGKILL") } catch { /* 已经没了 */ } }
+      await s.stop()
+    }
+  }, 60000)
+
+  test.skipIf(WIN)("配置 browserExe 指的文件不在:日志里提醒一句(带上填的路径),照常按常见位置找——PATH 上的浏览器照常拿来开窗口", async () => {
+    let bin = ""
+    let handle = { pidFile: "", argsFile: "" }
+    let browserPid = 0
+    const s = await startStudio({
+      prepare: (d) => {
+        bin = emptyBin(d)
+        // PATH 上的浏览器有执行位、起得来:按常见位置找时轮得到它
+        handle = livingFakeBrowser(d, join(bin, "chromium"))
+      },
+      config: { openBrowser: true, openMode: "app", browserExe: "./_bin/no-such-browser" },
+      env: onlyFakeBin,
+      nowindow: false,
+    })
+    try {
+      expect(await waitOut(s, /browserExe 指的文件不在:/), "browserExe 指的文件不在时应当在日志里说一声。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(s.out()).toContain(`配置里的 browserExe 指的文件不在:${join(s.dir, "_bin", "no-such-browser")}`)
+      expect(s.out()).toContain("这次先按常见安装位置找浏览器")
+      // 回退到常见位置:PATH 上那个浏览器被拿来开窗口,锁文件与日志里都是它
+      expect(await waitOut(s, /内置窗口: /), "没回退到常见位置上的浏览器。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(s.out()).toContain(`内置窗口: ${join(bin, "chromium")}`)
+      const deadline = Date.now() + 10000
+      while (!existsSync(handle.argsFile) && Date.now() < deadline) await sleep(50)
+      expect(existsSync(handle.argsFile), "PATH 上的浏览器没被拉起来。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(readFileSync(handle.argsFile, "utf8").split("\n")).toContain(`--app=${s.base}`)
+      expect(readFileSync(join(s.dir, "runtime", "studio.lock"), "utf8")).toBe(join(bin, "chromium"))
+      browserPid = Number(readFileSync(handle.pidFile, "utf8").trim())
+    } finally {
+      if (browserPid) { try { process.kill(browserPid, "SIGKILL") } catch { /* 已经没了 */ } }
+      await s.stop()
+    }
+  }, 60000)
+
+  test.skipIf(WIN)("配置 openMode=browser、机器上也有浏览器:照实用系统浏览器,日志里说原因是配置选的(不说「没找到」)", async () => {
+    let openLog = ""
+    const s = await startStudio({
+      prepare: (d) => {
+        const bin = emptyBin(d)
+        openLog = join(d, "xdg-open.log")
+        // PATH 上有浏览器,findChromium 找得到它;openMode=browser 时不拿它开窗口,只该调 xdg-open
+        writeFileSync(join(bin, "chromium"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+        writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\nprintf '%s\\n' "$1" >> "${openLog}"\nexit 0\n`, { mode: 0o755 })
+      },
+      config: { openBrowser: true, openMode: "browser" },
+      env: onlyFakeBin,
+      nowindow: false,
+    })
+    try {
+      expect(await waitOut(s, /配置 openMode=browser:/), "应当说明是配置选了系统浏览器。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(s.out()).toContain(`配置 openMode=browser:用系统默认浏览器打开对话页: ${s.base}`)
+      expect(s.out()).toContain("关掉浏览器标签页不会退出它")
+      expect(s.out()).not.toContain("没找到能开工坊窗口的浏览器")
+      expect(s.out()).not.toContain("内置窗口")
+      // 只调了一次 xdg-open,开的就是对话页;没把那个浏览器当应用窗口拉起
+      expect(existsSync(openLog), "没有改用系统浏览器。输出:\n" + s.out().slice(-1500)).toBe(true)
+      expect(readFileSync(openLog, "utf8").split("\n").filter(Boolean)).toEqual([s.base])
+      expect(s.alive()).toBe(true)
+    } finally {
+      await s.stop()
+    }
+  }, 60000)
 })
 
 // ---------------------------------------------------------------- 帮助卡片:只在一个平台上成立的话跟着平台走
@@ -608,7 +732,7 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     expect(winBranch).not.toContain("SIGKILL")
   })
 
-  test("规格 3:findChromium 在非 Windows 上按次序找 PATH 上的命令与固定路径;Windows 候选原样;回退的两种打开方式都挂着 error 监听", () => {
+  test("规格 3:findChromium 在非 Windows 上按次序找 PATH 上的命令与固定路径;Windows 原有的六个候选原样;回退的两种打开方式都挂着 error 监听", () => {
     expect(src).toContain('const LINUX_CHROMIUM_CMDS = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]')
     expect(src).toContain('const LINUX_CHROMIUM_FILES = ["/snap/bin/chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser"]')
     const find = between("function findChromium()", "function openSystemBrowser(")
@@ -646,10 +770,170 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     const openWin = between("function openWorkshopWindow(", "boot()")
     expect(openWin).toContain('child.on("error", (e) => {')
     expect(openWin).toContain("if (spawnFailed) return")
-    // 找不到浏览器时锁文件写空串;浏览器起不来时把已经写进去的路径改回空串(start.sh 下次改走系统浏览器)——
-    // 只在别的平台上做:start.cmd 把空串当成过期锁,Windows 那边不动
+    // 找不到浏览器时锁文件写空串;浏览器起不来时把已经写进去的路径改回空串(启动脚本下次见到空串会改走系统浏览器:
+    // start.sh 对空串、失效路径都这样处理,start.cmd 现在同样)——
+    // 这一步只在别的平台上做,Windows 那边不动(原因见源码那一段注释)
     expect(openWin).toContain('writeFileSync(STUDIO_LOCK, exe || "", "utf8")')
     expect(openWin).toContain('if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {} }')
+  })
+
+  /** 把 findChromium 的函数体原文抠出来,换上桩再跑。
+   *  wb-studio.mjs 顶层直接 boot(),import 不了;Windows 上又不能真开窗口(会弹出浏览器),所以「选中了哪个浏览器」
+   *  在两个平台上只能这样验:函数体是仓库里那一份原文,桩只替换它读到的外部东西(平台、哪些文件在、PATH、配置)。 */
+  function runFindChromium(o: {
+    platform: "win32" | "linux"
+    browserExe?: string
+    /** 这些路径当作「存在」(不分大小写) */
+    exists?: string[]
+    /** PATH 上找得到的命令名 */
+    onPath?: string[]
+    localAppData?: string
+  }): { found: string | null; warned: string[] } {
+    const warned: string[] = []
+    const exists = new Set((o.exists || []).map((p) => p.toLowerCase()))
+    const onPath = new Set(o.onPath || [])
+    const found = new Function(
+      "process", "existsSync", "findOnPath", "join", "config", "console", "LINUX_CHROMIUM_CMDS", "LINUX_CHROMIUM_FILES",
+      between("function findChromium()", "function openSystemBrowser(") + "\nreturn findChromium()",
+    )(
+      { platform: o.platform, env: { LOCALAPPDATA: o.localAppData || "" } },
+      (p: string) => exists.has(String(p).toLowerCase()),
+      (name: string) => (onPath.has(name) ? join("/fake-bin", name) : null),
+      join,
+      { browserExe: o.browserExe ?? "" },
+      { warn: (m: string) => { warned.push(String(m)) } },
+      ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"],
+      ["/snap/bin/chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser"],
+    ) as string | null
+    return { found, warned }
+  }
+  type FindOpts = Parameters<typeof runFindChromium>[0]
+  // Windows 上各个浏览器的位置。LOCALAPPDATA 下那几个用 join 算:被测函数也用 join,两个平台上算出来的一样
+  const WIN_LA = "/fake-LOCALAPPDATA"
+  const WIN_CENT = "C:\\Program Files\\CentBrowser\\Application\\chrome.exe"
+  const WIN_EDGE_X86 = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+  const WIN_CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+  const WIN_BRAVE = "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+  const WIN_BRAVE_LA = join(WIN_LA, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+  const WIN_VIVALDI = "C:\\Program Files\\Vivaldi\\Application\\vivaldi.exe"
+  const WIN_VIVALDI_LA = join(WIN_LA, "Vivaldi", "Application", "vivaldi.exe")
+  const WIN_CHROMIUM = "C:\\Program Files\\Chromium\\Application\\chrome.exe"
+  const WIN_CHROMIUM_X86 = "C:\\Program Files (x86)\\Chromium\\Application\\chrome.exe"
+  const WIN_CHROMIUM_LA = join(WIN_LA, "Chromium", "Application", "chrome.exe")
+
+  test("规格 3 续:findChromium 先看配置里的 browserExe(两个平台都认),再按平台找;Windows 在 Edge/Chrome 之后还认 CentBrowser、Brave、Vivaldi、Chromium 的常见安装位置", () => {
+    const find = between("function findChromium()", "function openSystemBrowser(")
+    // browserExe 的判断排在平台分支之前;文件不在只提醒一句、不 return,接着往下找
+    expect(find).toContain('const custom = String(config.browserExe || "").trim()')
+    expect(find.indexOf("config.browserExe")).toBeLessThan(find.indexOf('if (process.platform !== "win32") {'))
+    expect(find).toContain("if (existsSync(custom)) return custom")
+    expect(find).toContain("配置里的 browserExe 指的文件不在:")
+    expect(find).toContain("这次先按常见安装位置找浏览器")
+    // 新候选都排在原有六个之后,彼此也按这个次序(装了好几个时取排在前面的)
+    const order = [
+      '"Google", "Chrome", "Application", "chrome.exe"',   // 原有六个的最后一个
+      "Program Files\\\\CentBrowser\\\\Application\\\\chrome.exe",
+      "Program Files\\\\BraveSoftware\\\\Brave-Browser\\\\Application\\\\brave.exe",
+      '"BraveSoftware", "Brave-Browser", "Application", "brave.exe"',
+      "Program Files\\\\Vivaldi\\\\Application\\\\vivaldi.exe",
+      '"Vivaldi", "Application", "vivaldi.exe"',
+      "Program Files\\\\Chromium\\\\Application\\\\chrome.exe",
+      "Program Files (x86)\\\\Chromium\\\\Application\\\\chrome.exe",
+      '"Chromium", "Application", "chrome.exe"',
+    ]
+    let at = -1
+    for (const piece of order) {
+      expect(find, "缺候选:" + piece).toContain(piece)
+      const i = find.indexOf(piece)
+      expect(i, "次序不对:" + piece).toBeGreaterThan(at)
+      at = i
+    }
+  })
+
+  test("findChromium 在桩里跑(Windows):按次序取第一个在的,Edge/Chrome 仍最优先;只有 CentBrowser 的机器(没装 Edge/Chrome)现在也找得到;一个都没有返回 null", () => {
+    const win = (o: FindOpts) => runFindChromium({ platform: "win32", localAppData: WIN_LA, ...o })
+    // 一个都没有:返回 null(由 openWorkshopWindow 退回系统浏览器),这里不多说一句
+    expect(win({})).toEqual({ found: null, warned: [] })
+    // 只有 CentBrowser —— 发现问题的那台机器。以前只认 Edge/Chrome 的六个位置,只能退回系统浏览器
+    expect(win({ exists: [WIN_CENT] }).found).toBe(WIN_CENT)
+    // Edge / Chrome 仍然优先
+    expect(win({ exists: [WIN_CENT, WIN_CHROME] }).found).toBe(WIN_CHROME)
+    expect(win({ exists: [WIN_CENT, WIN_CHROME, WIN_EDGE_X86] }).found).toBe(WIN_EDGE_X86)
+    // 装了好几个:按候选的次序取
+    expect(win({ exists: [WIN_VIVALDI, WIN_BRAVE_LA, WIN_CENT] }).found).toBe(WIN_CENT)
+    expect(win({ exists: [WIN_VIVALDI, WIN_BRAVE_LA] }).found).toBe(WIN_BRAVE_LA)
+    // Program Files、Program Files (x86)、当前用户目录(LOCALAPPDATA)下的位置都认
+    for (const p of [WIN_BRAVE, WIN_BRAVE_LA, WIN_VIVALDI, WIN_VIVALDI_LA, WIN_CHROMIUM, WIN_CHROMIUM_X86, WIN_CHROMIUM_LA]) {
+      expect(win({ exists: [p] }).found, p).toBe(p)
+    }
+  })
+
+  test("findChromium 在桩里跑:配置 browserExe 指的文件在就用它,不再自动找;不在就提醒一句(带上填的路径),照常找", () => {
+    const win = (o: FindOpts) => runFindChromium({ platform: "win32", localAppData: WIN_LA, ...o })
+    const custom = join("D:", "Tools", "my-browser.exe")
+    // 在:直接返回它,连一句多余的话都没有 —— 常见位置上有 Edge、CentBrowser 也不看
+    expect(win({ browserExe: custom, exists: [custom, WIN_EDGE_X86, WIN_CENT] })).toEqual({ found: custom, warned: [] })
+    // 两头的空白不算数(从别处抄路径常带上空格)
+    expect(win({ browserExe: "  " + custom + " ", exists: [custom] }).found).toBe(custom)
+    // 不在:提醒里带上填的路径,然后照常按常见位置找
+    const miss = win({ browserExe: custom, exists: [WIN_CENT] })
+    expect(miss.found).toBe(WIN_CENT)
+    expect(miss.warned.length).toBe(1)
+    expect(miss.warned[0]).toContain("配置里的 browserExe 指的文件不在:" + custom)
+    expect(miss.warned[0]).toContain("这次先按常见安装位置找浏览器")
+    // 不在、别处也没有:返回 null(由 openWorkshopWindow 退回系统浏览器并说明原因),提醒照样有
+    expect(win({ browserExe: custom }).found).toBeNull()
+    expect(win({ browserExe: custom }).warned.length).toBe(1)
+    // 只填了空白 = 没填:不提醒
+    expect(win({ browserExe: "   " })).toEqual({ found: null, warned: [] })
+    // 非 Windows 上同样认它:在就用;不在就提醒一句并回到 PATH 上的命令
+    const nix = (o: FindOpts) => runFindChromium({ platform: "linux", ...o })
+    expect(nix({ browserExe: custom, exists: [custom], onPath: ["chromium"] })).toEqual({ found: custom, warned: [] })
+    const nixMiss = nix({ browserExe: custom, onPath: ["google-chrome-stable", "chromium"] })
+    expect(nixMiss.found).toBe(join("/fake-bin", "google-chrome-stable"))
+    expect(nixMiss.warned.length).toBe(1)
+    // 非 Windows 上不受 Windows 候选的影响:那些路径「在」也不认
+    expect(nix({ exists: [WIN_CENT, WIN_EDGE_X86] })).toEqual({ found: null, warned: [] })
+    expect(nix({ exists: [WIN_CENT], onPath: ["brave-browser"] }).found).toBe(join("/fake-bin", "brave-browser"))
+  })
+
+  test("规格 3 续:退回系统浏览器时日志里说清原因、地址、关标签页不会退出、怎么换回应用窗口(以前这一支一个字都不写);开应用窗口时写出用的是哪个浏览器", () => {
+    const openWin = between("function openWorkshopWindow(", "boot()")
+    const fallback = openWin.slice(openWin.indexOf("} else {"))
+    expect(fallback.length, "找不到退回系统浏览器的那一支").toBeGreaterThan(0)
+    expect(fallback).toContain("改用系统默认浏览器打开对话页: ${url}")
+    expect(fallback).toContain("关掉浏览器标签页不会退出它")
+    expect(fallback).toContain("把 browserExe 填成浏览器的完整路径")
+    // 先说明、再打开:打开失败时日志里已经有地址了
+    expect(fallback).toContain("openSystemBrowser(url)")
+    expect(fallback.indexOf("改用系统默认浏览器打开对话页")).toBeLessThan(fallback.indexOf("openSystemBrowser(url)"))
+    // 退出的办法按平台给,都按实际写:Windows 的工坊是 bun.exe 起的、界面上没有退出入口;别的平台同 README / 使用说明里的 pkill
+    expect(fallback).toContain('process.platform === "win32" ? "打开任务管理器的「详细信息」页,结束 bun.exe" : "在终端里运行 pkill -f wb-studio.mjs"')
+    // Windows 上提示里的 JSON 例子用 / 分隔(JSON 里反斜杠要写成两个,照着资源管理器抄路径的人多半写坏整份配置)
+    expect(fallback).toContain('例如 {"browserExe": "C:/Program Files/CentBrowser/Application/chrome.exe"}')
+    // 应用窗口那行写出可执行文件的完整路径,不再只在 Edge / Chrome 里二选一
+    expect(openWin).toContain("console.log(`[wb-studio] 内置窗口: ${exe}`)")
+    expect(openWin).not.toContain('"Edge" : "Chrome"')
+  })
+
+  test("启动提示:未找到 N.E.K.O 时先指到设置页(新装的机器上没有 wb-studio.config.json);语料提示一眼看得出可以忽略", () => {
+    // 提示让人到「设置 → 🧩 底座」里填:先钉住这个页签和那个输入框真的在
+    expect(src).toContain('<button type="button" class="sptab" data-tab="base">🧩 底座</button>')
+    const baseTab = between('<div class="sp-body" id="tab-base"', '<div class="sp-body" id="tab-run"')
+    expect(baseTab).toContain("N.E.K.O 安装路径")
+    expect(baseTab).toContain('<input id="nekoRepo"')
+    expect(src).toContain("或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径")
+    expect(src).not.toContain("或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
+    // 页面上那条同义的横幅说的也是「填上面的安装路径」,和这句口径一致
+    expect(src).toContain("把工坊文件夹放到它旁边,或填上面的安装路径")
+    // 语料提示:开头就写明可以忽略;给开发者留 fetch_corpus.cjs 这条线索
+    const notice = between("function corpusNotice()", "function currentProvider()")
+    expect(notice).toContain("[提示,可忽略] 安装包不带市场语料 market-corpus,不影响使用")
+    expect(notice).toContain("fetch_corpus.cjs")
+    expect(notice).not.toContain("本机没有市场语料")
+    // 提示里指的那份文档随安装包分发,里面确实写了这个脚本(README 里没有提它,所以不指 README)
+    expect(readFileSync(join(ROOT, "THIRD_PARTY_NOTICES.md"), "utf8")).toContain("node workbench/fetch_corpus.cjs")
+    expect(readFileSync(join(ROOT, "workbench", "build_payload.py"), "utf8")).toContain('"THIRD_PARTY_NOTICES.md"')
   })
 
   test("规格 5:PATH 找到真正的键再改,分隔符取自 path.delimiter", () => {

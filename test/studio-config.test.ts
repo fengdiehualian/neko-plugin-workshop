@@ -107,6 +107,29 @@ describe("resolvePath", () => {
   })
 })
 
+// 开工坊窗口用的浏览器可执行文件(wb-studio.mjs 的 findChromium 先看它,再按常见安装位置找)。
+// 只认 Edge/Chrome 的六个固定位置时,装了别的 Chromium 系浏览器(比如 CentBrowser)的机器只能退回系统浏览器,
+// 用户每次更新后都得手改代码;有了这个键,在配置里填一次就行。
+describe("browserExe:开工坊窗口用的浏览器", () => {
+  test("默认留空 = 按常见安装位置自动找;它存的是路径,所以默认配置和 PATH_KEYS 里都得有", () => {
+    expect(defaultConfig).toHaveProperty("browserExe")
+    expect(defaultConfig.browserExe).toBe("")
+    expect(PATH_KEYS).toContain("browserExe")
+  })
+
+  test("以 ./ 开头的相对工坊根解析(和 engineExe 一样);绝对路径、留空原样", () => {
+    withRoot({ browserExe: "./_tools/my-browser.exe" }, (root) => {
+      expect(loadConfig(root).browserExe).toBe(join(root, "_tools", "my-browser.exe"))
+    })
+    withRoot({ browserExe: "C:/Program Files/CentBrowser/Application/chrome.exe" }, (root) => {
+      expect(loadConfig(root).browserExe).toBe("C:/Program Files/CentBrowser/Application/chrome.exe")
+    })
+    withRoot(null, (root) => {
+      expect(loadConfig(root).browserExe).toBe("")
+    })
+  })
+})
+
 // Linux 版:包里没有 .exe(_bin/bun、_zcode/node、_py/bin/python3),三个随包运行时的默认值按平台取。
 // 写死 .exe 的话,Linux 上默认配置全指向不存在的文件:随包底座认不出、便携 Python 进不了 PATH。
 // Windows 这边一个字都不能变,所以两边都钉:本平台的取值 + Windows 那三个字面量。

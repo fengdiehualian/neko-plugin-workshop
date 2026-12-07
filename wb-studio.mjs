@@ -443,7 +443,9 @@ function detectNekoRepo() {
 config.nekoRepo = detectNekoRepo()
 if (!config.nekoRepo) {
   console.error("[wb-studio] ⚠ 未找到 N.E.K.O(插件 check/build 需要它)。")
-  console.error("[wb-studio]   请把本工坊文件夹放到 N.E.K.O 旁边,或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
+  // 设置页「🧩 底座」页签里有「N.E.K.O 安装路径」这个输入框(保存即生效),先指到那里:
+  // 新装的机器上根本没有 wb-studio.config.json 这个文件,让人去填它等于指了一条不存在的路
+  console.error("[wb-studio]   请把本工坊文件夹放到 N.E.K.O 旁边,或到 设置 → 🧩 底座 里填 N.E.K.O 安装路径")
 } else {
   console.log(`[wb-studio] N.E.K.O: ${config.nekoRepo}`)
 }
@@ -485,11 +487,13 @@ function upgradeEnginePermission() {
 }
 
 // 市场语料缺失提示(issue #4:安装包不再打包第三方源码)
+// 新装的机器上这是日志的第一行:措辞要一眼看得出可以忽略——用户是照着说明翻日志排错的,
+// 以前那句像是在报错。fetch_corpus.cjs 的用法写在 THIRD_PARTY_NOTICES.md 第 0 节(README 里没有提这个脚本)
 function corpusNotice() {
   try {
     const dir = join(__dirname, "market-corpus")
     if (!existsSync(dir)) {
-      console.log("[wb-studio] 本机没有市场语料 market-corpus(不再随包分发)。需要 Agent 参考市场写法时,在自己机器上跑:node workbench/fetch_corpus.cjs")
+      console.log("[wb-studio] [提示,可忽略] 安装包不带市场语料 market-corpus,不影响使用;开发者需要时见 THIRD_PARTY_NOTICES.md(node workbench/fetch_corpus.cjs)")
       return
     }
     const n = readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).length
@@ -7907,7 +7911,7 @@ const boot = async () => {
   })
 }
 
-// ---------- 内置窗口(Edge/Chrome --app 模式)与退出管理 ----------
+// ---------- 内置窗口(Edge/Chrome 等 Chromium 系浏览器 --app 模式)与退出管理 ----------
 const STUDIO_LOCK = join(__dirname, "runtime", "studio.lock")
 // Linux 上能开 --app 窗口的浏览器,按这个次序找:先看 PATH 上的命令(发行版自带的、snap/flatpak 的包装脚本都在 PATH 上),
 // 再看几处常见路径。Windows 的安装位置是固定的,见 findChromium() 的 candidates
@@ -7915,6 +7919,14 @@ const LINUX_CHROMIUM_CMDS = ["google-chrome-stable", "google-chrome", "chromium"
 const LINUX_CHROMIUM_FILES = ["/snap/bin/chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
 
 function findChromium() {
+  // 配置里填了 browserExe:文件在就直接用它,不再往下找。
+  // 填了但文件不在(路径抄错、浏览器升级后换了位置或被卸载)只提醒一句,照常按常见位置找——
+  // 一个填错的路径不该把工坊挡在门外(还是找不到就退回系统浏览器,见 openWorkshopWindow)
+  const custom = String(config.browserExe || "").trim()
+  if (custom) {
+    if (existsSync(custom)) return custom
+    console.warn(`[wb-studio] ⚠ 配置里的 browserExe 指的文件不在:${custom}。请改成浏览器的完整路径;这次先按常见安装位置找浏览器`)
+  }
   if (process.platform !== "win32") {
     for (const name of LINUX_CHROMIUM_CMDS) { const p = findOnPath(name); if (p) return p }
     for (const c of LINUX_CHROMIUM_FILES) { if (existsSync(c)) return c }
@@ -7927,6 +7939,18 @@ function findChromium() {
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+    // 其它常见的 Chromium 系浏览器(同样支持 --app 独立窗口):装了好几个时按这里的次序取第一个。
+    // 只认各浏览器安装器的默认位置:Brave / Vivaldi 默认装在当前用户目录下,选「为所有用户安装」才进 Program Files;
+    // Chromium 的快照版两种都有。装在别处的(绿色版、自选目录)在 wb-studio.config.json 的 browserExe 里填。
+    // 路径和上面六个一样是写死的 C:\,系统不在 C 盘时同样靠 browserExe
+    "C:\\Program Files\\CentBrowser\\Application\\chrome.exe",
+    "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+    join(process.env.LOCALAPPDATA || "", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+    "C:\\Program Files\\Vivaldi\\Application\\vivaldi.exe",
+    join(process.env.LOCALAPPDATA || "", "Vivaldi", "Application", "vivaldi.exe"),
+    "C:\\Program Files\\Chromium\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Chromium\\Application\\chrome.exe",
+    join(process.env.LOCALAPPDATA || "", "Chromium", "Application", "chrome.exe"),
   ]
   for (const c of candidates) { if (c && existsSync(c)) return c }
   return null
@@ -7964,7 +7988,7 @@ function openWorkshopWindow(url) {
   const exe = findChromium()
   const [w, h] = String(config.appWindow || "1200x860").split("x")
   // 写 lock(含 chromium 路径):start.cmd 二次启动时据此重开窗口而不是再起一个 studio。
-  // 找不到浏览器就写空串(start.sh 见到空串改用系统浏览器打开),不往里面写不存在的路径
+  // 找不到浏览器就写空串(start.cmd / start.sh 见到空串改用系统浏览器打开),不往里面写不存在的路径
   try {
     const { writeFileSync } = require("node:fs")
     writeFileSync(STUDIO_LOCK, exe || "", "utf8")
@@ -7979,7 +8003,8 @@ function openWorkshopWindow(url) {
       "--no-first-run", "--no-default-browser-check",
       "--disable-features=Translate,msSmartScreenPrompt",
     ]
-    console.log(`[wb-studio] 内置窗口: ${exe.includes("msedge") ? "Edge" : "Chrome"}`)
+    // 写出可执行文件的完整路径:自动找到的不再只有 Edge/Chrome(还有 CentBrowser、Brave 等),用户自己填的 browserExe 也从这里看得见
+    console.log(`[wb-studio] 内置窗口: ${exe}`)
     const child = spawn(exe, args, { stdio: "ignore", detached: false })
     // 浏览器起不来(文件没有可执行权限、缺系统库)时同样只发 error 事件:接住后改用系统浏览器,
     // 下面那条「退出」的路不再走(起不来的进程有的运行时会补发 exit,不拦会开两次)
@@ -7989,7 +8014,8 @@ function openWorkshopWindow(url) {
       console.warn(`[wb-studio] 内置窗口起不来(${e.message}),改用系统浏览器`)
       // 锁文件是在起浏览器之前写下的浏览器路径。这个浏览器起不来,启动脚本下次照着它还是开不了 —— 改回空串,
       // start.sh 见到空串会改用系统浏览器(找不到浏览器时写的本来就是空串,是同一种状态)。
-      // Windows 不改:start.cmd 把空串当成「过期锁」(删锁、再起一个实例,发现在运行就退出),清了也不会去开系统浏览器
+      // 只在非 Windows 上改:Windows 这一支保持原样,锁里仍留着这个起不来的路径(start.cmd 下次照它去开,开不了,
+      // 也不退回系统浏览器)。两边因此不一致;要对齐得连同 test/wb-studio-crossplatform.test.ts 里钉着这一行的断言一起改
       if (process.platform !== "win32") { try { writeFileSync(STUDIO_LOCK, "", "utf8") } catch {} }
       openSystemBrowser(url)
     })
@@ -8014,7 +8040,22 @@ function openWorkshopWindow(url) {
       process.exit(0)
     })
   } else {
-    // 回退:系统浏览器(不随窗口关闭退出,工坊留在后台)
+    // 回退:系统浏览器(不随窗口关闭退出,工坊留在后台)。这一支以前一个字都不写:没找到浏览器时用户只看到
+    // 开了个普通标签页,不知道工坊换了模式、关标签页也不会退出、更不知道怎么换回应用窗口——所以把这几件事说清。
+    // exe 有值却走到这里,只可能是用户在配置里选了 openMode=browser:照实说,别让人以为自己没装浏览器
+    if (exe) {
+      console.log(`[wb-studio] 配置 openMode=browser:用系统默认浏览器打开对话页: ${url}`)
+    } else {
+      console.log(`[wb-studio] 没找到能开工坊窗口的浏览器,改用系统默认浏览器打开对话页: ${url}(没弹出来的话,把这个地址粘到浏览器里打开)`)
+      // Windows 的例子用 / 分隔:JSON 里 \ 必须写成 \\,照着资源管理器抄路径的人多半会写坏整份配置(/ 在 Windows 上同样认)
+      console.log(process.platform === "win32"
+        ? `[wb-studio] 想用工坊窗口:在工坊文件夹里新建(或打开)wb-studio.config.json,把 browserExe 填成浏览器的完整路径,例如 {"browserExe": "C:/Program Files/CentBrowser/Application/chrome.exe"},再重新打开工坊`
+        : `[wb-studio] 想用工坊窗口:在工坊文件夹里新建(或打开)wb-studio.config.json,把 browserExe 填成浏览器的完整路径,再重新打开工坊`)
+    }
+    // 退出办法按实际写。Windows:工坊是 start.cmd 用 bun.exe 起的,界面上没有「退出」入口,关标签页也不会退出它,
+    // 要结束就到任务管理器的「详细信息」页里结束 bun.exe(安装/更新时安装器也是这样结束它的)。
+    // 别的平台:start.sh 把工坊放到后台,退法同 README / 使用说明里写的 pkill -f wb-studio.mjs
+    console.log(`[wb-studio] 这种模式下工坊在后台运行,关掉浏览器标签页不会退出它;要退出:先等手头的任务做完,再${process.platform === "win32" ? "打开任务管理器的「详细信息」页,结束 bun.exe" : "在终端里运行 pkill -f wb-studio.mjs"}`)
     openSystemBrowser(url)
   }
 }

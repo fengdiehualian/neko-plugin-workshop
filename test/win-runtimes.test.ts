@@ -374,6 +374,29 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
     expect(src).toContain('set "PYTHONPATH=%~dp0_site"')
     expect(src).toContain('start /min "" "%~dp0_bin\\bun.exe" "%~dp0wb-studio.mjs"')
   })
+  test("行尾全文件一致、不混用(开发机检出是 CRLF,CI 的 ubuntu 是 LF;批处理里混用会出怪错)", () => {
+    const crlf = (src.match(/\r\n/g) || []).length
+    const bareLf = (src.match(/(?<!\r)\n/g) || []).length
+    expect(crlf === 0 || bareLf === 0, `CRLF=${crlf} 个,裸 LF=${bareLf} 个,只能有其中一种`).toBe(true)
+  })
+  test("锁分支:工坊活着就只开东西并退出 0——锁里的浏览器可用就开应用窗口,空锁或浏览器不在了就改用系统默认浏览器;都不删锁、不再起一个", () => {
+    // 这一行是批处理里嵌的一行式 PowerShell。以前锁是空的(工坊退回了系统浏览器)时它什么都不开、悄悄退出:
+    // 用户第二次双击 start.cmd 就「没反应」。实测记在发版记录里,这里钉住写法
+    const line = src.split(/\r?\n/).find((l) => l.includes("powershell -NoProfile -Command"))
+    expect(line, "找不到那一行 PowerShell").toBeTruthy()
+    // 活着的分支一律 exit 0:删锁、再起一个(errorlevel 1 那一支)只在探不到服务时才走。
+    // 开系统浏览器包在 try 里:就算这台机器调不起默认浏览器,也不许被当成「过期锁」
+    expect(line).toContain("}else{try{Start-Process 'http://127.0.0.1:5099'}catch{}};exit 0};exit 1")
+    // 浏览器路径:有内容、去掉首尾空白后文件还在,才算可用;否则按空串处理(与 start.sh 对空串、失效路径的做法一致)
+    expect(line).toContain("$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){")
+    // 可用:照旧带 --app 参数开窗口(这一段一个字没动)
+    expect(line).toContain("Start-Process $exe -ArgumentList ('--user-data-dir=")
+    expect(line).toContain("'--app=http://127.0.0.1:5099','--window-size=1200,860','--no-first-run')}")
+    // 过期锁的处理原样:只有 errorlevel 1 才删锁、往下拉起
+    expect(src).toContain("if errorlevel 1 (")
+    expect(src).toContain("rem stale lock: studio dead, clear and start a fresh one")
+    expect(src.indexOf("catch{}};exit 0};exit 1")).toBeLessThan(src.indexOf('del /q "%~dp0runtime\\studio.lock"'))
+  })
 })
 
 describe("工坊自己:Windows 上引擎不在时的引导要说「安装包不带引擎」,不再说「随包」", () => {
