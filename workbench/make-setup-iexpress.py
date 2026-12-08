@@ -3,32 +3,38 @@
 背景:原 make-exe.ps1 用 csc.exe 编译 SFX 壳,新版环境里 csc 被安全策略拦;
 IExpress 是 Windows 自带的自解压打包器,产物同样是一个 exe,双击即装。
 
-打包内容 = payload.zip + install.cmd(纯 ASCII,解压到 %LOCALAPPDATA%\\Programs\\NEKOWorkshop
-并启动 start.cmd;runtime/ 与 workspace/ 不在包内,升级时保留)。
+打包内容(v1.2.89 起「全放进 exe」,用户 2026-12-08 定;来源与哈希登记在 win_bundle.json 与 extras_bundle.json):
+    payload.zip                   工坊程序本体 + 随包 ZCode 底座
+    NEKO-runtimes-win-x64.zip     工坊运行时(bun、Python、_site;build_win_runtimes.py 组装)
+    engine.tar.xz                 OpenCode 引擎(build_extras.py)
+    corpus.tar.xz                 市场语料 market-corpus/(build_extras.py)
+    MinGit-<版本>-64-bit.zip      便携版 git(官方 zip 原样)
+    install.cmd                   纯 ASCII,解压到 %LOCALAPPDATA%\\Programs\\NEKOWorkshop 并启动 start.cmd
+runtime/ 与 workspace/ 不在包内,升级时保留。
+安装器的规矩是「已有的不覆盖、缺的才从包里补」:程序本体每次覆盖;运行时只在缺失时解入;引擎只在缺失或明显不完整
+(不到 100 MB)时解入;语料只在 market-corpus 文件夹不存在时解入——用户自己放进来的 _engine、旧版本装下的运行时、
+已经取到的语料原样保留。便携版 git 是这次安装自己的工具:安装器把它的 sha256 记在 _tools\\git\\.neko-bundled 里,
+以后只有包里的 git 换了才重放。
+两个 .tar.xz 不交给 tar.exe:Windows 自带的 tar 没有编 xz 支持,解不了(2026-12-08 在 Windows 10 22H2 上实测,
+bsdtar 3.8.4 只带 zlib)。它们由 workbench/unpack_xz.py 用运行时里的 Python 解,所以顺序是先装运行时;
+引擎核过 sha256 才改成正式名字,语料解完整个目录才改名——解到一半被打断,不会留下一个看着像装好了的东西。
 更新时 install.cmd 先停掉本文件夹里正在运行的工坊:只停 runtime\\studio.pid 记下的那一个进程(先核对那个
 进程还在、程序是从本文件夹里跑起来的),不按名字结束电脑上所有的 bun.exe——别的项目也在用它。写法与取舍
 见模板里的 :stop_workshop;真跑的结果记在发版记录里(test/install-stop.test.ts 在 Windows 上拿真进程验)。
 
-新机器首装还缺运行时(v1.2.26 起不进安装包的 _bin / _py / _site,没有它们 start.cmd 起不来):
-运行时另出一个 NEKO-runtimes-win-x64.zip(workbench/build_win_runtimes.py 组装,放在同一个发布页)。
-这里把它的 size 与 sha256 核一遍出厂检查后写进 install.cmd——新机器上安装器自己下载这个 zip,
-算出来的 SHA256 对得上才解进安装目录;已有的安装不动它原有的运行时。
-所以 --runtimes 是必填:不带它的安装器在新机器上装完启动不了,不许出厂。
-
-用法:
-    python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build/NEKO-runtimes-win-x64.zip \\
-        --out build/N.E.K.O.PluginWorkshop-Setup.exe
-
-发布页地址由载荷里 BUILD_INFO.json 的 ref(发版时就是 vX.Y.Z 的标签)拼出来:ref 不是版本标签的
-开发构建没有可下载的运行时包,拒绝打安装器。
+v1.2.87 至 v1.2.88 的做法是运行时不进 Setup.exe、由安装器在新机器上联网下载(码云单个附件上限 100 MB);
+v1.2.89 起按用户决定不再受这个上限约束,四样都打进 exe,新机器首装不用联网。
+运行时包照旧单独发布(老版本的安装器、以及想手工修复的人还用得上),所以安装器仍然把它的出厂检查跑一遍。
 
 安装包怎么被启动(2026-12-06 拿同配置的测试包实测,见 README「打包」一节):
   * IExpress 外壳不接受普通参数——把文件夹拖到 Setup.exe 上,只会弹「命令行选项语法错误」,install.cmd
     根本不会运行。用户双击、工坊的内置更新(start "" /wait Setup.exe)都是不带参数启动的,装到默认位置。
-  * 要装到别的文件夹,只能在命令提示符里用外壳自带的  Setup.exe /C:"install.cmd D:\某个文件夹" ;
+  * 要装到别的文件夹,只能在命令提示符里用外壳自带的  Setup.exe /C:"install.cmd D:\\某个文件夹" ;
     这个路径末尾的反斜杠会原样传进来,所以 install.cmd 开头去掉了它。
-  * 双击时 install.cmd 的控制台窗口是可见的(ShowInstallProgramWindow=0 实测并不隐藏它):首装的下载
-    进度、失败后的提示和 pause 都靠这个窗口给人看。
+  * 双击时 install.cmd 的控制台窗口是可见的(ShowInstallProgramWindow=0 实测并不隐藏它):
+    首装的解包进度、失败后的提示和 pause 都靠这个窗口给人看。
+  * 大包(2026-12-08 实测):190 MiB 压不动的数据能打成一个 199 MB 的 exe,MakeCab 出包约 6 分钟,解包约 8 秒、
+    逐字节一致。InsideCompressed=0 并不能让 MakeCab 跳过压缩,所以出包慢是这种打包方式的常态。
 """
 import argparse
 import hashlib
@@ -70,9 +76,11 @@ set "MODE=install"
 if exist "%DST%\wb-studio.mjs" set "MODE=update"
 if "%MODE%"=="update" (
   echo [N.E.K.O] Updating workbench at: %DST%
-  echo Keeping runtime/ and workspace/ untouched - keys, sessions, memories and plugin projects stay.
+  echo The program is replaced. runtime/ and workspace/ stay as they are, and so do the engine, the market
+  echo corpus and the portable git that are already there - only what is missing is filled in from this package.
 ) else (
   echo [N.E.K.O] Installing workbench to: %DST%
+  echo The package carries everything the workshop needs: no network is required.
 )
 if not exist "%DST%" mkdir "%DST%" >nul 2>&1
 
@@ -84,16 +92,19 @@ if "%MODE%"=="update" call :stop_workshop
 if errorlevel 1 exit /b 1
 if not exist "%DST%\wb-studio.mjs" exit /b 2
 
-rem ---- Runtime for a first install ----
-rem The workshop cannot start without its own bun and Python (_bin, _py, _site). They are not in
-rem payload.zip: an existing install keeps what it has; a new one downloads them once from the
-rem same release page (NEKO-runtimes-win-x64.zip) and checks the file against the SHA256 written
-rem into this installer. _engine, runtime\ and workspace\ are never touched here.
+rem ---- Parts bundled in this package: what is there stays, what is missing is filled in ----
+rem Since v1.2.89 this package carries the workshop runtime, the OpenCode engine, the market corpus and a
+rem portable git. The runtime is needed to start; engine, corpus and git are optional parts (a failure there
+rem is reported, the install goes on). runtime\ and workspace\ are never touched here.
 set "RT_OK=1"
 if exist "%DST%\_bin\bun.exe" if exist "%DST%\_py\python.exe" goto runtimes_done
 call :runtimes
 :runtimes_done
 if not defined RT_OK exit /b 3
+
+call :engine
+call :corpus
+call :git
 
 start "" "%DST%\start.cmd"
 exit /b 0
@@ -114,37 +125,26 @@ ping -n 2 127.0.0.1 >nul
 exit /b 0
 
 :runtimes
-set "RT=%TEMP%\neko-runtime-@@RT_SHORT@@.zip"
-del /q "%RT%" >nul 2>&1
-echo [N.E.K.O] First install: the runtime package is needed once - about @@RT_MB@@ MB.
-@@RT_FETCH@@
-echo   [!] Could not download the runtime package. Is this computer online?
-goto runtimes_missing
-
-:runtimes_got
-"%SystemRoot%\System32\certutil.exe" -hashfile "%RT%" SHA256 | "%SystemRoot%\System32\findstr.exe" /I /C:"@@RT_SHA256@@" >nul
+rem The runtime (bun, Python and its libraries) is inside this package. Only an install without it needs it:
+rem an existing install keeps the runtime it has, whatever version put it there.
+echo [N.E.K.O] Unpacking the workshop runtime (bun and Python)...
+"%SystemRoot%\System32\tar.exe" -xf "%~dp0@@RT_NAME@@" -C "%DST%"
 if errorlevel 1 goto runtimes_bad
-echo   SHA256 OK. Extracting the runtime...
-"%SystemRoot%\System32\tar.exe" -xf "%RT%" -C "%DST%"
-if errorlevel 1 goto runtimes_bad
-del /q "%RT%" >nul 2>&1
 if not exist "%DST%\_bin\bun.exe" goto runtimes_missing
 if not exist "%DST%\_py\python.exe" goto runtimes_missing
 echo   Runtime ready.
 exit /b 0
 
 :runtimes_bad
-del /q "%RT%" >nul 2>&1
-echo   [!] The downloaded runtime package did not pass the SHA256 check, or could not be extracted.
-echo       Run this installer again: it downloads the package anew.
+echo   [!] The runtime inside this package could not be unpacked.
+echo       Run this installer again; it unpacks it anew.
 
 :runtimes_missing
 set "RT_OK="
 echo.
 echo   [!] The workshop runtime is not installed: _bin\bun.exe and _py\python.exe are missing
 echo       in %DST%, so the workshop cannot start yet. Fix it one of these ways:
-echo         1. Run N.E.K.O.PluginWorkshop-Setup.exe again while online - it downloads the
-echo            runtime package by itself.
+echo         1. Run N.E.K.O.PluginWorkshop-Setup.exe again - it unpacks the runtime by itself.
 echo         2. Download @@RT_NAME@@ from the release page of version @@RT_TAG@@ and extract it
 echo            into the folder named above (right-click the zip, then "Extract All").
 echo            gitee:  @@RT_GITEE@@
@@ -153,13 +153,49 @@ echo.
 if not defined SILENT pause
 exit /b 1
 
-:fetch
-rem curl ships with Windows 10 1803 and later. Resume on retry; give up when slower than 20 KB/s
-rem for 40 seconds; never run longer than 30 minutes.
-echo   Downloading from:
-echo   %~1
-"%SystemRoot%\System32\curl.exe" -L -f -S --retry 4 --retry-delay 3 -C - --connect-timeout 20 --speed-limit 20000 --speed-time 40 -m 1800 -o "%RT%" %1
-exit /b %errorlevel%
+:engine
+rem The OpenCode engine is inside this package. Only when it is missing or obviously incomplete - under 100 MB,
+rem the size the workshop itself insists on: an engine that is already there, put there by the user or left by
+rem an early full package, is left alone. engine.tar.xz is unpacked by workbench\unpack_xz.py with the Python of
+rem the runtime, because the tar that comes with Windows cannot read xz. The engine only gets its final name
+rem after its sha256 matched the one written into this script. The bundled ZCode base works without this engine,
+rem so a failure here is reported and the install goes on.
+if exist "%DST%\_engine\opencode-cli.exe" for %%A in ("%DST%\_engine\opencode-cli.exe") do if not "%%~zA"=="" if %%~zA GEQ 104857600 exit /b 0
+echo [N.E.K.O] OpenCode engine: unpacking...
+"%DST%\_py\python.exe" -I -B "%DST%\workbench\unpack_xz.py" engine "%~dp0@@ENGINE_NAME@@" "%DST%" "@@ENGINE_SHA256@@"
+if errorlevel 1 echo   [!] The OpenCode engine could not be installed. The bundled ZCode base works without it. To retry, run this installer again.
+exit /b 0
+
+:corpus
+rem The market corpus - third-party plugin sources, read locally as reference - is inside this package.
+rem Only when the folder is missing: a corpus that is already there may be newer than this snapshot, so it is kept.
+rem corpus.tar.xz is unpacked by workbench\unpack_xz.py into market-corpus.part first; the folder only gets its
+rem real name once every file is in place. The workshop works without the corpus, so a failure is only reported.
+if exist "%DST%\market-corpus" exit /b 0
+echo [N.E.K.O] Market corpus: unpacking...
+"%DST%\_py\python.exe" -I -B "%DST%\workbench\unpack_xz.py" corpus "%~dp0@@CORPUS_NAME@@" "%DST%"
+if errorlevel 1 echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.
+exit /b 0
+
+:git
+rem A portable git goes into _tools\git. The workshop adds it to its own PATH when it starts, after whatever the
+rem user already has there: fetching forge and the sandbox source need git, and not every machine has it.
+rem It is a tool of this installation, not user data. The sha256 of the zip it came from is written into a marker
+rem file inside that folder, so a later install lays git down again only when it ships a different one.
+if not exist "%DST%\_tools\git\.neko-bundled" goto git_lay
+findstr /X /C:"@@GIT_SHA256@@" "%DST%\_tools\git\.neko-bundled" >nul 2>&1
+if not errorlevel 1 exit /b 0
+:git_lay
+echo [N.E.K.O] Portable git: unpacking...
+if not exist "%DST%\_tools\git" mkdir "%DST%\_tools\git" >nul 2>&1
+"%SystemRoot%\System32\tar.exe" -xf "%~dp0@@GIT_NAME@@" -C "%DST%\_tools\git" >nul 2>&1
+set "GIT_RC=%errorlevel%"
+if not "%GIT_RC%"=="0" echo   [!] The bundled git could not be installed - a git command may be running. Close the workshop and run this installer again.
+if not "%GIT_RC%"=="0" exit /b 0
+if exist "%DST%\_tools\git\.neko-bundled" del /q "%DST%\_tools\git\.neko-bundled" >nul 2>&1
+> "%DST%\_tools\git\.neko-bundled" echo @@GIT_SHA256@@
+echo   Portable git ready.
+exit /b 0
 """
 
 SED = """[Version]
@@ -187,11 +223,19 @@ SourceFiles=SourceFiles
 [Strings]
 FILE0="install.cmd"
 FILE1="payload.zip"
+FILE2="{rt_name}"
+FILE3="{engine}"
+FILE4="{corpus}"
+FILE5="{git}"
 [SourceFiles]
 SourceFiles0={work}\\
 [SourceFiles0]
 %FILE0%=
 %FILE1%=
+%FILE2%=
+%FILE3%=
+%FILE4%=
+%FILE5%=
 """
 
 
@@ -240,10 +284,12 @@ def assert_fresh(zip_path):
 
 
 def runtime_source(runtimes_path, info, repo=ROOT):
-    """运行时包的出厂复核 + 安装器要钉进去的值。
+    """运行时包的出厂复核 + 安装器要用的值。
 
-    返回 {name, size, sha256, tag, urls}:name 是登记里的 bundle.name(安装器按它到发布页下载),
-    tag 取载荷 BUILD_INFO 的 ref(必须就是载荷版本的那个 vX.Y.Z 标签),urls 是 [码云, GitHub] 两个下载地址。
+    v1.2.89 起运行时包打进了 Setup.exe(install.cmd 直接解包,不再联网下载),但它照旧单独发布:
+    老版本的安装器、以及想手工修复运行时的人还用得上,所以下载地址仍然写进安装器的提示里。
+    返回 {name, size, sha256, tag, urls}:name 是登记里的 bundle.name,tag 取载荷 BUILD_INFO 的 ref
+    (必须就是载荷版本的那个 vX.Y.Z 标签),urls 是 [码云, GitHub] 两个下载地址。
     任何一项不满足都 sys.exit:带病或来路不明的运行时包,不许经安装器发到用户机器上。"""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import build_win_runtimes as wr
@@ -282,17 +328,47 @@ def runtime_source(runtimes_path, info, repo=ROOT):
             "urls": wr.release_urls(tag, name, GH_REPO, GITEE_REPO)}
 
 
-def install_cmd(source):
-    """把运行时包的值填进 install.cmd 的模板。填完还不许留 @@…@@,并且必须能编成 ASCII。
-    source 是 runtime_source() 的结果:至少两个下载地址(码云、GitHub,按尝试顺序)。"""
+def extras_names(extras_dir, info):
+    """打安装器前对随包三件(engine.tar.xz / corpus.tar.xz / MinGit zip)的复核,用 build_extras.verify_extras 的同一份口径:
+    语料逐条对着载荷出处那个提交的 git 树核 blob 哈希(所以语料一定就是「这个提交」的语料),
+    引擎与 git 的文件对着登记核哈希。任何一条不过都 sys.exit。
+    返回 {"engine": 文件名, "corpus": 文件名, "git": 文件名, "engine_sha256": 登记里 opencode-cli.exe 的 sha256,
+          "git_sha256": 登记里 MinGit zip 的 sha256} —— 后两个要写进 install.cmd(解包助手与 git 的标记文件各自核它)。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import build_extras as bx
+    bundle = json.load(open(os.path.join(ROOT, *bx.REGISTRY.split("/")), encoding="utf-8"))
+    ex = bx.bundle_entries(bundle)
+    try:
+        items = bx.tree_entries(info["commit"])
+        bad = bx.verify_extras(os.path.abspath(extras_dir), bundle, items)
+    except bx.BuildError as e:
+        sys.exit("随包内容读不了,拒绝打 exe:%s" % e)
+    if bad:
+        sys.exit("随包内容没过出厂检查,拒绝打 exe(共 %d 条):\n  %s" % (len(bad), "\n  ".join(bad[:12])))
+    print("随包内容出厂复核通过:%s(语料 %d 条,逐条对着提交 %s 的 git 树核过)" % (
+        ", ".join(ex[k]["archive"] for k in bx.ITEMS), len(items), str(info.get("commit"))[:12]))
+    engine_exe = [f for f in ex["engine"]["files"] if f["path"].endswith(".exe")]
+    if len(engine_exe) != 1:
+        sys.exit("extras_bundle.json 的 items.engine.files 里应当正好有一个 .exe(安装器要把它登记的 sha256 写进 install.cmd),现在是 %d 个" % len(engine_exe))
+    return {**{k: ex[k]["archive"] for k in bx.ITEMS}, "engine_sha256": engine_exe[0]["sha256"], "git_sha256": ex["git"]["sha256"]}
+
+
+def install_cmd(source, extras=None):
+    """把运行时包与随包三件的文件名(和两个 sha256)填进 install.cmd 的模板。填完还不许留 @@…@@,并且必须能编成 ASCII。
+    source 是 runtime_source() 的结果:至少两个下载地址(码云、GitHub),只用在「运行时没装上」的提示里;
+    extras 是 extras_names() 的结果。"""
     if not isinstance(source.get("urls"), list) or len(source["urls"]) < 2:
         sys.exit("install.cmd 需要至少两个下载地址(码云、GitHub 各一个),得到:%r" % (source.get("urls"),))
+    extras = extras if isinstance(extras, dict) else {}
+    for key in ("engine", "corpus", "git", "engine_sha256", "git_sha256"):
+        if not str(extras.get(key) or "").strip():
+            sys.exit("install.cmd 缺少 %s:随包内容的文件名与哈希要写进安装脚本,拒绝出 install.cmd" % key)
     text = INSTALL_TEMPLATE
-    # 下载顺序照 source["urls"]:码云在前,前一个拉不动再走下一个(每条成功就跳去校验)
-    fetch = "\n".join('call :fetch "%s" && goto runtimes_got' % u for u in source["urls"])
-    for token, value in (("@@RT_SHORT@@", source["sha256"][:12]), ("@@RT_MB@@", str(round(source["size"] / 1_000_000))),
-                         ("@@RT_FETCH@@", fetch), ("@@RT_SHA256@@", source["sha256"]), ("@@RT_NAME@@", source["name"]),
-                         ("@@RT_TAG@@", source["tag"]), ("@@RT_GITEE@@", source["urls"][0]), ("@@RT_GITHUB@@", source["urls"][1])):
+    for token, value in (("@@RT_NAME@@", source["name"]), ("@@RT_TAG@@", source["tag"]),
+                         ("@@RT_GITEE@@", source["urls"][0]), ("@@RT_GITHUB@@", source["urls"][1]),
+                         ("@@ENGINE_NAME@@", extras["engine"]), ("@@CORPUS_NAME@@", extras["corpus"]),
+                         ("@@GIT_NAME@@", extras["git"]), ("@@ENGINE_SHA256@@", extras["engine_sha256"]),
+                         ("@@GIT_SHA256@@", extras["git_sha256"])):
         text = text.replace(token, value)
     left = sorted(set(re.findall(r"@@[A-Z_]+@@", text)))
     if left:
@@ -311,7 +387,8 @@ def main():
     _utf8(sys.stderr)
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip", required=True, help="payload.zip(工作台文件,已排除 runtime/ workspace/)")
-    ap.add_argument("--runtimes", required=True, help="NEKO-runtimes-win-x64.zip(新机器首装时安装器要下载的运行时包,先在这里复核并钉入 sha256)")
+    ap.add_argument("--runtimes", required=True, help="NEKO-runtimes-win-x64.zip(随包的工坊运行时,先在这里复核;文件原样打进安装包)")
+    ap.add_argument("--extras", required=True, help="build_extras.py 的产出目录(engine.tar.xz、corpus.tar.xz、MinGit 的官方 zip,先在这里复核再打进安装包)")
     ap.add_argument("--out", required=True,
                     help="输出 Setup.exe 路径。文件名要用 N.E.K.O.PluginWorkshop-Setup.exe:上传名、签名清单里的资产名和"
                          "客户端认的都是这个精确名,叫别的名字的包到发布那一步会被拒(本地试验包不受影响)")
@@ -320,17 +397,23 @@ def main():
 
     info = assert_fresh(a.zip)
     source = runtime_source(a.runtimes, info)
-    cmd_text = install_cmd(source)
+    extras = extras_names(a.extras, info)
+    extras["rt"] = source["name"]
+    cmd_text = install_cmd(source, extras)
 
     work = tempfile.mkdtemp(prefix="neko_sfx_")
     shutil.copyfile(a.zip, os.path.join(work, "payload.zip"))
+    shutil.copyfile(os.path.abspath(a.runtimes), os.path.join(work, extras["rt"]))
+    for key in ("engine", "corpus", "git"):
+        shutil.copyfile(os.path.join(os.path.abspath(a.extras), extras[key]), os.path.join(work, extras[key]))
     with open(os.path.join(work, "install.cmd"), "w", encoding="ascii", newline="\r\n") as f:
         f.write(cmd_text)
     out = os.path.abspath(a.out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     sed_path = os.path.join(work, "build.sed")
     with open(sed_path, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(SED.format(out=out, work=work.rstrip("\\")))
+        f.write(SED.format(out=out, work=work.rstrip("\\"), rt_name=extras["rt"], engine=extras["engine"],
+                           corpus=extras["corpus"], git=extras["git"]))
 
     iexpress = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "iexpress.exe")
     # /N 不弹 UI,/Q 静默;必须屏蔽 MSYS 的路径转换,否则 /N 会被当成 N:\
@@ -339,8 +422,9 @@ def main():
     if r.returncode != 0 or not os.path.isfile(out):
         raise SystemExit(f"IExpress 失败: rc={r.returncode} {r.stderr[:200]}")
     print(f"OK {out}  {os.path.getsize(out):,} 字节")
-    print("安装器首装时会下载:%s(%s 字节,sha256 %s…),下载地址:%s"
-          % (source["name"], format(source["size"], ","), source["sha256"][:16], " , ".join(source["urls"])))
+    print("安装包里带着:载荷、%s(%s 字节,sha256 %s…)与随包三件 %s / %s / %s;新机器首装不用联网" % (
+        source["name"], format(source["size"], ","), source["sha256"][:16], extras["engine"], extras["corpus"], extras["git"]))
+    print("运行时包仍单独发布(老版本安装器与手工修复用):%s" % " , ".join(source["urls"]))
     if os.path.basename(out) != SETUP_NAME:
         # 只提醒不拦(本地试验包可以叫别的名字):发布链路的 publish_release.py / update_sign.cjs 只认上面这个精确名,
         # 现在不说,到了发布那一步才被拒(issue #27)

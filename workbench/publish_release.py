@@ -6,6 +6,7 @@ r"""通用发布脚本:推 tag → GitHub Release+资产 → Gitee 发行版+附
 名字不对直接退出码 2,不推 tag、不建发行版。
 签名清单签完后、上传前会核两件事(任何一件不过就不传清单、退出码非 0):清单里的 sha256 / 体积 / 资产名就是手里这份 exe 的;
 清单能用客户端内置公钥验签(发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签)。
+码云单个附件上限 100 MB:v1.2.89 起安装包超过它,码云那一端只建发行版、传清单,安装包只在 GitHub(见 do_gitee)。
 """
 import argparse
 import hashlib
@@ -24,6 +25,11 @@ GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
 # 仓库根由脚本位置推导,别写死本机绝对路径(issue #6:换台机器就跑不了,而且日志里泄露本机目录)
 REPO_DIR = os.environ.get("NEKO_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+# 码云单个附件的上限:安装包超过它就不往码云传(那一端只有发行版、签名清单和单独发布的运行时包)
+GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
+# 安装包上传 GitHub 的超时(秒)。Python 把它当成整次发送的总预算,不是「多久没动静」:v1.2.89 起安装包从 40 MB 变成
+# 200 MB 上下,按 2026-12-06 实测的节点速度(不到 150 KB/s)要传二三十分钟,原来一律 900 秒会在半路报 write operation timed out
+EXE_UPLOAD_TIMEOUT = 7200
 
 
 def cred(host):
@@ -243,7 +249,7 @@ def main():
             print("  GitHub 资产已存在")
         else:
             c, res = call(f"https://uploads.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets?name={NAME}",
-                          raw=blob, method="POST", ctype="application/octet-stream", headers=H)
+                          raw=blob, method="POST", ctype="application/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT)
             print("  GitHub 上传:", c, (res or {}).get("size") if isinstance(res, dict) else str(res)[:80])
             if c not in (200, 201):
                 return "资产上传失败 HTTP %s %s" % (c, str(res)[:160])
@@ -296,6 +302,13 @@ def main():
                 return "建发行版失败 HTTP %s %s" % (code, str(rel)[:160])
             gid = rel["id"]
         code, att = gitee(f"releases/{gid}/attach_files")
+        # 码云单个附件上限 100 MB(2026-12-06 实测:HTTP 400「文件大小已超出限制:100 MB」)。v1.2.89 起 Setup.exe 里装着
+        # 运行时、OpenCode 引擎、市场语料和便携版 git,超过了这个上限:码云这一端只建发行版、传签名清单,不传安装包
+        # (传了也只会被拒,白传一遍)。安装包只在 GitHub;码云的发布页照旧单独放运行时包。以前的版本(40 MB)照旧两端都传。
+        if len(blob) > GITEE_ATTACHMENT_MAX:
+            print("  Gitee 附件:安装包 %s 字节,超过码云单个附件上限(%d MB),不上传;安装包只在 GitHub" % (
+                format(len(blob), ","), GITEE_ATTACHMENT_MAX // (1024 * 1024)))
+            return ""
         if any(x.get("name") == NAME for x in (att if isinstance(att, list) else [])):
             print("  Gitee 附件已存在(先删后传)")
             for x in att:

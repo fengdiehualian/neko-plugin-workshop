@@ -65,8 +65,10 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 
 ## 安装版说明
 
-安装包不带语料（`market-corpus/**` 是 `export-ignore`）。装机版先跑
-`node workbench/pull_forge.cjs` 取同一份钉版语料；开发工作区里目录已就位，可直接读。
+语料不进程序更新包（`market-corpus/**` 是 `export-ignore`，`payload.zip` 里没有它）。v1.2.89 起 Windows
+安装包 `Setup.exe` 自带整份语料：装机版的 `market-corpus/` 已经就位，可直接读。工坊文件夹里没有
+`market-corpus` 时（v1.2.88 及以前装的），先跑 `node workbench/pull_forge.cjs` 取同一份钉版语料，
+或重新运行一次安装器。开发工作区里目录已就位，可直接读。
 
 ## 红线
 

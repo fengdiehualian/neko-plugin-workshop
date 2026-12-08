@@ -40,8 +40,9 @@ anchors 核对「本地副本等于钉版」。锚点/版本由 `rbb-pin.json` �
 
 ## 安装版说明
 
-安装包里没有语料(`market-corpus/**` 在 `.gitattributes` 里 `export-ignore`,不随包分发),
-也没有仓库里那份 `corpus.lock.json`。装机版直接跑 `node workbench/pull_rbb.cjs`:它读
+安装包的程序更新包 `payload.zip` 里没有语料(`market-corpus/**` 在 `.gitattributes` 里 `export-ignore`),
+也没有仓库里那份 `corpus.lock.json`;rbb 的正文本来就不在仓库里,v1.2.89 起 Windows 安装包自带的
+`corpus.tar.xz` 里同样没有它。装机版直接跑 `node workbench/pull_rbb.cjs`:它读
 `rbb-pin.json`,按其中的完整 commit 拉取并核对树哈希,不依赖开发工作区的锁。
 
 ## 红线

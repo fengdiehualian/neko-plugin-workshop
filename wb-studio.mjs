@@ -27,7 +27,7 @@ import { loadConfig } from "./src/studio/config.mjs"
 // 试运行沙箱:核对 forge、起进程、切行、按 PID 杀树都在 runner 里;状态由本文件持有后传进去。
 // startSandboxServiceOp(二期,方案 9.4)只在下面那一条 POST /api/sandbox/service 里调:启停沙箱服务只由用户点按钮触发
 import {
-  checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnv,
+  bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnv,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
   sandboxRunSnapshot, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
 } from "./src/studio/sandbox-runner.mjs"
@@ -495,14 +495,14 @@ function upgradeEnginePermission() {
   }
 }
 
-// 市场语料缺失提示(issue #4:安装包不再打包第三方源码)
+// 市场语料缺失提示(issue #4:早期安装包不带第三方源码;v1.2.89 起安装包自带语料 market-corpus)
 // 新装的机器上这是日志的第一行:措辞要一眼看得出可以忽略——用户是照着说明翻日志排错的,
 // 以前那句像是在报错。fetch_corpus.cjs 的用法写在 THIRD_PARTY_NOTICES.md 第 0 节(README 里没有提这个脚本)
 function corpusNotice() {
   try {
     const dir = join(__dirname, "market-corpus")
     if (!existsSync(dir)) {
-      console.log("[wb-studio] [提示,可忽略] 安装包不带市场语料 market-corpus,不影响使用;开发者需要时见 THIRD_PARTY_NOTICES.md(node workbench/fetch_corpus.cjs)")
+      console.log("[wb-studio] [提示,可忽略] 没找到市场语料 market-corpus,不影响使用;v1.2.89 起 Windows 安装包自带它,重新运行一次安装器即可补上,开发者也可以联网取(node workbench/fetch_corpus.cjs)")
       return
     }
     const n = readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).length
@@ -1400,13 +1400,13 @@ async function ensureEngine() {
       return {
         started: false,
         error: process.platform === "win32"
-          // Windows:安装包从来不带 OpenCode 引擎(默认用随包的 ZCode 底座),要用得自备;
-          // 早期完整包(v1.2.15 及以前)装过的机器上有,没了多半是没解压完或被杀软删了
+          // Windows:v1.2.89 起安装包自带 OpenCode 引擎(安装器只在缺失时放进去),默认底座仍是随包的 ZCode。
+          // 没有了多半是:安装时没装上(安装器的窗口里会有一行 [!])、被杀软删了、或者用户自己删了
           ? `找不到引擎程序 _engine\\opencode-cli.exe。常见原因:` +
-            `①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe,` +
-            `放进工坊文件夹的 _engine\\ 目录(或在 wb-studio.config.json 的 engineExe 里填它的路径);` +
-            `②以前有、现在没了——多半是杀毒软件误删了引擎程序,在杀软里恢复并添加信任;` +
-            `③直接在压缩包(zip)里双击运行了——请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd`
+            `①安装时没装上——v1.2.89 起安装包自带 OpenCode 引擎,重新运行一次 N.E.K.O.PluginWorkshop-Setup.exe 即可补上` +
+            `(默认用随包的 ZCode 底座,没有它也能用);` +
+            `②以前有、现在没了——多半是杀毒软件误删了引擎程序,在杀软里恢复并添加信任,再重新运行一次安装器;` +
+            `③想用自己的一份——把 Windows 版 opencode-cli.exe 放进工坊文件夹的 _engine\\ 目录(或在 wb-studio.config.json 的 engineExe 里填它的路径)`
           // 别的平台:Linux 版不带引擎(默认用随包的 ZCode 底座),要用得自备
           : `找不到引擎程序 _engine/opencode-cli。常见原因:` +
             `①Linux 版安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Linux 版 opencode-cli,` +
@@ -1466,8 +1466,8 @@ async function ensureEngine() {
       // spawn 失败(文件缺失/被杀软拦截)时记录,供 /api/health 与网页指引使用
       engineLastError = e.code === "ENOENT"
         ? (process.platform === "win32"
-          // Windows:安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座);早期完整包装过的机器上有,没了多半是被杀软删了
-          ? "引擎程序不存在 _engine\\opencode-cli.exe:安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它),要用请自备 Windows 版 opencode-cli.exe 放进 _engine\\ 目录;以前有、现在没了的话,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
+          // Windows:v1.2.89 起安装包自带 OpenCode 引擎;没了多半是没装上或被杀软删了。默认底座是随包的 ZCode,没有它也能用
+          ? "引擎程序不存在 _engine\\opencode-cli.exe:v1.2.89 起安装包自带它,重新运行一次 N.E.K.O.PluginWorkshop-Setup.exe 即可补上(默认用随包的 ZCode 底座,没有它也能用);以前有、现在没了的话,检查杀毒软件是否删除了 _engine\\opencode-cli.exe"
           // Linux 版不带引擎;文件在却报「不存在」多半是架构不对或缺系统库,没有可执行权限则是另一种(EACCES,走下面那条)
           : "引擎程序不存在或跑不起来:Linux 版安装包不带 OpenCode 引擎,要用请自备 Linux 版 opencode-cli 放进 _engine/ 目录,并确认它有可执行权限(终端里执行 chmod +x _engine/opencode-cli)")
         : `引擎启动失败:${e.message}${process.platform === "win32" ? "" : "(文件在却起不来时,先确认它有可执行权限:chmod +x)"}`
@@ -1973,7 +1973,13 @@ async function sandboxStatus() {
   commands.pluginAdd = `${quoteCmdArg(paths.python)} ${quoteCmdArg(forge.script)} plugin-add --root ${quoteCmdArg(paths.root)} --src "<工作区里的插件目录>"`
   // 「取 forge」那一行要用的两个程序(工坊探测,不是事件):forge 钉的是 git 来源,拉取脚本要起 git、再用 tar 解包
   // (workbench/fetch_corpus.cjs:246-312);PATH 上找不到就把话说明,免得用户复制了命令才看到报错
-  const tools = { git: findOnPath("git", process.env), tar: findOnPath("tar", process.env) }
+  // git 有两处可找:PATH 上的(用户自己装的;没有的话是启动时接在 PATH 末尾的随包便携版,见 boot()),再不行是随包那一份
+  // (fetch_corpus.cjs 在 PATH 上找不到 git 时自己退到它)。所以 gitOnPath 说的是「这一行找得到 git」,
+  // gitBundled 说的是找到的是不是随包那一份(v1.2.89 起 Windows 安装器带;Linux 首装包不带,那边照旧要自己装 git)
+  const bundled = bundledGitDir(__dirname)
+  const git = findOnPath("git", process.env) || (bundled ? join(bundled, "git.exe") : "")
+  const sameDir = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+  const tools = { git, gitBundled: !!bundled && sameDir(dirname(git), bundled), tar: findOnPath("tar", process.env) }
   return {
     running: publicSandboxRun(sandboxState, sandboxState.cur),
     forge,
@@ -1987,7 +1993,7 @@ async function sandboxStatus() {
     repoDir: sbcfg.repoDir,
     repoBroken: sbcfg.broken,
     external: sbcfg.mode === "external",
-    pullTools: { gitOnPath: !!tools.git, tarOnPath: !!tools.tar },
+    pullTools: { gitOnPath: !!tools.git, tarOnPath: !!tools.tar, gitBundled: !!tools.gitBundled },
     agentGate: sandboxAgentGate(),
     commands,
     // 二期公共件:两项都是工坊自己的事实,不是事件。复现包里写版本号、按平台给命令行参数加引号要用
@@ -3359,7 +3365,7 @@ const HELP_DOC=[
   {t:'试运行沙箱',ls:[
     '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境(叫沙箱,在工坊文件夹的 runtime\\\\sandbox 里)真的调用一次插件入口,看它跑不跑得通;沙箱用的是另一套端口和数据目录,和平时的 N.E.K.O 分开。',
     '几个词:哈基米就是工坊里的 AI 助手(按钮上写的「AI」、规则里写的 Agent 都是它);沙箱服务是沙箱里替你跑插件的程序,面板上说的宿主就是它;forge 是试运行用的工具(开源项目 plugin-forge 里的脚本 sandbox.py),每一步都是它在做;入口是插件能被调用的一项功能(名字叫入口 id,下拉里列的是从插件源码里扫出来的);参数是调用入口时给的内容,形如 {"text": "你好"},用不到就留空;退出码是跑完留下的一个数字,0 是跑通了,别的各代表一种没跑通的原因;原因标签是没跑通时宿主或 forge 给的一个简短代号(英文大写),面板在后面附中文名;导出(export)是入口被调用后插件交回来的数据;原始事件流是 forge 每做完一步吐出的一行行记录;占位是用一句固定的字代替原来的内容,比如 <参数已略去>、<用户>。',
-    '第一次用要先准备沙箱:面板最上面列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网、要装着 Git;环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
+    '第一次用要先准备沙箱:面板最上面列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网(电脑上没装 Git 也行:v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git);环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
     '「取源码」有两条,只能跑其中一条,跑哪一条决定沙箱是哪种模式:不带 --repo 是克隆模式(推荐),N.E.K.O 源码下载一份进沙箱文件夹(runtime\\\\sandbox,几百 MB),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录(手里要有源码文件夹),命令里尖括号括着的那一段换成那个文件夹的路径;这种模式下工坊不会自动复制,要按面板给的 plugin-add 命令(「手动放入插件」,命令里的尖括号换成插件文件夹的路径)自己放,再从「沙箱里已有的插件」里选。',
     '跑完之后插件副本会留在沙箱里,不会自动撤掉:结果卡上「放进沙箱的副本」那一段写着副本在哪,并有「📋 复制撤掉插件的命令」(就是 forge 的 plugin-rm 命令)。试运行的产物(导出、入口参数值这些,在沙箱文件夹的 runs 子文件夹里)按 forge 的默认值保留 7 天,之后每跑一次试运行顺手清掉过期的;沙箱服务的日志在沙箱文件夹的 logs 子文件夹里,每启动一次沙箱服务多一个,forge 不会自动清,想删要自己删(logs 这个文件夹本身别删,forge 启动沙箱服务时要往里写)。',
     '没跑通时看退出码:10 插件代码有问题(找插件作者)、11 缺依赖(你或插件作者)、12 宿主不允许这个能力(平台的限制,不是插件的 bug)、13 沙箱或环境没配好、14 宿主接口版本对不上(先同步沙箱里的源码,别改插件)、16 没跑完(等太久或者被取消);卡上「谁能修 / 下一步」是照它给的建议。20 是试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选后点「确认并重跑(带 --yes)」才跑(--yes 就是「我确认过了」的开关),勾完不会自己重跑;确认只对这一次有效,换了参数、换了入口或改了插件代码都要重新确认。',
@@ -4616,8 +4622,8 @@ function sbRenderGate(){
         if(t.gitOnPath===false)missing.push('git');
         if(t.tarOnPath===false)missing.push('tar');
         if(missing.length){
-          sbPut(box,'div','warn','⚠ 工坊在命令行的 PATH 上没找到 '+missing.join(' 和 ')+',「取 forge」这一行跑不起来。'+(t.gitOnPath===false?'先装 Git(安装时勾选把它加到 PATH),':'')+(t.tarOnPath===false?'找不到 tar:Windows 10 以后的系统自带,检查 PATH 或者换一个命令行窗口再试,':'')+'装好之后点「🔄 刷新」。');
-        }else sbPut(box,'div',null,'这一行要用到 git 和 tar(工坊探测:两个都在 PATH 上),还要能访问 github.com。');
+          sbPut(box,'div','warn','⚠ 工坊在命令行的 PATH 上没找到 '+missing.join(' 和 ')+',「取 forge」这一行跑不起来。'+(t.gitOnPath===false?'先装 Git(安装时勾选把它加到 PATH);用 v1.2.89 起的安装包重装一次也行,它自带便携版 git,':'')+(t.tarOnPath===false?'找不到 tar:Windows 10 以后的系统自带,检查 PATH 或者换一个命令行窗口再试,':'')+'装好之后点「🔄 刷新」。');
+        }else sbPut(box,'div',null,'这一行要用到 git 和 tar(工坊探测:两个都找得到,'+(t.gitBundled?'git 用的是安装包自带的便携版':'都在 PATH 上')+'),还要能访问 github.com。');
       }
     }
   }
@@ -9234,18 +9240,27 @@ const boot = async () => {
   // 老配置里的 bash:"allow" 会在启动时自动升级,否则这些机器的外发门禁一直不生效(issue #5)
   if (upgradeEnginePermission()) engineConfigStale = true
   corpusNotice()
+  // PATH 这个变量名的大小写各平台不统一:Windows 的环境变量不分大小写(常见写法是 Path),沿用已有的那一个;
+  // Linux/macOS 分大小写,认的只有 PATH —— 照老写法另起一个 Path 的话,子进程的 PATH 根本没变。
+  const pathKey = process.platform === "win32"
+    ? Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") || "Path"
+    : "PATH"
   // 便携 Python:包内自带,加入 PATH 供 Agent 用 wb-plugin 跑 N.E.K.O check/build
   if (config.pythonPath && existsSync(config.pythonPath)) {
     const pyDir = dirname(config.pythonPath)
-    // PATH 这个变量名的大小写各平台不统一:Windows 的环境变量不分大小写(常见写法是 Path),沿用已有的那一个;
-    // Linux/macOS 分大小写,认的只有 PATH —— 照老写法另起一个 Path 的话,子进程的 PATH 根本没变。
     // 分隔符也按平台取(Windows 是 ;,Linux 是 :)
-    const pathKey = process.platform === "win32"
-      ? Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") || "Path"
-      : "PATH"
     process.env[pathKey] = `${pyDir}${delimiter}${process.env[pathKey] || ""}`
     process.env.PYTHONPATH = join(__dirname, "_site")
     console.log(`[wb-studio] 便携 Python: ${pyDir}`)
+  }
+  // 随包的便携 git(v1.2.89 起 Windows 安装器把它装在 _tools\git):接在 PATH 的**末尾**。用户自己装过 git 就还是用
+  // 用户那一份(它的系统级配置、凭据助手都照旧),只有 PATH 上没有 git 的机器才轮到这一份。取 forge、取语料、钉版拉取
+  // 起的都是裸的 `git`(workbench/fetch_corpus.cjs),子进程继承这份 PATH 就找得到。只改这个进程的环境,不写用户的变量
+  const gitDir = bundledGitDir(__dirname)
+  if (gitDir) {
+    const own = findOnPath("git", process.env)
+    process.env[pathKey] = `${process.env[pathKey] || ""}${process.env[pathKey] ? delimiter : ""}${gitDir}`
+    console.log(`[wb-studio] 便携 git: ${gitDir}${own ? "(PATH 上已有 git,仍用 PATH 上那一份)" : "(PATH 上没有 git,用这一份)"}`)
   }
   // 文件日志(内置窗口模式下控制台不可见,日志落在 runtime\studio.log)
   try {

@@ -166,13 +166,22 @@ lines.push("本文件由 `node workbench/collect_notices.cjs` 生成,记录仓�
 lines.push("改内容后请重跑生成脚本,别手改数字——issue #8/#13 抱怨过「声明与事实不符」。")
 lines.push("要改说法就改生成器:本文件是整文件覆盖写的,手改的内容下一次重跑就没了。提交前跑 `node workbench/collect_notices.cjs --check`,它只比对不写盘,与生成器输出不一致就退 1。")
 lines.push("")
-lines.push("## 0. 重要:市场语料已不进安装包")
+lines.push("## 0. 重要:市场语料随 Windows 安装包分发(v1.2.64 至 v1.2.88 不随包)")
 lines.push("")
-lines.push("自 v1.2.64 起,`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,")
-lines.push("**`git archive` 产出的安装载荷不再包含这份语料**(`workbench/check_package.ps1` 会核对载荷里没有 `market-corpus`)。")
-lines.push("原因:这些是第三方插件源码,其中相当一部分没有可识别的许可声明(见下表),")
-lines.push("由我们打包再分发并不合适。语料保留在开发仓库里作为**本地学习材料**;")
-lines.push("需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。")
+lines.push("`market-corpus/` 是第三方插件源码的快照。它的分发口径变过两次,如实写在这里:")
+lines.push("")
+lines.push("- **v1.2.64 至 v1.2.88:不随包分发。**`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,`git archive` 产出的安装载荷不含它;")
+lines.push("  需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。")
+lines.push("- **v1.2.89 起:随 Windows 安装包 `N.E.K.O.PluginWorkshop-Setup.exe` 分发。**用户(项目维护者)2026-12-08 定「把所有要用到的全部放进 exe」,")
+lines.push("  语料全部放进去:安装包里带一份 `corpus.tar.xz`(由 `workbench/build_extras.py` 从发版标签指向的 git 树原样取出),")
+lines.push("  安装器在工坊文件夹里没有 `market-corpus` 时把它解进去,已有的语料不动。来源与完整性登记在 `workbench/extras_bundle.json`。")
+lines.push("")
+lines.push("这样做意味着什么,照实说:下表里「未声明」与「未识别」的那些目录,上游**没有授予再分发许可**;GPL / AGPL / LGPL 的那些带有 copyleft 条款。")
+lines.push("项目维护者在知悉这一点之后仍然决定随包分发全部 " + rows.length + " 个目录。每个目录自带的 LICENSE / COPYING / NOTICE 文件原样在 `market-corpus/<目录>/` 里。")
+lines.push("如果你是其中某个插件的作者、不希望它被这样分发,请提 issue,下一个版本会移除。")
+lines.push("")
+lines.push("语料**仍然不进 `payload.zip`**(工坊的程序更新只覆盖程序本体,不改写用户机器上的语料),`workbench/build_payload.py` 的禁含清单与")
+lines.push("`workbench/check_package.ps1` 都照旧拦着它。")
 lines.push("")
 lines.push("> 老用户不受影响:覆盖安装只解包写入载荷里存在的文件,不会删除本机已有语料。")
 lines.push("")
@@ -188,9 +197,10 @@ lines.push("")
 lines.push("两类「不是许可」的情况要分开看:")
 lines.push("")
 lines.push("- **有 LICENSE 文件但未识别条款(" + unread.length + " 个)**:文件在,但正文是我们没匹配上的写法。")
-lines.push("  这类**不代表无许可**,需要逐个肉眼确认;确认前同样按不分发处理。")
+lines.push("  这类**不代表无许可**,需要逐个肉眼确认。")
 lines.push("- **未声明(" + unknown.length + " 个)**:仓库里根本没有可识别的 LICENSE 文件。")
-lines.push("  按「版权所有、未授予再分发权利」对待:只作本地阅读参考,不复制其代码进生成物,不打包分发。")
+lines.push("  上游没有授予再分发许可,按「版权所有」对待:工坊只把它当本地阅读参考,**不复制其代码进生成物**;")
+lines.push("  它随 Windows 安装包分发是 v1.2.89 起项目维护者知悉后做的决定(见第 0 节)。")
 lines.push("")
 if (unread.length) {
   lines.push("<details><summary>有 LICENSE 但未识别的 " + unread.length + " 个(待人工确认)</summary>")
@@ -255,15 +265,17 @@ const wbName = wbBundle && wbBundle.bundle && wbBundle.bundle.name ? String(wbBu
 // 留痕文件(RUNTIME_INFO.json)的名字定在组装脚本里,登记文件没有记:从源码读那一行常量
 const wrSrc = (() => { try { return fs.readFileSync(path.join(ROOT, "workbench", "build_win_runtimes.py"), "utf8") } catch { return "" } })()
 const wrInfoName = (/^INFO_NAME = "([^"]+)"/m.exec(wrSrc) || [])[1] || ""
-lines.push("`_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,")
+lines.push("`_engine`(OpenCode 编译版)在 v1.2.88 及以前从来不进安装包,v1.2.89 起随 Windows 安装包另带(见 3.3)。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,")
 lines.push("check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.87 之前官方安装包只能给老用户升级,新机器装完启动不了**。")
 lines.push("v1.2.87 起这三样另成一个运行时包 `" + wbName + "`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,")
 lines.push("核过钉在安装器里的 SHA256 再解进安装目录;已有的安装不动它原有的运行时。包内 `start.cmd` 是启动入口,只要求随包的 bun、node 与主程序在,不再要求引擎。")
+lines.push("v1.2.89 起安装器不再联网下载:运行时包原样打进了 `Setup.exe`,新机器首装不用联网(见 3.3)。")
 lines.push("")
 lines.push("### 3.1 Windows 首装的运行时包 `" + wbName + "`")
 lines.push("")
 lines.push("由 `workbench/build_win_runtimes.py` 在 Windows 上组装;下载地址、版本与 sha256 都登记在 `workbench/win_bundle.json`,工坊不修改它们的内容,只随包放置。")
-lines.push("(不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件。)")
+lines.push("(v1.2.87 至 v1.2.88 不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件;")
+lines.push("v1.2.89 起按用户决定并进了 `Setup.exe`,它因此超过 100 MB,码云发布页放不下——那边照旧放运行时包与清单。)")
 lines.push("")
 lines.push("| 条目 | 来源与许可 | 许可全文在包里的位置 |")
 lines.push("|---|---|---|")
@@ -285,7 +297,7 @@ lines.push("| `" + (wbPy ? wbPy.path : "_py/") + "` | CPython " + (wbPyMajor || 
 lines.push("| `_site/` | 按 " + wbReq + "(两端共用的清单)用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 " + wbNotices + "(索引与 `_site` 许可表,构建时生成) |")
 lines.push("")
 lines.push("`_py/` 里随包的其它库文件(OpenSSL、libffi、SQLite、Tcl/Tk、zlib 的 `.dll` 与 MSVC 运行库)列在 " + wbNotices + " 的表里,")
-lines.push("与 " + wbInfo + " 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**。")
+lines.push("与 " + wbInfo + " 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**(引擎自 v1.2.89 起由安装器另带,见 3.3)。")
 lines.push("")
 // Linux 首装包是另一回事:为了「解压即用」,它把 bun / node / Python 运行时和 _site 也打了进去。
 // 上面「从不进安装包」说的是 Windows 的安装包,这里不分开声明的话,声明就与事实不符(#8/#13 的老问题)。
@@ -325,7 +337,36 @@ lines.push("两份许可全文两端都带、放在同名位置:`_zcode/LICENSE`
   + (sameBytes(lbNodeLic, nodeLic) ? "两端是同一串字节" : "两端不是同一串字节(各取自本平台官方发行包根目录,哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`)") + ";")
 lines.push("`_zcode/LICENSE-APACHE-2.0.txt` "
   + (sameBytes(lbApache, agentLic) ? "两端是同一串字节(仓库里的 `" + (lbApache.file || agentLic.file) + "`)" : "两端不是同一串字节(哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`)") + "。")
-lines.push("Linux 首装包**不带 `_engine`**。")
+lines.push("Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.89 的「全放进 exe」目前只做了 Windows 安装包)。")
+lines.push("")
+// v1.2.89 起 Windows 安装包另带的三件(用户 2026-12-08 定「把所有要用到的全部放进 exe」)。来源、版本与 sha256 以
+// workbench/extras_bundle.json 的登记为准(与 zcode_bundle.json 同一体例);登记读不到就如实写「见登记文件」,不在这里编
+const exBundle = readJson(path.join(ROOT, "workbench", "extras_bundle.json"))
+const exItems = exBundle && exBundle.items && typeof exBundle.items === "object" ? exBundle.items : {}
+const exGit = exItems.git || null, exEngine = exItems.engine || null
+const exEngineSrc = exEngine && exEngine.source ? exEngine.source : null
+const exEngineFiles = exEngine && Array.isArray(exEngine.files) ? exEngine.files : []
+const exEngineExe = exEngineFiles.find((f) => f && f.path === "_engine/opencode-cli.exe") || null
+const exEngineLic = exEngineFiles.find((f) => f && f.path === "_engine/LICENSE-OpenCode.txt") || null
+const exShort = (h) => (h ? "`" + String(h).slice(0, 12) + "…`" : "(哈希见登记文件)")
+lines.push("### 3.3 v1.2.89 起 Windows 安装包 `N.E.K.O.PluginWorkshop-Setup.exe` 另带的三件")
+lines.push("")
+lines.push("用户(项目维护者)2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」。v1.2.89 起 `Setup.exe` 里除了载荷和 3.1 的运行时包,还带下表三件。")
+lines.push("它们不进 `payload.zip`(工坊的自更新只覆盖程序本体),由安装器在工坊文件夹里缺什么补什么,用户已有的原样保留;")
+lines.push("来源、版本与 sha256 登记在 `workbench/extras_bundle.json`,组装脚本是 `workbench/build_extras.py`(出包前后各核一遍,任何一项对不上就不出包);工坊不修改它们的内容,只随包放置。")
+lines.push("")
+lines.push("| 条目 | 来源与许可 | 许可全文在包里的位置 |")
+lines.push("|---|---|---|")
+lines.push("| `_engine/opencode-cli.exe` | OpenCode 编译版"
+  + (exEngineExe && exEngineExe.builtWith ? "(用 " + String(exEngineExe.builtWith) + " 编译的单文件程序)" : "")
+  + (exEngineSrc ? ",取自本项目 " + String(exEngineSrc.upstream || "早期版本") + " 发布的 `" + String(exEngineSrc.archive || "?") + "` 里的 `"
+    + String(exEngineSrc.member || "?") + "`(sha256 " + exShort(exEngineExe && exEngineExe.sha256) + ")" : "(来源见登记文件)")
+  + ",**MIT**。它的上游仓库地址与 OpenCode 版本号在本项目里没有登记过,如实写在这里;编译它的 Bun 本身也是 MIT | "
+  + (exEngineLic ? "`_engine/LICENSE-OpenCode.txt`(OpenCode 上游仓库的 MIT 全文原样,取自 " + String(exEngineLic.source || "其仓库") + ")" : "(未登记:先补 workbench/extras_bundle.json 里许可全文的条目)") + " |")
+lines.push("| `market-corpus/` | 第三方插件源码快照(" + rows.length + " 个目录,在 `corpus.tar.xz` 里),许可逐目录不同:见第 0 至 2 节 | 各目录自带的 LICENSE / COPYING / NOTICE |")
+lines.push("| `_tools/git/` | Git for Windows 的官方便携版 MinGit(版本 " + (exGit && exGit.version ? "`" + String(exGit.version) + "`" : "见登记文件")
+  + ",官方 zip `" + (exGit && exGit.archive ? String(exGit.archive) : "?") + "` 原样,不重打包,sha256 " + exShort(exGit && exGit.sha256) + ");**GPL-2.0**(带 Git for Windows 的例外条款)。"
+  + "它自带的第三方组件(curl、OpenSSL、zlib 等)各按其许可 | `_tools/git/LICENSE.txt`(根目录);各组件的许可全文在 `_tools/git/` 下的 `share/licenses/` 目录里 |")
 lines.push("")
 let vendored = null
 lines.push("## 4. 仓库里的第三方文本与副本(逐条实测)")
@@ -376,10 +417,9 @@ lines.push("")
         + (row && row.file ? "(依据 `" + row.file + "`)" : "(仓库里没有 LICENSE 文件)"))
     }
     lines.push("")
-    lines.push("处理方式:既然 `market-corpus/**` 因许可问题已不进安装包,这三份**同内容副本**也没有理由继续随包分发。")
-    lines.push("`market-examples` 与 `market-examples/**` 都设了 `export-ignore`,`build_payload.py` 的 FORBIDDEN 与")
-    lines.push("`check_package.ps1` 的禁含清单同样拦住它;开发仓里仍保留(要读源码时它是现成的精读范例),")
-    lines.push("装机版改成本机 `node workbench/fetch_corpus.cjs` 取回后读 `market-corpus/<slug>/src`。")
+    lines.push("处理方式:这三份是语料里三个「许可未声明」目录的同内容副本,**不进 `payload.zip`**:`market-examples` 与 `market-examples/**` 都设了 `export-ignore`,")
+    lines.push("`build_payload.py` 的 FORBIDDEN 与 `check_package.ps1` 的禁含清单同样拦住它;开发仓里仍保留(要读源码时它是现成的精读范例)。")
+    lines.push("装机版读 `market-corpus/<目录>/src`:v1.2.89 起 Windows 安装器自带语料,没有的话用本机 `node workbench/fetch_corpus.cjs` 取回。")
   } else {
     lines.push("- `market-examples/` 不在工作区(新克隆未取语料),本段只作说明。")
   }
@@ -398,8 +438,9 @@ lines.push("")
       lines.push("  `market-corpus/corpus.lock.json` 的 `" + (pin.slug || "reuse_before_build") + "` 条目(`vendored:false`,只记 source / 完整 SHA / 树哈希),")
       lines.push("  用时 `" + (pin.pull || "node workbench/pull_rbb.cjs") + "` 拉到 `" + (pin.corpus_root || "market-corpus/reuse_before_build/src") + "`。钉版详情见")
       lines.push("  `packs/neko-plugin/skill/neko-plugin-dev/references/rbb-pin.json`。")
-      lines.push("- 分发口径:**不随包分发**。正文不在仓库里,`market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含这份源码,")
-      lines.push("  但 `make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里已有拉取的正文,先删除 `market-corpus/reuse_before_build` 再打包,或改用 `build_payload.py`。")
+      lines.push("- 分发口径:**不随包分发**。正文不在仓库里,所以既不进 `payload.zip`,也不在 v1.2.89 起随 Windows 安装包分发的 `corpus.tar.xz` 里(那一份是从 git 树里取的);")
+      lines.push("  `build_payload.py` 经 `git archive` 生成的载荷不含这份源码,但 `make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里已有拉取的正文,")
+      lines.push("  先删除 `market-corpus/reuse_before_build` 再打包,或改用 `build_payload.py`。")
       lines.push("  引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明。")
       lines.push("- 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。")
       lines.push("")
@@ -407,7 +448,8 @@ lines.push("")
   }
   // (a3) plugin-forge:照 rbb 那一段的写法,钉版信息读 forge-pin.json(issue #51:声明里要写得出完整提交号,
   // 与「为什么锁提交、不锁标签」)。此前这里只有第 2 节通用表里的一行,提交号在声明里零命中。
-  // 与 rbb 有一处必须如实区分:rbb 的正文根本不在仓库里;forge 的语料在开发仓库里(git 跟踪),只是不进安装包。
+  // 与 rbb 有一处必须如实区分:rbb 的正文根本不在仓库里;forge 的语料在开发仓库里(git 跟踪),所以从 v1.2.89 起在随 Windows 安装包
+  // 分发的 corpus.tar.xz 里(不进 payload.zip 这一点没变)。
   // 许可与版权人从本机语料的 src/LICENSE 现读(读不到就如实说没读到),不凭记忆写。
   let forge = null
   try { forge = JSON.parse(fs.readFileSync(path.join(SKILL, "forge-pin.json"), "utf8")) } catch {}
@@ -428,7 +470,7 @@ lines.push("")
         ? "(依据本机语料的 `src/LICENSE`,每次生成时现读" + (forgeOwner ? ";版权人 `" + forgeOwner + "`" : "") + ")"
           + (forgeHasNotice ? "。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件" : "")
         : "(本机没有这份语料,`src/LICENSE` 没读到;判定见第 2 节)") + "。")
-    lines.push("- **正文在开发仓库里,不进安装包**:上游 `" + forgeRef + "` 上的完整提交 `" + forgeCommit + "`(版本 `" + forgeVersion
+    lines.push("- **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `" + forgeRef + "` 上的完整提交 `" + forgeCommit + "`(版本 `" + forgeVersion
       + "`,照上游的 `" + String(forge.version_source || "?") + "`);`archive_sha256` `" + String(forge.archive_sha256 || "?")
       + "`;树哈希 `computedHash` `" + String(forge.computedHash || "?") + "`;共 " + String(forge.files || "?") + " 个文件,落盘在 `"
       + String(forge.corpus_root || "?") + "`。")
@@ -438,9 +480,9 @@ lines.push("")
       : "- 钉的是 `" + forgeRef + "` 上的这个提交(`ref` 不是分支名,没有「锁提交、不锁标签」这回事)。")
     lines.push("- 拉取与核对:`" + String(forge.pull || "node workbench/pull_forge.cjs") + "`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `"
       + forge.slug + "` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。")
-    lines.push("- 分发口径:**不随安装包分发**。语料在开发仓库里(git 跟踪),但 `market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含它,")
-    lines.push("  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里带着 `market-corpus`,")
-    lines.push("  先删掉再打包,或改用 `build_payload.py`。引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明(连同其 `NOTICE`)。")
+    lines.push("- 分发口径:**v1.2.89 起随 Windows 安装包分发**——在 `corpus.tar.xz` 里,与整个语料一起;上游的 MIT 全文与版权声明(连同其 `NOTICE`)都在语料目录里原样带上。")
+    lines.push("  它**不进 `payload.zip`**:语料在开发仓库里(git 跟踪),`market-corpus/**` 仍是 `export-ignore`,`build_payload.py` 经 `git archive` 生成的载荷不含它,")
+    lines.push("  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——那条路不要带着 `market-corpus` 出包。")
     lines.push("- 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。")
     lines.push("")
   }

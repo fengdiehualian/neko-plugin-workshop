@@ -34,15 +34,17 @@ GIT = resolve_git()
 DEFAULT_ZCODE = os.environ.get("NEKO_ZCODE_DIR") or os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", "NEKOWorkshop", "_zcode"
 )
-# 载荷里**不许出现**的条目(issue #4):第三方市场语料不打包分发。
-# 光在 THIRD_PARTY_NOTICES.md 里写「不分发」不算数,必须在出包前真的拦下来。
+# 载荷里**不许出现**的条目(issue #4):第三方市场语料不走载荷——v1.2.89 起它由 build_extras.py 从标签提交的 git 树里
+# 另成 corpus.tar.xz 随安装包分发(用户 2026-12-08 定「128 个全放」,许可情况逐目录如实写在 THIRD_PARTY_NOTICES.md)。
+# 载荷本身要保持「只有程序」:工坊的自更新拿它解压覆盖,不该顺手改写用户机器上的语料。
+# 光在文档里写「不在载荷里」不算数,必须在出包前真的拦下来。
 FORBIDDEN = ["market-corpus/", "tools/probes/",
                "test/", ".github/", ".coderabbit.yaml", "bunfig.toml",
                "workbench/release_tls.py", "workbench/sfx-installer.cs",
                               "workbench/collect_zcode.cjs", "workbench/notices.json", "workbench/zcode_bundle.json",
                "workbench/workspace/",
                "tools/approvals-probe.js", "tools/update-modal-probe.js", "tools/check-page.mjs",
-               # 第三方市场插件副本(许可未声明),不随包分发;要读请本机 fetch_corpus
+               # 第三方市场插件副本(许可未声明),不随包分发;语料本身在安装包的 corpus.tar.xz 里
                "packs/neko-plugin/skill/neko-plugin-dev/references/market-examples/"]
 # 本机配置也不许进包(v1.2.65 实测):它被仓库跟踪,覆盖安装会把用户的端口/引擎口/模型/界面设定
 # 冲回开发机默认值(隔离实例被改成真实例的 5099/4096 就是当场证据)。工作室读不到该文件会走 defaultConfig,
@@ -87,6 +89,9 @@ REQUIRED = [
     ("_zcode/LICENSE-APACHE-2.0.txt", 8_000),
     # 出处凭证:哪个提交打的包。缺它就等于"包来路不明",下游不许继续
     ("BUILD_INFO.json", 60),
+    # 安装器的解包助手(v1.2.89):install.cmd 靠它解 engine.tar.xz / corpus.tar.xz,缺了首装就没有引擎和语料。
+    # 下限取实际体积的一半左右(2026-12-08 实际约 8.5 KB)
+    ("workbench/unpack_xz.py", 4_000),
 ]
 
 
@@ -248,6 +253,8 @@ def verify(zip_path):
         "workbench/fetch_corpus.cjs", "workbench/corpus-lock.cjs",
         "workbench/pull_forge.cjs", "workbench/pull_pinned.cjs", "workbench/pull_skill_docs.cjs",
         "workbench/pull_rbb.cjs", "workbench/corpus_stats.cjs",
+        # 安装器的解包助手(v1.2.89):engine.tar.xz / corpus.tar.xz 由它用运行时里的 Python 解,随载荷进包
+        "workbench/unpack_xz.py",
     )
     # 目录条目("packs/" 这类)是结构不是内容,只审文件
     outside = sorted({n for n in names if not n.endswith("/") and not n.startswith(allow_prefix)})
@@ -321,7 +328,7 @@ def main():
     if leaked:
         reject(
             "载荷里混进了不该分发的内容,拒绝出包!\n  命中:%s\n"
-            "  market-corpus 是第三方源码(实测 GPL/AGPL/未声明占多数),按 THIRD_PARTY_NOTICES.md 的口径不打包分发;"
+            "  market-corpus 是第三方源码,不进载荷(它由 build_extras.py 另成 corpus.tar.xz 随安装包分发);"
             "tools/probes 里是本机排查脚本(含路径线索)。\n"
             "  出现它们通常意味着 .gitattributes 的 export-ignore 被删了,"
             "或者只写了 `dir/**` 没写 `dir`(两行都要,少一行就还会导出来)。"

@@ -686,6 +686,13 @@ describe("文档与口径(issue #27)", () => {
     for (const later of ["with open(a.exe", "cred(", "git_nocred(", "uploads.github.com"]) expect(gate, "文件名断言要排在 " + later + " 之前").toBeLessThan(at(later))
     // 清单的核对(manifest_problems)必须排在清单上传之前
     expect(at("bad = manifest_problems(mpath, blob, tag)")).toBeLessThan(at("releases/{rid}/assets?name={MANIFEST_NAME}"))
+    // v1.2.89 起安装包超过码云单个附件上限 100 MB:那一端不传安装包(传了也只会被拒),只建发行版、传清单;
+    // 传 GitHub 的那一次要给够时间(整次发送的总预算,不是「多久没动静」)
+    expect(src).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
+    expect(at("if len(blob) > GITEE_ATTACHMENT_MAX:")).toBeLessThan(at('gitee(f"releases/{gid}/attach_files", raw=b"".join(parts), method="POST"'))
+    expect(src).toContain("超过码云单个附件上限(%d MB),不上传;安装包只在 GitHub")
+    expect(src).toContain("EXE_UPLOAD_TIMEOUT = 7200")
+    expect(src).toMatch(/ctype="application\/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT\)/)
   })
   test("make-setup-iexpress.py 的 --out 帮助与出包提醒都点明精确名;verify-security.cjs 的演练走 drill-sign", () => {
     const mk = read("workbench/make-setup-iexpress.py")

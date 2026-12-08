@@ -191,6 +191,6 @@ class MyPlugin(NekoPluginBase):
 
 - 本文件与 `references/` 是**唯一事实来源**。文档站(project-neko.online)更新时,由工作台同步到这里;不要依赖训练记忆里的旧版 SDK。
 - 写任何装饰器/SDK 调用前,若在本文件或 references 里找不到,视为**不存在**,换文档里的等价 API。
-- **动手前先读 `references/market-patterns.md`**(全部在架插件的真实写法统计):用户一句话能触发的功能必须 `@llm_tool` + `@plugin_entry` 双注册;联网用 httpx 异步+超时;定时提醒必须有防重复状态机;持久化优先 data_path/store。然后翻 `references/market-catalog.md` 按功能找同类插件,直接读其完整源码(全在本机 `<WORKSHOP_DIR>\market-corpus\<slug>\src`,你有全局权限);需要精读同类源码时看 `references/market-examples/`(shell_cmd / tavily_search / sys_monitor 三份市场插件副本;许可未声明,自 v1.2.66 起不再随安装包分发——装机版若该目录不存在,先跑 `node workbench/fetch_corpus.cjs`,再读 `<WORKSHOP_DIR>\market-corpus\<slug>\src`)。
+- **动手前先读 `references/market-patterns.md`**(全部在架插件的真实写法统计):用户一句话能触发的功能必须 `@llm_tool` + `@plugin_entry` 双注册;联网用 httpx 异步+超时;定时提醒必须有防重复状态机;持久化优先 data_path/store。然后翻 `references/market-catalog.md` 按功能找同类插件,直接读其完整源码(全在本机 `<WORKSHOP_DIR>\market-corpus\<slug>\src`,你有全局权限);需要精读同类源码时看 `references/market-examples/`(shell_cmd / tavily_search / sys_monitor 三份市场插件副本;许可未声明,自 v1.2.66 起不再随安装包分发——装机版(v1.2.89 起 Windows 安装器自带语料;更早装的没有)若该目录不存在,先跑 `node workbench/fetch_corpus.cjs`,再读 `<WORKSHOP_DIR>\market-corpus\<slug>\src`)。
 - 生成完整插件后,对照 `rules.json` 的 `x_hard_rules` 逐条自检(上方铁律已按 R 号标注);修他人代码时,先用 `check` 拿到结构化 issues 再动手。
 - 涉及 UI、Adapter、示例写法时,必须先读对应 reference(`hosted-ui.md` / `advanced.md` / `examples.md`),不要凭印象写。

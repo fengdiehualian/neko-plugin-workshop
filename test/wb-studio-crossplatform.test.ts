@@ -704,13 +704,14 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
   test("规格 2:引擎的体积自检只在 Windows 上卡;两处引导文案按平台出", () => {
     expect(src).toContain('if (process.platform === "win32" && st.size < 100 * 1024 * 1024) {')
     const ensure = between("async function ensureEngine()", "/** 停掉自己拉起的引擎")
-    // Windows 的几句:v1.2.26 起安装包不带引擎(v1.2.87 起引导里说清),先讲「安装包不带、默认底座用不上、要用得自备」,
-    // 再把没解压完、被杀软删了这两个老原因留作第 ②③ 条
+    // Windows 的几句:v1.2.89 起安装包自带引擎(用户 2026-12-08 定「全放进 exe」),先讲「重新运行安装器即可补上、默认底座不靠它」,
+    // 再把被杀软删了、想用自备的那一份这两个原因留作第 ②③ 条;不许再说「安装包不带引擎」
     expect(ensure).toContain("找不到引擎程序 _engine\\\\opencode-cli.exe。常见原因:")
-    expect(ensure).toContain("①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe")
-    expect(ensure).toContain("请先右键压缩包 →「全部解压」,进入解压后的文件夹再双击 start.cmd")
+    expect(ensure).toContain("①安装时没装上——v1.2.89 起安装包自带 OpenCode 引擎,重新运行一次 N.E.K.O.PluginWorkshop-Setup.exe 即可补上")
+    expect(ensure).toContain("(默认用随包的 ZCode 底座,没有它也能用)")
     expect(ensure).toContain("检查杀毒软件是否删除了 _engine\\\\opencode-cli.exe")
-    expect(ensure, "安装包从来不带引擎,注释与文案都不许再说「随包」").not.toContain("Windows:引擎随包")
+    expect(ensure, "Windows 分支不许再说「安装包不带引擎」").not.toContain("①安装包不带")
+    expect(ensure, "注释里不许把事实写反").not.toContain("Windows:引擎随包")
     // 别的平台的那两句:指向 start.sh 与自备引擎,不提 Windows 才有的那两样
     const i = ensure.indexOf(": `找不到引擎程序 _engine/opencode-cli")
     expect(i).toBeGreaterThan(0)
@@ -937,11 +938,13 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     expect(src).not.toContain("或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
     // 页面上那条同义的横幅说的也是「到设置里填」,和这句口径一致
     expect(src).toContain("到 设置 → 🧩 底座 里填 N.E.K.O 的安装路径")
-    // 语料提示:开头就写明可以忽略;给开发者留 fetch_corpus.cjs 这条线索
+    // 语料提示:开头就写明可以忽略;v1.2.89 起安装包自带语料,先指「重新运行安装器即可补上」;给开发者留 fetch_corpus.cjs 这条线索
     const notice = between("function corpusNotice()", "function currentProvider()")
-    expect(notice).toContain("[提示,可忽略] 安装包不带市场语料 market-corpus,不影响使用")
-    expect(notice).toContain("fetch_corpus.cjs")
+    expect(notice).toContain("[提示,可忽略] 没找到市场语料 market-corpus,不影响使用")
+    expect(notice).toContain("v1.2.89 起 Windows 安装包自带它,重新运行一次安装器即可补上")
+    expect(notice).toContain("node workbench/fetch_corpus.cjs")
     expect(notice).not.toContain("本机没有市场语料")
+    expect(notice, "v1.2.89 起安装包自带语料,不许再说「安装包不带」").not.toContain("安装包不带市场语料")
     // 提示里指的那份文档随安装包分发,里面确实写了这个脚本(README 里没有提它,所以不指 README)
     expect(readFileSync(join(ROOT, "THIRD_PARTY_NOTICES.md"), "utf8")).toContain("node workbench/fetch_corpus.cjs")
     expect(readFileSync(join(ROOT, "workbench", "build_payload.py"), "utf8")).toContain('"THIRD_PARTY_NOTICES.md"')
@@ -954,6 +957,24 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     expect(boot).toContain('process.env[pathKey] = `${pyDir}${delimiter}${process.env[pathKey] || ""}`')
     expect(boot).not.toContain("process.env.Path =")
     expect(boot).not.toContain("${pyDir};")
+  })
+
+  test("规格 5 续:随包的便携 git(v1.2.89 起)接在 PATH 的末尾,用户自己装的 git 优先;没有那一份就不动 PATH", () => {
+    const boot = between("const boot = async () =>", "// ---------- 内置窗口")
+    expect(boot).toContain("const gitDir = bundledGitDir(__dirname)")
+    expect(boot, "接在末尾,不是开头").toContain('process.env[pathKey] = `${process.env[pathKey] || ""}${process.env[pathKey] ? delimiter : ""}${gitDir}`')
+    expect(boot).not.toContain("`${gitDir}${delimiter}")
+    // 状态接口里分得清「PATH 上找得到 git」和「找到的是随包那一份」;取 forge 的脚本在 PATH 上找不到 git 时退到它
+    const runner = readFileSync(join(ROOT, "src/studio/sandbox-runner.mjs"), "utf8")
+    expect(runner).toContain('export function bundledGitDir(workshopRoot)')
+    expect(runner).toContain('return isFile(join(dir, "git.exe")) ? dir : ""')
+    expect(src).toContain("pullTools: { gitOnPath: !!tools.git, tarOnPath: !!tools.tar, gitBundled: !!tools.gitBundled }")
+    const fc = readFileSync(join(ROOT, "workbench/fetch_corpus.cjs"), "utf8")
+    expect(fc).toContain('if (r.error && r.error.code === "ENOENT") {')
+    expect(fc).toContain('if (alt) r = spawnGit(alt)')
+    // 说明与面板:没装 Git 的机器上先指「用 v1.2.89 起的安装包重装」,不再只叫人去装 Git
+    expect(src).toContain("先装 Git(安装时勾选把它加到 PATH);用 v1.2.89 起的安装包重装一次也行,它自带便携版 git")
+    expect(src).toContain("v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git")
   })
 
   test("规格 6:拒装在 runUpdate 进门处、resumePendingUpdate 进门就返回、scheduleApply 再兜一道;检查更新不按平台分流", () => {

@@ -1,11 +1,14 @@
 """组装 Windows 首装的运行时包 NEKO-runtimes-win-x64.zip(只在 Windows 上跑)。
 
-为什么要这个包:v1.2.26 起 `_bin`(bun)、`_py`(Python)、`_site` 不再进安装包,而 start.cmd 离了 bun 起不来——
-全新机器用官方安装包装完启动不了,只有早期完整包(v1.2.3 便携 zip、≤v1.2.15 的 Setup.exe)里才有这些文件。
+为什么要这个包:v1.2.26 起 `_bin`(bun)、`_py`(Python)、`_site` 不再进载荷,而 start.cmd 离了 bun 起不来——
+全新机器用安装包装完启动不了,只有早期完整包(v1.2.3 便携 zip、≤v1.2.15 的 Setup.exe)里才有这些文件。
 这个脚本把三样从官方来源重新取回来,核过哈希、装好 _site、写好许可声明,打成一个 zip;make-setup-iexpress.py
-把它的 sha256 钉进安装器,新机器首装时安装器自己下载、核对、解进安装目录。
+把它的 sha256 钉进安装器。v1.2.87 至 v1.2.88:新机器首装时安装器自己联网下载、核对、解进安装目录;
+**v1.2.89 起(用户 2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」):这个包原样打进 Setup.exe,首装不用联网**,
+但它照旧单独发布(老版本的安装器、手工修复的人还用得上)。本文件生成的说明文字已按新做法改写;
+v1.2.89 的安装器里带的仍是 v1.2.87 组装的那一份运行时包(字节不变,所以 _site 不随 PyPI 漂),它里面的说明是当时生成的。
 
-为什么不直接并进 Setup.exe:三样加上载荷超过 100 MB,码云发布页单个附件传不上去;而码云通道的应用内更新
+为什么不直接并进 Setup.exe(v1.2.87 时的理由,留作来龙去脉):三样加上载荷超过 100 MB,码云发布页单个附件传不上去;而码云通道的应用内更新
 必须是单文件 Setup.exe(已签名清单核对的是整包的资产名与字节数,分卷没有清单字段)。详见 win_bundle.json 的 bundle.why。
 
 产物解开后的样子(直接解在工坊文件夹里,和 start.cmd 同级):
@@ -14,7 +17,8 @@
     _site/   用随包 Python 原生装的第三方库
     WINDOWS-RUNTIMES-NOTICES.md   随附运行时的许可声明(索引 + _site 许可表 + _py 里随包的库文件清单,构建时生成)
     RUNTIME_INFO.json             这次装的到底是哪一版(压缩包哈希、_site 各包版本、各 dist-info 的 RECORD 指纹)
-不带 _engine:安装包从来不带 OpenCode 引擎,底座默认用随包的 ZCode。
+不带 _engine:运行时包只有 bun、Python 和 _site。OpenCode 引擎自 v1.2.89 起由安装器另带(build_extras.py 的 engine.tar.xz),
+底座默认用随包的 ZCode。
 
 许可声明(发布前的硬条件):运行时包是 bun、CPython 和 _site 各包的独立再分发,许可要求随包附上声明。
 _site 每个包的许可从它的 dist-info/METADATA 照实抄进声明文件,既没有许可文件、也没有任何许可声明的包拒绝出包。
@@ -257,13 +261,13 @@ def notices_markdown(name, bun, python, site_rows, py_libs):
     lines = [
         "# Windows 运行时包:随附运行时的许可声明",
         "",
-        "N.E.K.O 插件工坊的 Windows 安装包在新机器上首次安装时,会从发布页取回 `%s`,解进工坊文件夹。" % name,
+        "N.E.K.O 插件工坊的 Windows 安装包带着 `%s`,解进工坊文件夹(v1.2.87 至 v1.2.88 是在新机器首次安装时从发布页取回)。" % name,
         "它在工坊自身的文件之外,还带着下面几件第三方运行时,按它们各自的许可原样分发。",
         "本文件说明每一件是什么、适用什么许可、许可全文在包里的哪里。工坊自身的许可见工坊文件夹里的 `LICENSE`,",
         "工坊内置的其它第三方组件见工坊文件夹里的 `THIRD_PARTY_NOTICES.md`。",
         "",
         "本文件由 `workbench/build_win_runtimes.py` 在组装时生成;各许可文件的 sha256 记在同目录 `RUNTIME_INFO.json`"
-        " 的 `licenses` 字段里。`_engine`(OpenCode 引擎)不在包里:安装包从来不带它,底座默认用随包的 ZCode。",
+        " 的 `licenses` 字段里。`_engine`(OpenCode 引擎)不在这个运行时包里:v1.2.89 起它由安装器另带,底座默认用随包的 ZCode。",
         "",
         "## 运行时",
         "",

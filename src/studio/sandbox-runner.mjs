@@ -664,6 +664,15 @@ export function findOnPath(name, env = process.env) {
   return ""
 }
 
+/** 随包的便携 git 放 git.exe 的目录(<工坊文件夹>\_tools\git\cmd),没有给空串。
+ *  v1.2.89 起 Windows 安装器把它装在那里;Linux 首装包不带它,所以非 Windows 一律空串。
+ *  只看 git.exe 在不在,不看安装器留的标记文件(_tools\git\.neko-bundled):标记在、exe 被删了也是没有。 */
+export function bundledGitDir(workshopRoot) {
+  if (process.platform !== "win32") return ""
+  const dir = join(workshopRoot, "_tools", "git", "cmd")
+  return isFile(join(dir, "git.exe")) ? dir : ""
+}
+
 /** 这台机器准备不准备得了沙箱(方案 6.1 的三项探测;界面标「工坊探测」,不是事件)。
  *  pythonHasVenv:起进程的那个解释器自己有没有 venv —— forge 的 install 没有 uv 时走 `python -m venv`
  *  (sandbox.py:361-376),建环境要 venv 和 ensurepip 两个模块都在。只 import 不写盘:-B 不写字节码,

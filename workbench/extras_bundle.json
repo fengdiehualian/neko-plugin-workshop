@@ -1,0 +1,61 @@
+{
+  "$comment": "「全放进安装包」的三件随包内容(engine.tar.xz、corpus.tar.xz、官方 MinGit zip)的来源与完整性登记,体例照 win_bundle.json / zcode_bundle.json。workbench/build_extras.py 出包前对着这里核:引擎压缩包(下载件)与包内文件(解包后的 opencode-cli.exe、许可全文)各核一次 size 与 sha256;MinGit 的官方 zip 核 size 与 sha256;语料压缩包逐条对着发版标签的 git 树核(每个文件的 git blob 哈希)。任何一项对不上、或缺登记,就拒绝出包。make-setup-iexpress.py 打安装器前用同一份口径再核一遍成品。两个 .tar.xz 在安装时由 workbench/unpack_xz.py 解(用的是运行时里的 Python),不用 Windows 自带的 tar.exe:它没有编 xz 支持,解不了(2026-12-08 在 Windows 10 22H2 上实测,bsdtar 3.8.4 只带 zlib)。",
+  "platform": "win-x64",
+  "decidedAt": "2026-12-08",
+  "why": "用户 2026-12-08 定:「把所有要用到的全部放进 exe」「码云先不管」。所以从 v1.2.89 起安装包不再靠新机器首装时联网下载运行时,并把 OpenCode 引擎、市场语料、便携版 git 一并带进去;安装包因此超过码云单个附件 100 MB 的上限(码云发布页放不下 Setup.exe)。沙箱用的 N.E.K.O 源码与 Python 依赖(合计 1 GB 以上,装好的 venv 换机器也不能用)仍然在第一次用时联网准备。",
+  "items": {
+    "engine": {
+      "archive": "engine.tar.xz",
+      "what": "OpenCode 引擎(_engine/opencode-cli.exe)与随附的 OpenCode 许可全文",
+      "source": {
+        "upstream": "https://github.com/fengdiehualian/neko-plugin-workshop/releases/tag/v1.2.3",
+        "url": "https://github.com/fengdiehualian/neko-plugin-workshop/releases/download/v1.2.3/NEKO.PluginWorkshop-Portable.zip",
+        "hash_source": "GitHub 接口给的 digest(api.github.com/repos/fengdiehualian/neko-plugin-workshop/releases/tags/v1.2.3 里该资产的 digest 字段;2026-12-08 取,与本机留存的下载件实算一致)",
+        "archive": "NEKO.PluginWorkshop-Portable.zip",
+        "archive_size": 139501428,
+        "archive_sha256": "e9fa2b8b6ad310bc589c1626be542391085ccc7dd01ebfae40e79ddb39393a3f",
+        "member": "_engine/opencode-cli.exe"
+      },
+      "files": [
+        {
+          "path": "_engine/opencode-cli.exe",
+          "size": 184080896,
+          "sha256": "586276428e59b47530fae0843c98b1ee081d4b41f6924f30455f183e32af9dec",
+          "builtWith": "Bun 1.3.14",
+          "fileDate": "2026-10-08",
+          "note": "Bun 1.3.14 编译版(文件属性里的 FileVersion / ProductName=Bun),文件日期 2026-10-08。它只在 v1.2.3 的便携包里发过,仓库里没有登记过它的上游仓库与 OpenCode 版本号;用户 2026-12-08 决定就用这一份(与用户自己实例里的 _engine/opencode-cli.exe 逐字节相同)"
+        },
+        {
+          "path": "_engine/LICENSE-OpenCode.txt",
+          "file": "workbench/licenses/opencode-LICENSE.txt",
+          "source": "https://raw.githubusercontent.com/anomalyco/opencode/ef3fd5900fd33289576ea7853afacb3c2b06bf33/LICENSE",
+          "size": 1065,
+          "sha256": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b",
+          "note": "OpenCode 上游仓库的 MIT 许可全文(该文件最后一次改动在提交 ef3fd590…,2025-06-20;Copyright (c) 2025 opencode)。便携包里没有带它,所以随仓库带一份,出包时核过哈希原样写进包"
+        }
+      ],
+      "license": "MIT(OpenCode);它是用 Bun 编译出来的单文件程序,Bun 本身也是 MIT",
+      "note": "archive_sha256 是 v1.2.3 便携包的校验和;sha256 是解包后 opencode-cli.exe 这个文件自己的哈希——两者是两个对象。engine.tar.xz 里不写目录条目,路径固定是上面两条"
+    },
+    "corpus": {
+      "archive": "corpus.tar.xz",
+      "what": "市场语料 market-corpus/ 整个目录(第三方插件源码的快照,从发版标签指向的 git 树原样取出)",
+      "prefix": "market-corpus/",
+      "license": "逐目录不同,如实列在 THIRD_PARTY_NOTICES.md 里(2026-12-08 由 collect_notices.cjs 清点:共 129 个目录——没有可识别的许可证文件 84、Apache-2.0 23、MIT 12、GPL 5、AGPL 4、LGPL 1)。v1.2.64 起因许可问题不随包分发(issue #4);用户 2026-12-08 知悉这一点后仍然决定全部放进去(当时向用户报的数目是 128,实际清点是 129,以这里为准)",
+      "note": "为什么不用 git archive:.gitattributes 对 market-corpus 设了 export-ignore,git archive 取不到它;所以用 git ls-tree 列出标签提交下的全部条目,再用 git cat-file --batch 逐个读出来。为什么整体压成一个 tar.xz 而不是逐文件压的 zip:九千多个小文件之间重复很多,整体压 19.8 MB,逐文件压 33.5 MB(2026-12-08 实测)。条目顺序、时间戳(0)、权限位都是固定的,同一个提交出同一个包;tar 用 PAX 格式(中文文件名按标准写在扩展头里);make-setup-iexpress.py 逐条对着 git 树核 blob 哈希"
+    },
+    "git": {
+      "archive": "MinGit-2.56.1.2-64-bit.zip",
+      "what": "Git for Windows 的便携版 MinGit(原样,不重打包),装到工坊文件夹的 _tools/git/",
+      "dest": "_tools/git/",
+      "version": "2.56.1.2",
+      "upstream": "https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2",
+      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+      "hash_source": "GitHub 接口给的 digest(api.github.com/repos/git-for-windows/git/releases/tags/v2.56.1.windows.2 里该资产的 digest 字段;2026-12-08 取)",
+      "size": 52686313,
+      "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+      "license": "GPL-2.0(带 Git for Windows 的例外条款);许可全文随包,在压缩包根目录的 LICENSE.txt",
+      "note": "工坊启动时把 _tools/git/cmd 加进自己的 PATH:取 forge(fetch_corpus.cjs)和沙箱的「取源码」这一步都要 git。装的是非 busybox 的 64 位版,与开发机上一直用的那份是同一个变体"
+    }
+  }
+}

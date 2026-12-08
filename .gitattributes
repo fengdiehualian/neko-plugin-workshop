@@ -60,6 +60,11 @@ workbench/licenses -text
 # (运行时包本身不是 git 的产物:build_win_runtimes.py 现场组装,make-setup-iexpress.py 把它的 sha256 钉进安装器)
 workbench/build_win_runtimes.py export-ignore
 workbench/win_bundle.json export-ignore
+# 「全放进安装包」的三件随包内容(engine.tar.xz / corpus.zip / 官方 MinGit zip)的组装脚本与来源登记:
+# 只在发版机上用,不随包(v1.2.89 起,见 extras_bundle.json 的 why)。语料仍然不进 git archive 出的载荷,
+# 它由 build_extras.py 用 git ls-tree + git cat-file 从标签提交里另成 corpus.zip。
+workbench/build_extras.py export-ignore
+workbench/extras_bundle.json export-ignore
 
 # start.sh 必须保持 LF:#!/bin/sh 脚本带 CRLF 在 Linux 上直接跑不起来(/bin/sh^M)。
 # 检出、提交、git archive 三个环节都按 LF 走,不随各人的 core.autocrlf 变(Windows 上默认 true,

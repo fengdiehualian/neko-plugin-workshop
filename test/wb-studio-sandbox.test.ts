@@ -1985,7 +1985,9 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
 
     test("23 status 与 targets 多报的几项:取 forge 要用的程序在不在、当前底座下拦截生不生效、沙箱插件的 tomlId;面板照实写;手填入口 id 与后端同一套规则", async () => {
       const st = await status(s)
-      expect(st.pullTools).toEqual({ gitOnPath: expect.any(Boolean), tarOnPath: expect.any(Boolean) })
+      // gitBundled(v1.2.89 起):找到的 git 是不是安装包自带的便携版(_tools\git)。测试实例里没有那一份,所以恒为 false;
+      // 另外两项照实:这台测试机上有没有就是有没有
+      expect(st.pullTools).toEqual({ gitOnPath: expect.any(Boolean), tarOnPath: expect.any(Boolean), gitBundled: false })
       // 这个实例是 CLI 底座:Agent 自己跑试运行脚本的拦截不生效,后端照实报
       expect(st.agentGate).toEqual({ base: "cli", enforced: false })
       // 二期公共件:工坊版本号读自实例目录里的 package.json(起实例时带了一份,就是仓库里那个文件),不是兜底的 0.0.0;

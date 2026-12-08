@@ -4,13 +4,22 @@
 改内容后请重跑生成脚本,别手改数字——issue #8/#13 抱怨过「声明与事实不符」。
 要改说法就改生成器:本文件是整文件覆盖写的,手改的内容下一次重跑就没了。提交前跑 `node workbench/collect_notices.cjs --check`,它只比对不写盘,与生成器输出不一致就退 1。
 
-## 0. 重要:市场语料已不进安装包
+## 0. 重要:市场语料随 Windows 安装包分发(v1.2.64 至 v1.2.88 不随包)
 
-自 v1.2.64 起,`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,
-**`git archive` 产出的安装载荷不再包含这份语料**(`workbench/check_package.ps1` 会核对载荷里没有 `market-corpus`)。
-原因:这些是第三方插件源码,其中相当一部分没有可识别的许可声明(见下表),
-由我们打包再分发并不合适。语料保留在开发仓库里作为**本地学习材料**;
-需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。
+`market-corpus/` 是第三方插件源码的快照。它的分发口径变过两次,如实写在这里:
+
+- **v1.2.64 至 v1.2.88:不随包分发。**`.gitattributes` 对 `market-corpus/**` 设了 `export-ignore`,`git archive` 产出的安装载荷不含它;
+  需要的人在自己的机器上跑 `node workbench/fetch_corpus.cjs` 自行拉取。
+- **v1.2.89 起:随 Windows 安装包 `N.E.K.O.PluginWorkshop-Setup.exe` 分发。**用户(项目维护者)2026-12-08 定「把所有要用到的全部放进 exe」,
+  语料全部放进去:安装包里带一份 `corpus.tar.xz`(由 `workbench/build_extras.py` 从发版标签指向的 git 树原样取出),
+  安装器在工坊文件夹里没有 `market-corpus` 时把它解进去,已有的语料不动。来源与完整性登记在 `workbench/extras_bundle.json`。
+
+这样做意味着什么,照实说:下表里「未声明」与「未识别」的那些目录,上游**没有授予再分发许可**;GPL / AGPL / LGPL 的那些带有 copyleft 条款。
+项目维护者在知悉这一点之后仍然决定随包分发全部 129 个目录。每个目录自带的 LICENSE / COPYING / NOTICE 文件原样在 `market-corpus/<目录>/` 里。
+如果你是其中某个插件的作者、不希望它被这样分发,请提 issue,下一个版本会移除。
+
+语料**仍然不进 `payload.zip`**(工坊的程序更新只覆盖程序本体,不改写用户机器上的语料),`workbench/build_payload.py` 的禁含清单与
+`workbench/check_package.ps1` 都照旧拦着它。
 
 > 老用户不受影响:覆盖安装只解包写入载荷里存在的文件,不会删除本机已有语料。
 
@@ -31,9 +40,10 @@
 两类「不是许可」的情况要分开看:
 
 - **有 LICENSE 文件但未识别条款(0 个)**:文件在,但正文是我们没匹配上的写法。
-  这类**不代表无许可**,需要逐个肉眼确认;确认前同样按不分发处理。
+  这类**不代表无许可**,需要逐个肉眼确认。
 - **未声明(84 个)**:仓库里根本没有可识别的 LICENSE 文件。
-  按「版权所有、未授予再分发权利」对待:只作本地阅读参考,不复制其代码进生成物,不打包分发。
+  上游没有授予再分发许可,按「版权所有」对待:工坊只把它当本地阅读参考,**不复制其代码进生成物**;
+  它随 Windows 安装包分发是 v1.2.89 起项目维护者知悉后做的决定(见第 0 节)。
 
 <details><summary>无 LICENSE 文件的 84 个</summary>
 
@@ -268,15 +278,17 @@
 | `_zcode/zcode.cjs` | ZCode CLI 主体 | **Apache-2.0**(上游 https://github.com/zai-org/ZCode,见其仓库 LICENSE);版本 0.16.5;随 ZCode 官方发行版分发(客户端内置 CLI bundle,非本仓库构建产物);工坊不修改其内容,仅随包放置 | `_zcode/LICENSE-APACHE-2.0.txt`(Apache-2.0 许可全文,Apache 官方原文,取自 https://www.apache.org/licenses/LICENSE-2.0.txt) |
 | `_zcode/provider/zcode-builtin.json` | 工坊内置 provider 清单 | 本仓库生成,随本仓库许可 | —(本仓库自己的文件) |
 
-`_engine`(OpenCode 编译版)从来不进安装包。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,
+`_engine`(OpenCode 编译版)在 v1.2.88 及以前从来不进安装包,v1.2.89 起随 Windows 安装包另带(见 3.3)。`_bin`、`_py`、`_site` 自 v1.2.26 起不进 `payload.zip`(issue #30 拍板:`start.cmd` 留包、依赖目录不进包,
 check_package 必查与 NOTICES 两条口径就此对齐)——但 `start.cmd` 离了 bun 起不来,所以 **v1.2.87 之前官方安装包只能给老用户升级,新机器装完启动不了**。
 v1.2.87 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在同一个发布页:安装器发现缺运行时(新机器)时自己下载它,
 核过钉在安装器里的 SHA256 再解进安装目录;已有的安装不动它原有的运行时。包内 `start.cmd` 是启动入口,只要求随包的 bun、node 与主程序在,不再要求引擎。
+v1.2.89 起安装器不再联网下载:运行时包原样打进了 `Setup.exe`,新机器首装不用联网(见 3.3)。
 
 ### 3.1 Windows 首装的运行时包 `NEKO-runtimes-win-x64.zip`
 
 由 `workbench/build_win_runtimes.py` 在 Windows 上组装;下载地址、版本与 sha256 都登记在 `workbench/win_bundle.json`,工坊不修改它们的内容,只随包放置。
-(不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件。)
+(v1.2.87 至 v1.2.88 不并进 `Setup.exe` 的原因:合计超过 100 MB,码云发布页单个附件传不上去,而码云通道的应用内更新必须是单文件;
+v1.2.89 起按用户决定并进了 `Setup.exe`,它因此超过 100 MB,码云发布页放不下——那边照旧放运行时包与清单。)
 
 | 条目 | 来源与许可 | 许可全文在包里的位置 |
 |---|---|---|
@@ -285,7 +297,7 @@ v1.2.87 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在�
 | `_site/` | 按 `workbench/requirements-linux.txt`(两端共用的清单)用随包 Python 原生安装的第三方 Python 包,各包的许可见各自的 dist-info | 包根目录的 `WINDOWS-RUNTIMES-NOTICES.md`(索引与 `_site` 许可表,构建时生成) |
 
 `_py/` 里随包的其它库文件(OpenSSL、libffi、SQLite、Tcl/Tk、zlib 的 `.dll` 与 MSVC 运行库)列在 `WINDOWS-RUNTIMES-NOTICES.md` 的表里,
-与 `RUNTIME_INFO.json` 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**。
+与 `RUNTIME_INFO.json` 的 `pySharedLibs` 字段;这些库的许可全文不在本包内,见各项目的发布页。运行时包**不带 `_engine`**(引擎自 v1.2.89 起由安装器另带,见 3.3)。
 
 ### 3.2 Linux 首装包额外随带的运行时
 
@@ -302,7 +314,19 @@ v1.2.87 起这三样另成一个运行时包 `NEKO-runtimes-win-x64.zip`,放在�
 `_zcode/zcode.cjs` 与 `_zcode/provider/zcode-builtin.json` 两端逐字节相同(从已发布的 Windows 安装包里原样取出,登记见 `workbench/zcode_bundle.json`)。
 两份许可全文两端都带、放在同名位置:`_zcode/LICENSE` 两端不是同一串字节(各取自本平台官方发行包根目录,哈希分别登记在 `linux_bundle.json` 与 `zcode_bundle.json`);
 `_zcode/LICENSE-APACHE-2.0.txt` 两端是同一串字节(仓库里的 `workbench/licenses/Apache-2.0.txt`)。
-Linux 首装包**不带 `_engine`**。
+Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.89 的「全放进 exe」目前只做了 Windows 安装包)。
+
+### 3.3 v1.2.89 起 Windows 安装包 `N.E.K.O.PluginWorkshop-Setup.exe` 另带的三件
+
+用户(项目维护者)2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」。v1.2.89 起 `Setup.exe` 里除了载荷和 3.1 的运行时包,还带下表三件。
+它们不进 `payload.zip`(工坊的自更新只覆盖程序本体),由安装器在工坊文件夹里缺什么补什么,用户已有的原样保留;
+来源、版本与 sha256 登记在 `workbench/extras_bundle.json`,组装脚本是 `workbench/build_extras.py`(出包前后各核一遍,任何一项对不上就不出包);工坊不修改它们的内容,只随包放置。
+
+| 条目 | 来源与许可 | 许可全文在包里的位置 |
+|---|---|---|
+| `_engine/opencode-cli.exe` | OpenCode 编译版(用 Bun 1.3.14 编译的单文件程序),取自本项目 https://github.com/fengdiehualian/neko-plugin-workshop/releases/tag/v1.2.3 发布的 `NEKO.PluginWorkshop-Portable.zip` 里的 `_engine/opencode-cli.exe`(sha256 `586276428e59…`),**MIT**。它的上游仓库地址与 OpenCode 版本号在本项目里没有登记过,如实写在这里;编译它的 Bun 本身也是 MIT | `_engine/LICENSE-OpenCode.txt`(OpenCode 上游仓库的 MIT 全文原样,取自 https://raw.githubusercontent.com/anomalyco/opencode/ef3fd5900fd33289576ea7853afacb3c2b06bf33/LICENSE) |
+| `market-corpus/` | 第三方插件源码快照(129 个目录,在 `corpus.tar.xz` 里),许可逐目录不同:见第 0 至 2 节 | 各目录自带的 LICENSE / COPYING / NOTICE |
+| `_tools/git/` | Git for Windows 的官方便携版 MinGit(版本 `2.56.1.2`,官方 zip `MinGit-2.56.1.2-64-bit.zip` 原样,不重打包,sha256 `e9a9cad9be79…`);**GPL-2.0**(带 Git for Windows 的例外条款)。它自带的第三方组件(curl、OpenSSL、zlib 等)各按其许可 | `_tools/git/LICENSE.txt`(根目录);各组件的许可全文在 `_tools/git/` 下的 `share/licenses/` 目录里 |
 
 ## 4. 仓库里的第三方文本与副本(逐条实测)
 
@@ -319,10 +343,9 @@ Linux 首装包**不带 `_engine`**。
 - `market-examples/sys_monitor`:5 个文件,与 `market-corpus/sys_monitor` 逐字节相同,许可判定:**未声明**(仓库里没有 LICENSE 文件)
 - `market-examples/tavily_search`:6 个文件,与 `market-corpus/tavily_search` 逐字节相同,许可判定:**未声明**(仓库里没有 LICENSE 文件)
 
-处理方式:既然 `market-corpus/**` 因许可问题已不进安装包,这三份**同内容副本**也没有理由继续随包分发。
-`market-examples` 与 `market-examples/**` 都设了 `export-ignore`,`build_payload.py` 的 FORBIDDEN 与
-`check_package.ps1` 的禁含清单同样拦住它;开发仓里仍保留(要读源码时它是现成的精读范例),
-装机版改成本机 `node workbench/fetch_corpus.cjs` 取回后读 `market-corpus/<slug>/src`。
+处理方式:这三份是语料里三个「许可未声明」目录的同内容副本,**不进 `payload.zip`**:`market-examples` 与 `market-examples/**` 都设了 `export-ignore`,
+`build_payload.py` 的 FORBIDDEN 与 `check_package.ps1` 的禁含清单同样拦住它;开发仓里仍保留(要读源码时它是现成的精读范例)。
+装机版读 `market-corpus/<目录>/src`:v1.2.89 起 Windows 安装器自带语料,没有的话用本机 `node workbench/fetch_corpus.cjs` 取回。
 
 ### `reuse_before_build`(先搜后建,`1-dcjiang/neko-reuse-before-build`)
 
@@ -332,20 +355,21 @@ Linux 首装包**不带 `_engine`**。
   `market-corpus/corpus.lock.json` 的 `reuse_before_build` 条目(`vendored:false`,只记 source / 完整 SHA / 树哈希),
   用时 `node workbench/pull_rbb.cjs` 拉到 `market-corpus/reuse_before_build/src`。钉版详情见
   `packs/neko-plugin/skill/neko-plugin-dev/references/rbb-pin.json`。
-- 分发口径:**不随包分发**。正文不在仓库里,`market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含这份源码,
-  但 `make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里已有拉取的正文,先删除 `market-corpus/reuse_before_build` 再打包,或改用 `build_payload.py`。
+- 分发口径:**不随包分发**。正文不在仓库里,所以既不进 `payload.zip`,也不在 v1.2.89 起随 Windows 安装包分发的 `corpus.tar.xz` 里(那一份是从 git 树里取的);
+  `build_payload.py` 经 `git archive` 生成的载荷不含这份源码,但 `make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里已有拉取的正文,
+  先删除 `market-corpus/reuse_before_build` 再打包,或改用 `build_payload.py`。
   引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明。
 - 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。
 
 ### `plugin-forge`(插件制造专家团,`HorizonCloudy/plugin-forge`)
 
 - 上游:`HorizonCloudy/plugin-forge`,**MIT**(依据本机语料的 `src/LICENSE`,每次生成时现读;版权人 `云朵 (HorizonCloudy)`)。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件。
-- **正文在开发仓库里,不进安装包**:上游 `main` 上的完整提交 `4bdf1ce1ac4b28854a40f6e3304236c02139a382`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `7f33b33229dbe0f10d9d2e3f29843628ff01fbc96a1c48f173ea0d6d77787ef4`;树哈希 `computedHash` `7679b1304ffbff7a76091cb1aff187c7811414e40b6bd7e012bf2c96dbabebcc`;共 83 个文件,落盘在 `market-corpus/plugin-forge/src`。
+- **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `main` 上的完整提交 `4bdf1ce1ac4b28854a40f6e3304236c02139a382`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `7f33b33229dbe0f10d9d2e3f29843628ff01fbc96a1c48f173ea0d6d77787ef4`;树哈希 `computedHash` `7679b1304ffbff7a76091cb1aff187c7811414e40b6bd7e012bf2c96dbabebcc`;共 83 个文件,落盘在 `market-corpus/plugin-forge/src`。
 - **为什么锁提交、不锁标签**(issue #51):工坊的试运行面板要调 forge 的 `sandbox.py run` 子命令,它在 `v2.9.0` 标签之后才加进 `main`,标签指向的提交里还没有。所以 `ref` 如实写 `main`、不写成标签;上游发了含 `run` 的标签就切回标签。
 - 拉取与核对:`node workbench/pull_forge.cjs`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `plugin-forge` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。
-- 分发口径:**不随安装包分发**。语料在开发仓库里(git 跟踪),但 `market-corpus/**` 已 `export-ignore`;`build_payload.py` 经 `git archive` 生成的安装包不含它,
-  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——若 `$Stage` 里带着 `market-corpus`,
-  先删掉再打包,或改用 `build_payload.py`。引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明(连同其 `NOTICE`)。
+- 分发口径:**v1.2.89 起随 Windows 安装包分发**——在 `corpus.tar.xz` 里,与整个语料一起;上游的 MIT 全文与版权声明(连同其 `NOTICE`)都在语料目录里原样带上。
+  它**不进 `payload.zip`**:语料在开发仓库里(git 跟踪),`market-corpus/**` 仍是 `export-ignore`,`build_payload.py` 经 `git archive` 生成的载荷不含它,
+  `FORBIDDEN` 与 `check_package.ps1` 的禁含清单同样拦着。`make-exe.ps1 -Stage` 按工作树压缩,不遵守 `export-ignore`——那条路不要带着 `market-corpus` 出包。
 - 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。
 
 ### `experts/neko-plugin-ops/`(专家团文本)
@@ -413,4 +437,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-12-06
+生成于:2026-12-08

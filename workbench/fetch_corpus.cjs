@@ -243,19 +243,37 @@ const GIT_TLS = (() => {
   return ["-c", "http.sslBackend=" + backend, "-c", "http.schannelCheckRevoke=false"]
 })()
 
+// 随包的便携 git(v1.2.89 起 Windows 安装器把它装在 _tools\git)。工坊启动时已经把它的 cmd 目录接在 PATH 末尾,所以工坊
+// 自己起的子进程照常找得到 git、走不到这儿;这一道是给「用户在自己的命令行窗口里跑这个脚本」的——那个窗口的 PATH 里没有它。
+// 只认 .exe:随包 git 只随 Windows 安装器发(Linux 首装包不带,那边照旧要自己装 git)
+function bundledGit() {
+  if (process.platform !== "win32") return ""
+  const p = path.join(REPO, "_tools", "git", "cmd", "git.exe")
+  try { return fs.statSync(p).isFile() ? p : "" } catch { return "" }
+}
+
 function gitRun(args, opts = {}) {
-  const r = spawnSync("git", [...GIT_TLS, ...args], {
+  const spawnGit = (cmd) => spawnSync(cmd, [...GIT_TLS, ...args], {
     encoding: "utf8",
     maxBuffer: 1 << 28,
     timeout: 180000,                                     // 私有仓/404 时 git 会一直等凭据,必须有上限
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },   // 不弹凭据窗口,失败信息里说清
     ...opts,
   })
+  // 只在 PATH 上根本找不到 git(ENOENT)时才换随包那一份;别的失败(超时、非零退出)照原样报
+  let r = spawnGit("git")
+  if (r.error && r.error.code === "ENOENT") {
+    const alt = bundledGit()
+    if (alt) r = spawnGit(alt)
+  }
   if (r.error) {
     const why = r.error.code === "ETIMEDOUT"
       ? "超时 180s(网络不通,或在等凭据)"
       : r.error.message
-    throw new Error("git 跑不起来(" + why + ")。这条通道需要本机装 git 且能访问 github.com")
+    // 「找不到 git」才指去装 git 或重跑安装器;别的失败(超时之类)不要把人往安装包上引
+    throw new Error("git 跑不起来(" + why + ")。" + (r.error.code === "ENOENT" && process.platform === "win32"
+      ? "PATH 上找不到 git:用 v1.2.89 起的安装包重装一次(它自带便携版 git),或者自己装 Git 并在安装时勾选加到 PATH;这条通道还要能访问 github.com"
+      : "这条通道需要本机装 git 且能访问 github.com"))
   }
   if (r.status !== 0) {
     const tail = String(r.stderr || r.stdout || "").slice(0, 200)

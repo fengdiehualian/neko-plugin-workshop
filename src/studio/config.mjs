@@ -20,8 +20,8 @@ export const defaultConfig = {
   workspace: "./workspace",
   model: "",
   // 随包运行时的文件名按平台取:Windows 的包里是 opencode-cli.exe / bun.exe / python.exe,
-  // Linux 包里没有扩展名(bun、Python 的布局是 _py/bin/python3)。Linux 首装包不带 _engine/,
-  // 要用 OpenCode 引擎得自备,在 wb-studio.config.json 的 engineExe 里指过去
+  // Linux 包里没有扩展名(bun、Python 的布局是 _py/bin/python3)。v1.2.89 起 Windows 安装包自带 _engine/
+  // (安装器只在缺失时放进去;要用自己的一份就在 engineExe 里指过去);Linux 首装包不带 _engine/,得自备
   // 引擎模式:"exe"=编译版 opencode-cli(Windows 包里叫 opencode-cli.exe;v2 API,Basic 认证,推荐便携包用);"bun"=源码 dev serve(v1 API)
   //            "cli"=任意 Agent CLI 底座(engineCmd/enginePreset,无 opencode 依赖,模型凭据由底座自理)
   engineMode: "exe",

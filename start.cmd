@@ -25,10 +25,12 @@ if /I not "%HERE%"=="%HERE_NOTEMP%" goto :badlocation
 
 rem ---- Guard 2: the runtime the workshop starts with must be present ----
 rem It starts on its own bun and on the bundled ZCode base (_zcode\node.exe).
-rem The OpenCode engine (_engine\opencode-cli.exe) is optional: the installer
-rem never shipped it, so it is NOT required here.
-rem _bin, _py and _site come from NEKO-runtimes-win-x64.zip - the installer adds
-rem them on a first install - so "missing" means the install did not finish.
+rem The OpenCode engine (_engine\opencode-cli.exe) is optional and NOT
+rem required here: since v1.2.89 the installer puts it in when it is
+rem missing, but the default base is still the bundled ZCode.
+rem _bin, _py and _site come from NEKO-runtimes-win-x64.zip, which is
+rem inside the installer since v1.2.89 - so "missing" means the install
+rem did not finish.
 set "MISSING="
 if not exist "%~dp0_bin\bun.exe" set "MISSING=_bin\bun.exe"
 if not exist "%~dp0_zcode\node.exe" set "MISSING=_zcode\node.exe"
@@ -59,8 +61,8 @@ echo  ============================================================
 echo   [!] Workshop file missing: %MISSING%
 echo   The workshop cannot start without it. Common causes:
 echo   Cause 1: first install - run N.E.K.O.PluginWorkshop-Setup.exe
-echo            again while online; it adds the runtime
-echo            (_bin, _py, _site) by itself.
+echo            again; it adds the runtime (_bin, _py, _site)
+echo            by itself (no network needed since v1.2.89).
 echo   Cause 2: you double-clicked inside the zip - extract the
 echo            whole zip to a real folder first, then run start.cmd.
 echo   Cause 3: antivirus removed it - restore/allow it in your

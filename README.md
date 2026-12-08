@@ -94,20 +94,29 @@ bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 用 `node tools/verify-security.cjs`,对**隔离实例**跑,绝不碰用户真实安装实例。
 历史上的临时排查脚本(截图、CDP、市场语料抓取等)统一放在 `tools/probes/`,不进 CI、不被 `bun test` 收集。
 
-发布为绿色一键包(源码 + ZCode 底座 + 自解压安装器 + 首装用的运行时包),三步(都在 Windows 的发版机上跑):
+发布为绿色一键包(源码 + ZCode 底座 + 自解压安装器),v1.2.89 起分四步(都在 Windows 的发版机上跑):
 
 ```powershell
-python -I -B workbench/build_win_runtimes.py --out build/NEKO-runtimes-win-x64.zip   # 运行时包:bun + Python + _site(来源与哈希登记在 workbench/win_bundle.json)
-python workbench/build_payload.py --tag vX.Y.Z                                       # 组装 build\payload.zip(源码+_zcode,缺件当场报错)
-python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build/NEKO-runtimes-win-x64.zip --out build/N.E.K.O.PluginWorkshop-Setup.exe
+python -I -B workbench/build_win_runtimes.py --out build/NEKO-runtimes-win-x64.zip   # 运行时包:bun + Python + _site(来源与哈希登记在 workbench/win_bundle.json);运行时没变就沿用上一版发布的那一份
+python -I -B workbench/build_extras.py --tag vX.Y.Z --out-dir build/extras            # 随包三件:OpenCode 引擎、市场语料、便携版 git(workbench/extras_bundle.json)
+python workbench/build_payload.py --tag vX.Y.Z                                        # 组装 build\payload.zip(源码+_zcode,缺件当场报错)
+python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build/NEKO-runtimes-win-x64.zip --extras build/extras --out build/N.E.K.O.PluginWorkshop-Setup.exe
 ```
 
-发布页上**两个文件要一起发**:`N.E.K.O.PluginWorkshop-Setup.exe` 与 `NEKO-runtimes-win-x64.zip`。v1.2.26 起安装包不带
-`_bin`(bun)、`_py`(Python)、`_site`,`start.cmd` 离了 bun 起不来,所以 v1.2.87 之前新机器用官方安装包装完启动不了;
-现在安装器发现缺运行时(新机器),会到同一个发布页下载运行时包(先码云、再 GitHub),核过钉在安装器里的 SHA256 再解进安装目录。
-已有的安装不动它原有的运行时,老用户更新时下载量不变(还是那一个 Setup.exe)。运行时不并进 Setup.exe 的原因、
-运行时包的名字不能撞上更新客户端挑资产正则的原因,都写在 `workbench/win_bundle.json` 的 `bundle` 段里,
-`test/win-runtimes.test.ts` 钉着这些口径。OpenCode 引擎(`_engine`)仍然不带:底座默认是随包的 ZCode。
+v1.2.89 起(用户 2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」)`Setup.exe` 里带着全部五样:载荷、运行时包、OpenCode 引擎、市场语料、
+便携版 git,**新机器首装不用联网**,安装包因此有 200 MB 上下(v1.2.88 是 40 MB)。安装器的规矩是「已有的不覆盖、缺的才从包里补」:程序本体每次覆盖;
+运行时只在缺失时解入;引擎只在缺失或明显不完整(不到 100 MB)时解入;语料只在 `market-corpus` 不存在时解入;便携版 git 只有包里的换了才重放
+(安装器把它的 sha256 记在 `_tools\git\.neko-bundled`)。老用户更新时已有的运行时、引擎、语料原样保留。
+
+v1.2.26 起安装包不带 `_bin`(bun)、`_py`(Python)、`_site`,`start.cmd` 离了 bun 起不来,所以 v1.2.87 之前新机器用官方安装包装完启动不了。
+v1.2.87 / v1.2.88 的做法是安装器发现缺运行时(新机器)就到发布页下载运行时包(先码云、再 GitHub),核过钉在安装器里的 SHA256 再解进安装目录;
+v1.2.89 起运行时包直接打进了 `Setup.exe`。运行时包 `NEKO-runtimes-win-x64.zip` 照旧单独发布(那两个老版本的安装器要用它,手工修复也用得上),
+所以发布页上两个文件仍然一起发。运行时包的名字不能撞上更新客户端挑资产的正则,原因写在 `workbench/win_bundle.json` 的 `bundle` 段里,
+`test/win-runtimes.test.ts` 钉着这些口径。
+
+代价也要说清:安装包超过码云单个附件 100 MB 的上限,码云发布页放不下 `Setup.exe`(那边照旧放运行时包、清单和校验文件);工坊的内置更新下的是整包,
+以后每次更新都下 200 MB 上下。引擎与语料两个 `.tar.xz` 由 `workbench/unpack_xz.py` 用运行时里的 Python 解(Windows 自带的 tar 解不了 xz),
+所以安装顺序是先装运行时。语料 129 个目录的许可情况逐个列在 `THIRD_PARTY_NOTICES.md`(其中 84 个没有可识别的许可证文件),分发它是用户在知悉后定的。
 
 (旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。
 IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报「命令行选项语法错误」,什么都不会装;工坊的内置更新
@@ -197,7 +206,8 @@ Linux 版和 Windows 版是同一份代码、同一个版本号,发布页里的�
   用系统浏览器打开的(比如只装了 Firefox 的系统,Ubuntu / Debian / Fedora 默认就是这样):工坊一直在后台运行,
   关掉浏览器标签页、关掉启动它的终端窗口都不会退出;要退出,先等手头的任务做完,再在终端里运行
   `pkill -f wb-studio.mjs`。
-- **不带 OpenCode 引擎**:包里没有 `_engine/`,底座默认是随包 ZCode;要用 OpenCode 底座得自备 Linux 版引擎,并在设置里填它的路径。
+- **不带 OpenCode 引擎、市场语料和便携版 git**:v1.2.89 的「全放进 exe」目前只做了 Windows 安装包;Linux 首装包里没有 `_engine/`、
+  `market-corpus/`、`_tools/git/`,底座默认是随包 ZCode。要用 OpenCode 底座得自备 Linux 版引擎,并在设置里填它的路径;取 forge 这类要 git 的步骤,电脑上得装着 git。
 - **试运行沙箱同样不能放在含中文的路径下**:请把工坊文件夹放在名字不含中文等非英文字符的路径里(技术文档里叫「非 ASCII 字符」);实在挪不了,就照下面「技术要点」说的,用 `wb-studio.config.json` 的 `sandboxRoot` 把沙箱单独指到一个纯英文路径。
 - 没有 deb / rpm / AppImage 安装包,也不支持 arm64。
 

@@ -10,8 +10,10 @@ import { isOtherPlatformAsset, pickReleaseAsset } from "../wb-agent-lib.mjs"
 // make-setup-iexpress.py,以及 start.cmd 的新守卫。
 //
 // 背景:v1.2.26 起安装包不带 _bin / _py / _site,而 start.cmd 离了 bun 起不来——全新机器用官方安装包装完启动不了。
-// 现在运行时另出一个 zip(码云单个附件上限 100 MB,并进 Setup.exe 传不上去),安装器在新机器上缺运行时时自己下载、
-// 核过钉在安装器里的 sha256 再解进安装目录;已有的安装不动它原有的运行时。
+// v1.2.87 / v1.2.88:运行时另出一个 zip(码云单个附件上限 100 MB,并进 Setup.exe 传不上去),安装器在新机器上缺运行时时
+// 自己下载、核过钉在安装器里的 sha256 再解进安装目录;已有的安装不动它原有的运行时。
+// v1.2.89 起(用户 2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」):运行时包、OpenCode 引擎、市场语料、便携版 git
+// 都打进了 Setup.exe,首装不用联网;运行时包照旧单独发布。随包三件的组装与核对见 test/extras-bundle.test.ts。
 //
 // 这里钉三样:① 登记里的地址与哈希(钉死主会话查好的值,换版本必须连哈希一起改);② 出厂检查抓不抓得到问题
 // (Python 纯函数,与 test/linux-package.test.ts 同一套做法:每条用例把一小段 Python 送给解释器,断言在 TS 这边做);
@@ -264,11 +266,13 @@ describe("来源登记 workbench/win_bundle.json(钉死主会话查好的地址�
 describe("打包口径:新文件该不该进包", () => {
   const attrs = read(".gitattributes")
   test("组装脚本与来源登记只在发版机上用,各有一行 export-ignore", () => {
-    for (const f of ["workbench/build_win_runtimes.py", "workbench/win_bundle.json"]) {
+    for (const f of ["workbench/build_win_runtimes.py", "workbench/win_bundle.json",
+                     // v1.2.89 起随包三件(引擎、语料、便携版 git)的组装脚本与登记
+                     "workbench/build_extras.py", "workbench/extras_bundle.json"]) {
       expect(new RegExp("^" + escapeRe(f) + "\\s+export-ignore\\s*$", "m").test(attrs), ".gitattributes 缺:" + f).toBe(true)
     }
   })
-  test("运行时三件仍然不进更新载荷 payload.zip(它们走运行时包,老用户更新时不必重下)", () => {
+  test("运行时三件仍然不进更新载荷 payload.zip(它们走运行时包 / 安装包,老用户更新时不必重下)", () => {
     const bp = read("workbench/build_payload.py")
     const allow = bp.slice(bp.indexOf("allow_prefix = ("), bp.indexOf("# 目录条目"))
     expect(allow).not.toMatch(/"_bin\/"/)
@@ -276,9 +280,22 @@ describe("打包口径:新文件该不该进包", () => {
     expect(allow).not.toMatch(/"_site\/"/)
     expect(bp, "必查表里不该出现 _bin/bun.exe(载荷里没有它,写了就永远出不了包)").not.toContain('("_bin/bun.exe"')
   })
+  test("v1.2.89 起随安装包走的引擎、语料、便携版 git 不进程序更新包(自更新只覆盖程序本体,不改写用户机器上的这三样);解包助手随载荷进包", () => {
+    const bp = read("workbench/build_payload.py")
+    const allow = bp.slice(bp.indexOf("allow_prefix = ("), bp.indexOf("# 目录条目"))
+    for (const p of ['"_engine/', '"market-corpus/', '"_tools/', '"_tools/git/']) {
+      expect(allow, "载荷白名单里不该出现 " + p).not.toContain(p)
+    }
+    expect(bp, "语料照旧在禁含清单里(它另成 corpus.tar.xz 走安装包)").toContain('"market-corpus/", "tools/probes/",')
+    // 语料仍然 export-ignore:payload.zip 与 corpus.tar.xz 两条路分开,前者永远是「只有程序」
+    expect(attrs).toMatch(/^market-corpus\/\*\* export-ignore\s*$/m)
+    // 解包助手:白名单里有它、必查表里有它(缺了首装就没有引擎和语料)
+    expect(allow).toContain('"workbench/unpack_xz.py",')
+    expect(bp).toContain('("workbench/unpack_xz.py", 4_000),')
+  })
 })
 
-describe("安装器 make-setup-iexpress.py:运行时包是必填,sha256 钉进 install.cmd", () => {
+describe("安装器 make-setup-iexpress.py:运行时包与随包三件是必填、先复核,再把文件名和哈希填进 install.cmd", () => {
   const src = read("workbench/make-setup-iexpress.py")
   const tpl = src.slice(src.indexOf('INSTALL_TEMPLATE = r"""'), src.indexOf("\nSED = "))
   const at = (s: string) => {
@@ -290,31 +307,87 @@ describe("安装器 make-setup-iexpress.py:运行时包是必填,sha256 钉进 i
     expect(tpl.length).toBeGreaterThan(2000)
     expect(tpl).toContain("@echo off")
   })
-  test("--runtimes 必填:不带运行时包的安装器在新机器上装完启动不了,不许出厂", () => {
+  test("--runtimes 与 --extras 必填:运行时包和随包三件没经复核的安装器,不许出厂", () => {
     expect(src).toMatch(/add_argument\("--runtimes", required=True/)
+    expect(src).toMatch(/add_argument\("--extras", required=True/)
     expect(src).toMatch(/info = assert_fresh\(a\.zip\)/)
     expect(src).toMatch(/source = runtime_source\(a\.runtimes, info\)/)
-    expect(src).toMatch(/cmd_text = install_cmd\(source\)/)
+    expect(src).toMatch(/extras = extras_names\(a\.extras, info\)/)
+    expect(src).toMatch(/cmd_text = install_cmd\(source, extras\)/)
     expect(src).toContain('f.write(cmd_text)')
+    // 五个文件都进 IExpress 的工作目录:install.cmd、载荷、运行时包、引擎、语料、git
+    for (const key of ['extras["rt"]', 'extras[key]']) expect(src).toContain(key)
   })
-  test("install.cmd 的步骤顺序:更新时先停本文件夹里的工坊 → 解载荷 → 缺运行时才下载并核 sha256 → 齐了才启动;缺着就退出码 3、不启动", () => {
+  test("install.cmd 的步骤顺序:更新时先停本文件夹里的工坊 → 解载荷 → 缺运行时才从包里解 → 齐了才解引擎、语料、git → 启动;运行时没装上就退出码 3、不启动", () => {
     expect(at('if "%MODE%"=="update" call :stop_workshop')).toBeLessThan(at('tar.exe" -xf "%~dp0payload.zip" -C "%DST%"'))
     expect(at('tar.exe" -xf "%~dp0payload.zip"')).toBeLessThan(at("call :runtimes"))
     expect(at("call :runtimes")).toBeLessThan(at("if not defined RT_OK exit /b 3"))
-    expect(at("if not defined RT_OK exit /b 3")).toBeLessThan(at('start "" "%DST%\\start.cmd"'))
-    // 已有的安装不重复下载
+    expect(at("if not defined RT_OK exit /b 3")).toBeLessThan(at("call :engine"))
+    expect(at("call :engine")).toBeLessThan(at("call :corpus"))
+    expect(at("call :corpus")).toBeLessThan(at("call :git"))
+    expect(at("call :git")).toBeLessThan(at('start "" "%DST%\\start.cmd"'))
+    // 已有的安装不重放运行时
     expect(tpl).toContain('if exist "%DST%\\_bin\\bun.exe" if exist "%DST%\\_py\\python.exe" goto runtimes_done')
-    // 校验:certutil 算出来的哈希里找不到钉进去的那一串就不解压
-    expect(at('certutil.exe" -hashfile "%RT%" SHA256 | "%SystemRoot%\\System32\\findstr.exe" /I /C:"@@RT_SHA256@@" >nul'))
-      .toBeLessThan(at('tar.exe" -xf "%RT%" -C "%DST%"'))
-    expect(tpl).toContain("if errorlevel 1 goto runtimes_bad")
-    // 校验不过/解压失败都清掉下载件;成功后也清
-    expect(tpl.match(/del \/q "%RT%" >nul 2>&1/g)?.length).toBeGreaterThanOrEqual(3)
-    // 永不删目录、永不碰引擎(注释里提到它不算,看的是路径用法)
+    // v1.2.89 起运行时包就在安装包里:不再联网下载,不再有 certutil 核哈希与下载用的临时名
+    expect(tpl).not.toContain("certutil")
+    expect(tpl).not.toContain("neko-runtime-")
+    expect(tpl).not.toMatch(/bitsadmin|curl|powershell.*(Download|Invoke-WebRequest)/)
+    // 永不删目录、永不碰用户的 runtime\ 与 workspace\(注释里提到它不算,看的是路径用法)
     expect(tpl).not.toMatch(/rmdir|rd \/s/)
-    expect(tpl).not.toMatch(/%DST%\\_engine|_engine\\/)
+    expect(tpl).not.toMatch(new RegExp("%DST%\\\\(runtime|workspace)(\\\\|\")"))
+    // 运行时没装上时的提示:先叫人重跑安装器,再给运行时包的两个地址(老版本的安装器与手工修复还用得上它)
+    // (按「单独一行的标签」找子程序,不按子串找:正文里还有 call :engine 这样的调用)
+    const tplLines = tpl.split(/\r?\n/)
+    const miss = tplLines.slice(tplLines.indexOf(":runtimes_missing"), tplLines.indexOf(":engine")).join("\n")
+    expect(miss).toContain("Run N.E.K.O.PluginWorkshop-Setup.exe again - it unpacks the runtime by itself.")
+    expect(miss).toContain("@@RT_NAME@@")
+    expect(miss).toContain("gitee:  @@RT_GITEE@@")
+    expect(miss).toContain("github: @@RT_GITHUB@@")
     // 目标目录带结尾反斜杠时 tar -C 会把 \\" 当转义引号:先去掉
     expect(tpl).toContain('if "%DST:~-1%"=="\\" set "DST=%DST:~0,-1%"')
+  })
+  test("随包三件的规矩:已有的不覆盖、缺的才补;xz 包交给解包助手(系统自带的 tar 解不了 xz);任何一件失败都只报告、不停安装", () => {
+    const lines = tpl.split(/\r?\n/)
+    /** 子程序正文:从标签行到下一个标签行(end 传 null 表示到模板末尾——:git 里面还有一个 :git_lay) */
+    const sub = (label: string, end: string | null = "") => {
+      const i = lines.findIndex((l) => l === ":" + label)
+      expect(i, "install.cmd 的模板里找不到子程序 " + label).toBeGreaterThanOrEqual(0)
+      const j = end === null ? -1 : lines.findIndex((l, k) => k > i && /^:[A-Za-z_]+$/.test(l))
+      return lines.slice(i, j < 0 ? undefined : j).join("\n")
+    }
+    // ---- 引擎:在且够大(≥ 100 MB,工坊自己启动时的那道线)就不动;缺失或不完整才解,解之前核 sha256(由解包助手做)
+    const engine = sub("engine").split("\n").filter((l) => !/^rem\b/.test(l)).join("\n")
+    expect(engine).toContain('if exist "%DST%\\_engine\\opencode-cli.exe" for %%A in ("%DST%\\_engine\\opencode-cli.exe") do if not "%%~zA"=="" if %%~zA GEQ 104857600 exit /b 0')
+    expect(engine.indexOf("GEQ 104857600 exit /b 0"), "先看在不在、够不够大,才轮到解包").toBeLessThan(engine.indexOf("unpack_xz.py"))
+    expect(engine).toContain('"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" engine "%~dp0@@ENGINE_NAME@@" "%DST%" "@@ENGINE_SHA256@@"')
+    expect(engine).toContain("if errorlevel 1 echo   [!] The OpenCode engine could not be installed. The bundled ZCode base works without it. To retry, run this installer again.")
+    expect(engine.trimEnd().endsWith("exit /b 0")).toBe(true)
+    // ---- 语料:文件夹在了就不动(已有的可能比这份快照新);解到临时目录、解完才改名,也是解包助手的事
+    const corpus = sub("corpus").split("\n").filter((l) => !/^rem\b/.test(l)).join("\n")
+    expect(corpus.indexOf('if exist "%DST%\\market-corpus" exit /b 0')).toBeLessThan(corpus.indexOf("unpack_xz.py"))
+    expect(corpus).toContain('"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" corpus "%~dp0@@CORPUS_NAME@@" "%DST%"')
+    expect(corpus).toContain("if errorlevel 1 echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.")
+    // ---- 便携 git:按 sha256 记在标记文件里,包里的 git 换了才重放;标记只在解包成功之后写
+    const git = sub("git", null)
+    expect(git.indexOf('if not exist "%DST%\\_tools\\git\\.neko-bundled" goto git_lay')).toBeLessThan(git.indexOf("findstr /X /C:\"@@GIT_SHA256@@\""))
+    expect(git).toContain('if not errorlevel 1 exit /b 0')
+    expect(git).toContain('"%SystemRoot%\\System32\\tar.exe" -xf "%~dp0@@GIT_NAME@@" -C "%DST%\\_tools\\git"')
+    expect(git.indexOf('set "GIT_RC=%errorlevel%"')).toBeLessThan(git.indexOf('echo @@GIT_SHA256@@'))
+    expect(git).toContain('if not "%GIT_RC%"=="0" exit /b 0')
+    expect(git).toContain('> "%DST%\\_tools\\git\\.neko-bundled" echo @@GIT_SHA256@@')
+    // ---- 两个 .tar.xz 不交给 tar.exe(Windows 自带的 tar 没有编 xz 支持,2026-12-08 实测);
+    //      交给 tar.exe 的只有载荷、运行时包和官方 zip 原样的 git
+    const tarLines = lines.filter((l) => l.includes("tar.exe"))
+    expect(tarLines.length).toBe(3)
+    expect(tarLines.filter((l) => l.includes(".tar.xz")).length).toBe(0)
+    // 顺序:引擎与语料在运行时之后(解包助手用的是运行时里的 Python);:git_lay 是 :git 里面的一个标签
+    expect(lines.indexOf(":runtimes")).toBeLessThan(lines.indexOf(":engine"))
+    expect(lines.indexOf(":engine")).toBeLessThan(lines.indexOf(":corpus"))
+    expect(lines.indexOf(":corpus")).toBeLessThan(lines.indexOf(":git"))
+    // 解包助手随载荷进包:build_payload.py 的白名单与必查表里都有它
+    const bp = read("workbench/build_payload.py")
+    expect(bp).toContain('"workbench/unpack_xz.py",')
+    expect(bp).toContain('("workbench/unpack_xz.py", 4_000),')
   })
   test("两个发布页的仓库与工坊自己更新用的那两个一致;下载顺序是码云在前、GitHub 在后", () => {
     const studio = read("wb-studio.mjs")
@@ -346,10 +419,13 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
     expect(buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
     expect(buf.every((b) => b < 128), "中文 Windows 会把无 BOM 的 UTF-8 批处理当 GBK 解析").toBe(true)
   })
-  test("引擎不再是启动条件(安装包从来不带它,底座默认是随包 ZCode)", () => {
+  test("引擎不再是启动条件(v1.2.89 起安装器会在缺失时放进去,但它不是启动条件;底座默认是随包 ZCode)", () => {
     expect(src).not.toMatch(/if not exist "%~dp0_engine/)
     expect(src).not.toContain("goto :noengine")
     expect(src).not.toContain("Engine file missing")
+    // 运行时 v1.2.89 起就在安装包里:缺了的提示不再叫人「联网后」重跑
+    expect(src).toContain("by itself (no network needed since v1.2.89).")
+    expect(src).not.toContain("while online")
   })
   test("改查 bun / node / 主程序,缺了说清是哪一个;bun 在却跑不起来也拦", () => {
     expect(src).toContain('if not exist "%~dp0_bin\\bun.exe" set "MISSING=_bin\\bun.exe"')
@@ -399,14 +475,18 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
   })
 })
 
-describe("工坊自己:Windows 上引擎不在时的引导要说「安装包不带引擎」,不再说「随包」", () => {
+describe("工坊自己:Windows 上引擎不在时的引导要说「重新运行安装器即可补上」(v1.2.89 起安装包自带引擎)", () => {
   const src = read("wb-studio.mjs")
   const ensure = src.slice(src.indexOf("async function ensureEngine()"), src.indexOf("/** 停掉自己拉起的引擎"))
-  test("找不到引擎:先说明安装包不带它、默认底座用不上它、要用得自备并放进 _engine 或填 engineExe", () => {
+  test("找不到引擎:先说明 v1.2.89 起安装包自带、重新运行安装器即可补上、默认底座不靠它;自备的那一份照样可以放进 _engine 或填 engineExe", () => {
     expect(ensure).toContain("找不到引擎程序 _engine\\\\opencode-cli.exe。常见原因:")
-    expect(ensure).toContain("①安装包不带 OpenCode 引擎(默认用随包的 ZCode 底座,不需要它)——想用这个引擎,请自备 Windows 版 opencode-cli.exe")
+    expect(ensure).toContain("①安装时没装上——v1.2.89 起安装包自带 OpenCode 引擎,重新运行一次 N.E.K.O.PluginWorkshop-Setup.exe 即可补上")
+    expect(ensure).toContain("(默认用随包的 ZCode 底座,没有它也能用)")
     expect(ensure).toContain("wb-studio.config.json 的 engineExe 里填它的路径")
+    expect(ensure, "Windows 分支不许再说「安装包不带引擎」").not.toContain("①安装包不带")
     expect(ensure).not.toContain("Windows:引擎随包")
+    // 起进程时文件不在的那一句(ENOENT)也是同一个口径
+    expect(ensure).toContain("引擎程序不存在 _engine\\\\opencode-cli.exe:v1.2.89 起安装包自带它,重新运行一次 N.E.K.O.PluginWorkshop-Setup.exe 即可补上")
   })
 })
 
@@ -520,21 +600,25 @@ emit(out)
     expect(r.floating).toContain("浮动地址 latest")
   }, 60_000)
 
-  pyTest("发布页地址与 install.cmd:码云在前 GitHub 在后;tag 不是 vX.Y.Z 就拒绝;填完不留占位符、能编成 ASCII", () => {
+  pyTest("发布页地址与 install.cmd:码云在前 GitHub 在后;tag 不是 vX.Y.Z 就拒绝;填完不留占位符、能编成 ASCII;随包三件的名字与两个 sha256 都填了进去", () => {
     const r = py(String.raw`
 out = {}
 urls = wr.release_urls("v1.2.86", NAME, mk.GH_REPO, mk.GITEE_REPO)
 out["urls"] = urls
 out["bad_tag"] = boom(wr.release_urls, "latest", NAME, "o/r", "o/r")
 source = {"name": NAME, "size": 64702501, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": urls}
-text = mk.install_cmd(source)
+extras = {"engine": "engine.tar.xz", "corpus": "corpus.tar.xz", "git": "MinGit-2.56.1.2-64-bit.zip",
+          "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32}
+text = mk.install_cmd(source, extras)
 out["ascii"] = text.encode("ascii").decode("ascii") == text
 out["left"] = "@@" in text
 lines = text.split("\n")
-out["fetch"] = [l for l in lines if l.startswith("call :fetch ")]
-out["sha_lines"] = [l for l in lines if "ab" * 32 in l]
-out["mb_line"] = [l for l in lines if "about " in l and " MB" in l]
-out["short"] = "neko-runtime-" + "ab" * 6 + ".zip" in text
+out["engine_line"] = [l for l in lines if "unpack_xz.py\" engine " in l]
+out["corpus_line"] = [l for l in lines if "unpack_xz.py\" corpus " in l]
+out["cd_lines"] = [l for l in lines if "cd" * 32 in l]
+out["ef_lines"] = [l for l in lines if "ef" * 32 in l]
+out["rt_line"] = [l for l in lines if "tar.exe" in l and NAME in l]
+out["download_code"] = [l for l in lines if l.startswith("call :fetch") or "certutil" in l]
 out["gitee_line"] = [l for l in lines if "gitee:" in l and l.startswith("echo")]
 out["github_line"] = [l for l in lines if "github:" in l and l.startswith("echo")]
 out["stop_line"] = [l for l in lines if l.startswith("powershell -NoProfile")]
@@ -550,14 +634,15 @@ emit(out)
     expect(r.bad_tag).toContain("必须是 vX.Y.Z")
     expect(r.ascii).toBe(true)
     expect(r.left, "占位符没填完").toBe(false)
-    expect(r.fetch).toEqual([
-      'call :fetch "' + r.urls[0] + '" && goto runtimes_got',
-      'call :fetch "' + r.urls[1] + '" && goto runtimes_got',
-    ])
-    expect(r.sha_lines.length).toBe(1)
-    expect(r.sha_lines[0]).toContain('/I /C:"' + "ab".repeat(32) + '"')
-    expect(r.mb_line.join("\n")).toContain("about 65 MB")
-    expect(r.short).toBe(true)
+    expect(r.engine_line).toEqual(['"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" engine "%~dp0engine.tar.xz" "%DST%" "' + "cd".repeat(32) + '"'])
+    expect(r.corpus_line).toEqual(['"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" corpus "%~dp0corpus.tar.xz" "%DST%"'])
+    expect(r.cd_lines.length, "引擎的 sha256 只出现在解包助手那一行的参数里").toBe(1)
+    expect(r.ef_lines.length, "git 的 sha256 出现两次:核对标记文件、写标记文件").toBe(2)
+    expect(r.ef_lines[0]).toBe('findstr /X /C:"' + "ef".repeat(32) + '" "%DST%\\_tools\\git\\.neko-bundled" >nul 2>&1')
+    expect(r.ef_lines[1]).toBe('> "%DST%\\_tools\\git\\.neko-bundled" echo ' + "ef".repeat(32))
+    expect(r.rt_line).toEqual(['"%SystemRoot%\\System32\\tar.exe" -xf "%~dp0' + NAME + '" -C "%DST%"'])
+    // v1.2.89 起不再联网下载:没有 :fetch、没有 certutil
+    expect(r.download_code).toEqual([])
     expect(r.gitee_line.length).toBe(1)
     expect(r.gitee_line[0]).toMatch(new RegExp("^echo\\s+gitee:\\s+" + escapeRe(r.urls[0]) + "$"))
     expect(r.github_line.length).toBe(1)
@@ -572,7 +657,7 @@ emit(out)
     expect(r.by_name).toEqual([])
   }, 60_000)
 
-  pyTest("打安装器前对运行时包的复核:名字、出厂检查、tag 与版本,任何一样不对都不许打", () => {
+  pyTest("打安装器前对运行时包的复核:名字、出厂检查、tag 与版本,任何一样不对都不许打;install.cmd 少了下载地址或随包件的哈希也不许出", () => {
     const r = py(String.raw`
 work = tempfile.mkdtemp(prefix="neko_winrt_t_")
 top = make_tree(work)
@@ -589,7 +674,10 @@ other = os.path.join(work, "other-name.zip")
 shutil.copyfile(zp, other)
 out["wrong_name"] = boom(mk.runtime_source, other, ok)
 out["fake_vs_real_registry"] = boom(mk.runtime_source, zp, ok)
-out["one_url"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a"]})
+full = {"engine": "engine.tar.xz", "corpus": "corpus.tar.xz", "git": "g.zip", "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32}
+out["one_url"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a"]}, full)
+out["no_extras"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a", "https://example.invalid/b"]})
+out["no_engine_sha"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://a.invalid/", "https://b.invalid/"]}, {k: v for k, v in full.items() if k != "engine_sha256"})
 emit(out)
 `)
     expect(r.dev_build).toContain("不是 vX.Y.Z 的版本标签")
@@ -599,6 +687,9 @@ emit(out)
     // 合成的假包对着真登记核不过(哈希对不上):这正是「来路不明的运行时包不许经安装器发出去」
     expect(r.fake_vs_real_registry).toContain("没过出厂检查")
     expect(r.one_url, "只给一个下载地址:说清楚缺什么,不许带着 IndexError 崩").toContain("至少两个下载地址")
+    // v1.2.89 起随包三件的名字与哈希也是 install.cmd 的一部分:没给、缺哈希,都说清楚是缺哪个,不许带着 AttributeError 崩
+    expect(r.no_extras).toContain("缺少 engine:")
+    expect(r.no_engine_sha).toContain("缺少 engine_sha256")
   }, 60_000)
 
   pyTest("_py 里的库文件清单:认得出项目才写,扩展模块与 CPython 本体不算", () => {
