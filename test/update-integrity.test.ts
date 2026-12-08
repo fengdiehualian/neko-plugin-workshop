@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
-import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, planUpdateTarget } from "../wb-agent-lib.mjs"
+import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, planUpdateTarget,
+  volumeSet, wholeOfVolumes, concatFiles, manifestMismatch, SETUP_EXE_NAME } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #6:自动更新必须校验包完整性,且不允许被环境变量指到远端「换包」
 const HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -238,5 +241,114 @@ describe("pickReleaseAsset:别的平台/架构的包一律不选(资产选择加
     expect(resolve).toContain("const single = pickReleaseAsset(assets)")
     // 「zip 优先」的老写法不许再在 studio 里留一份(留了就等于绕过了过滤);挑法只在 pickReleaseAsset 里
     expect(resolve).not.toContain("/payload|setup|workshop/i.test(a.name)")
+  })
+})
+
+// 码云单个附件有上限(100 MB),v1.2.89 起的安装包放不进去:v1.2.90 起码云上放 Setup.exe 的分卷(.part1、.part2 …),
+// 客户端下齐、按卷号拼回整包,再拿签名清单核对。卷名的写法与安装器插件认的是同一个(插件靠它从码云分卷首装)。
+describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
+  const NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+  const part = (no: number, size: number | null = null) => ({ name: NAME + ".part" + no, url: "u" + no, size })
+  const names = (vols: ReturnType<typeof volumeSet>) => (vols || []).map((a) => a.name)
+
+  test("卷号从 1 起连续才算一组:按卷号排好返回,接口给的顺序乱、卷号是两位数也排得对", () => {
+    expect(SETUP_EXE_NAME).toBe(NAME)
+    expect(names(volumeSet([part(3), part(1), part(2)], NAME))).toEqual([1, 2, 3].map((n) => NAME + ".part" + n))
+    // 按数值排,不是按字符串排(part10 排在 part9 后面);十二卷打乱了给
+    const twelve = Array.from({ length: 12 }, (_, i) => part(i + 1)).reverse()
+    expect(names(volumeSet(twelve, NAME))).toEqual(Array.from({ length: 12 }, (_, i) => NAME + ".part" + (i + 1)))
+    // 乱序给进来时,体积也跟着各自的卷走
+    expect(volumeSet([part(2, 20), part(1, 10)], NAME)?.map((a) => a.size)).toEqual([10, 20])
+  })
+
+  test("少一卷、跳号、不从 1 起、多出一卷、重名(part1 与 part01)、只有一卷:都认不出(null)", () => {
+    expect(volumeSet([part(1), part(3)], NAME)).toBeNull()
+    expect(volumeSet([part(2), part(3)], NAME)).toBeNull()
+    expect(volumeSet([part(1), part(2), part(4)], NAME)).toBeNull()
+    expect(volumeSet([part(0), part(1), part(2)], NAME)).toBeNull()
+    expect(volumeSet([{ name: NAME + ".part01" }, part(1), part(2)], NAME)).toBeNull()
+    expect(volumeSet([part(1), part(1)], NAME)).toBeNull()
+    expect(volumeSet([part(1)], NAME)).toBeNull()
+    expect(volumeSet([], NAME)).toBeNull()
+    expect(volumeSet(undefined, NAME)).toBeNull()
+    expect(volumeSet([part(1), part(2)], "")).toBeNull()
+  })
+
+  test("只认这个整包名的卷:整包自己、别的包的分卷、名字前面多东西的、卷号后面还有字的,都不算", () => {
+    const others = [
+      { name: NAME, url: "u" }, { name: "NEKO-runtimes-win-x64.zip.part1", url: "u" }, { name: "NEKO-runtimes-win-x64.zip.part2", url: "u" },
+      { name: "x" + NAME + ".part1", url: "u" }, { name: NAME + ".part1.bak", url: "u" }, { name: NAME + ".part1 ", url: "u" },
+      { name: NAME + ".Part2", url: "u" }, { name: NAME + ".part", url: "u" }, { name: undefined, url: "u" }, null,
+    ]
+    expect(volumeSet(others, NAME)).toBeNull()
+    // 混在一堆别的资产里也挑得出来
+    expect(names(volumeSet([{ name: NAME + "-Manifest-volumes.json" }, part(2), { name: NAME }, part(1)], NAME))).toEqual([NAME + ".part1", NAME + ".part2"])
+  })
+
+  test("wholeOfVolumes:各卷体积都有就合计;有一卷没报体积(码云 latest 的常态)合计就不可信,记 0", () => {
+    expect(wholeOfVolumes([part(1, 30), part(2, 20), part(3, 10)], NAME)).toEqual({ name: NAME, size: 60 })
+    expect(wholeOfVolumes([part(1, 30), part(2, null)], NAME)).toEqual({ name: NAME, size: 0 })
+    expect(wholeOfVolumes([part(1, 30), part(2, 0)], NAME).size).toBe(0)
+    expect(wholeOfVolumes([], NAME).size).toBe(0)
+    expect(wholeOfVolumes(undefined, NAME).size).toBe(0)
+  })
+
+  test("concatFiles:按顺序拼回去,字节与 SHA256 都等于原文件(空卷也在内)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neko_vols_"))
+    try {
+      const whole = Buffer.concat([Buffer.from("MZ"), Buffer.from({ length: 300000 }, (_, i) => (i * 7 + 3) % 256)])
+      const cuts = [0, 123456, 123456, 300002] // 第二卷是空的
+      const parts = []
+      for (let i = 0; i < 3; i++) {
+        const p = join(dir, "p" + i)
+        writeFileSync(p, whole.subarray(cuts[i], cuts[i + 1]))
+        parts.push(p)
+      }
+      const out = join(dir, "whole.bin")
+      await concatFiles(parts, out)
+      const got = readFileSync(out)
+      expect(got.equals(whole)).toBe(true)
+      expect(createHash("sha256").update(got).digest("hex")).toBe(createHash("sha256").update(whole).digest("hex"))
+      // 顺序反了拼出来的就不是原文件(所以进候选前必须按卷号排好)
+      const wrong = join(dir, "wrong.bin")
+      await concatFiles([parts[2], parts[1], parts[0]], wrong)
+      expect(readFileSync(wrong).equals(whole)).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test("manifestMismatch:没问题时给空串;没有结论可看也一样(调用方只在核不上时才问它)", () => {
+    expect(manifestMismatch({}, { ok: true })).toBe("")
+    expect(manifestMismatch({ whole: { name: NAME } }, { ok: true, code: "size" })).toBe("")
+    expect(manifestMismatch({ whole: { name: NAME } }, null)).toBe("")
+    expect(manifestMismatch({ whole: { name: NAME } }, { ok: false, fatal: true, code: "size" })).toBe("drop")
+  })
+
+  test("studio 侧接上了(源码断言,wb-studio.mjs 不能 import):认卷、找分卷清单、按整包核清单、对不上就不用这个通道、拼接", () => {
+    const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+    const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const between = (a: string, b: string) => src.slice(src.indexOf(a), src.indexOf(b))
+    const resolve = between("async function resolveReleaseSources", "async function manifestTrust")
+    expect(resolve.length).toBeGreaterThan(0)
+    expect(resolve).toContain("const single = pickReleaseAsset(assets)")
+    // 整包放得下用整包;放不下认 Setup.exe 的分卷;老写法(把 .partN 原样当候选、不核是不是连续的一组)不许再回来
+    expect(resolve).toContain("const vols = single ? null : volumeSet(all, SETUP_EXE_NAME)")
+    expect(resolve).toContain("const list = single ? [single] : vols || []")
+    expect(resolve).toContain("whole: wholeOfVolumes(list, SETUP_EXE_NAME)")
+    expect(resolve).toContain("a.name === UPDATE_TRUST.volumeManifestAsset")
+    expect(resolve).not.toMatch(/\.part\(\\d\+\)\/\)\[1\]/)
+    const trust = between("async function manifestTrust", "async function checkUpdate")
+    expect(trust).toContain("const whole = s.whole || (s.assets || [])[0] || {}")
+    expect(trust).toContain('if (manifestMismatch(s, r) === "drop") s.unusable = r.reason')
+    const check = between("async function checkUpdate", "function updateTotalBytes")
+    expect(check).toContain("const usable = list.filter((s) => !s.unusable)")
+    expect(check).toContain("const plan = planUpdateTarget(usable, trust)")
+    expect(check).toContain("updateState.sources = usable")
+    expect(check).not.toContain("只在 GitHub 发布")
+    const download = between("async function downloadFrom", "async function resumePendingUpdate")
+    expect(download).toContain("await concatFiles(parts, exe)")
+    expect(download).toContain("declared += await downloadOne(a.url, p, false)")
+    expect(src).not.toContain("mergeParts")
   })
 })

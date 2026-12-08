@@ -2,7 +2,7 @@
   "$comment": "「全放进安装包」的三件随包内容(engine.tar.xz、corpus.tar.xz、官方 MinGit zip)的来源与完整性登记,体例照 win_bundle.json / zcode_bundle.json。workbench/build_extras.py 出包前对着这里核:引擎压缩包(下载件)与包内文件(解包后的 opencode-cli.exe、许可全文)各核一次 size 与 sha256;MinGit 的官方 zip 核 size 与 sha256;语料压缩包逐条对着发版标签的 git 树核(每个文件的 git blob 哈希)。任何一项对不上、或缺登记,就拒绝出包。make-setup-iexpress.py 打安装器前用同一份口径再核一遍成品。两个 .tar.xz 在安装时由 workbench/unpack_xz.py 解(用的是运行时里的 Python),不用 Windows 自带的 tar.exe:它没有编 xz 支持,解不了(2026-12-08 在 Windows 10 22H2 上实测,bsdtar 3.8.4 只带 zlib)。",
   "platform": "win-x64",
   "decidedAt": "2026-12-08",
-  "why": "用户 2026-12-08 定:「把所有要用到的全部放进 exe」「码云先不管」。所以从 v1.2.89 起安装包不再靠新机器首装时联网下载运行时,并把 OpenCode 引擎、市场语料、便携版 git 一并带进去;安装包因此超过码云单个附件 100 MB 的上限(码云发布页放不下 Setup.exe)。沙箱用的 N.E.K.O 源码与 Python 依赖(合计 1 GB 以上,装好的 venv 换机器也不能用)仍然在第一次用时联网准备。",
+  "why": "用户 2026-12-08 定:「把所有要用到的全部放进 exe」「码云先不管」。所以从 v1.2.89 起安装包不再靠新机器首装时联网下载运行时,并把 OpenCode 引擎、市场语料、便携版 git 一并带进去;安装包因此超过码云单个附件 100 MB 的上限(码云发布页的单个附件放不下它;v1.2.90 起那边按分卷放,用户 2026-12-09 定「大小问题走分卷压缩」,切法在 release_tls.py)。沙箱用的 N.E.K.O 源码与 Python 依赖(合计 1 GB 以上,装好的 venv 换机器也不能用)仍然在第一次用时联网准备。",
   "items": {
     "engine": {
       "archive": "engine.tar.xz",

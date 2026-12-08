@@ -4,7 +4,7 @@
   "bundle": {
     "name": "NEKO-runtimes-win-x64.zip",
     "maxBytes": 100000000,
-    "why": "运行时为什么不进 Setup.exe:工坊要跑起来得有 bun(_bin)与 Python(_py、_site),连同载荷合计 100 MB 以上;码云发布页单个附件上限 100 MB,超了传不上去。而码云通道的应用内更新必须是单文件 Setup.exe——更新客户端核对的是已签名清单里的「资产名 + 整包字节数」,分卷(.partN)没有对应的清单字段,走不通。所以拆成两件:Setup.exe 照旧只装载荷(老用户更新时下载量不变),运行时另出一个 zip(100 MB 以内,两个发布页都放得下),由安装器在新机器上缺运行时时自己下载。zip 的 sha256 钉在 Setup.exe 里:应用内更新先验过 Setup.exe 的签名清单,再由它核 zip。",
+    "why": "运行时为什么不进 Setup.exe:工坊要跑起来得有 bun(_bin)与 Python(_py、_site),连同载荷合计 100 MB 以上;码云发布页单个附件上限 100 MB,超了传不上去。而码云通道的应用内更新必须是单文件 Setup.exe——更新客户端核对的是已签名清单里的「资产名 + 整包字节数」,分卷(.partN)没有对应的清单字段,走不通。所以拆成两件:Setup.exe 照旧只装载荷(老用户更新时下载量不变),运行时另出一个 zip(100 MB 以内,两个发布页都放得下),由安装器在新机器上缺运行时时自己下载。zip 的 sha256 钉在 Setup.exe 里:应用内更新先验过 Setup.exe 的签名清单,再由它核 zip。(后半句「码云通道必须是单文件」是 v1.2.87 时的限制:v1.2.90 起更新客户端会认码云上的分卷(.partN)、下齐拼回整包再按整包核清单,大安装包在码云上按分卷放,见 release_tls.py 的码云分卷一段。)",
     "nameRule": "这个名字不许改动后撞上更新客户端挑资产的正则:各版本客户端在两个发布页都是「先挑名字命中 payload|setup|workshop 的 zip,否则挑第一个 exe」,并且跳过名字命中 linux|darwin|macos|arm64|aarch64 的资产。NEKO-runtimes-win-x64.zip 两组都不命中,所以所有已发布的客户端都不会把它当成更新包;test/win-runtimes.test.ts 钉住这一条。"
   },
   "license": "bun: MIT(见 bun 仓库 LICENSE);CPython: PSF License 2.0(python-build-standalone 的构建,以随包 LICENSE.txt 为准);_site 各包的许可见各自 dist-info",

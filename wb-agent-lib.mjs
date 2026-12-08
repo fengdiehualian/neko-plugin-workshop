@@ -1358,6 +1358,69 @@ export function pickReleaseAsset(assets) {
   return zip || mine.find((a) => /\.exe$/i.test(a.name))
 }
 
+// ---------- 码云分卷(v1.2.90 起;纯逻辑,便于单测;调用方 wb-studio.mjs resolveReleaseSources / manifestTrust / downloadFrom) ----------
+// 码云单个附件有上限(100 MB),v1.2.89 起的安装包放不进去。发布端把 Setup.exe 按字节顺序切成几卷上传,名字是
+// 「整包名.part1」「.part2」…(安装器插件认的也是这个写法);客户端按卷号下齐、原样拼回整包,再拿签名清单里的
+// SHA256 核对拼出来的整包 —— 清单记的始终是整包的资产名与字节数,分卷没有自己的清单字段。
+export const SETUP_EXE_NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+
+/** 从一个 release 的资产里认出「整包 name 的分卷」,按卷号排好返回;认不出返回 null。
+ *  卷号必须从 1 起、连续、不重复:少一卷、跳号、重名都算认不出(拿一组建得不对的卷去拼,只会拼出一个过不了校验的整包)。 */
+export function volumeSet(assets, name) {
+  const whole = String(name || "")
+  if (!whole) return null
+  const re = new RegExp("^" + whole.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\.part(\\d+)$")
+  const found = []
+  for (const a of Array.isArray(assets) ? assets : []) {
+    const m = String((a && a.name) || "").match(re)
+    if (m) found.push({ a, no: Number(m[1]) })
+  }
+  // 只有一卷不叫分卷:装得下的时候发布端放的就是整包,不叫 .partN
+  if (found.length < 2) return null
+  found.sort((x, y) => x.no - y.no)
+  if (found.some((x, i) => x.no !== i + 1)) return null
+  return found.map((x) => x.a)
+}
+
+/** 分卷源核清单用的「整包」:名字是整包名,体积是各卷之和。只要有一卷接口没报体积(码云 latest 接口的常态),合计就不可信,
+ *  记 0 —— verifyUpdateManifest 对 0 不核体积,完整性靠拼出来的整包过 SHA256。 */
+export function wholeOfVolumes(vols, name) {
+  const sizes = (Array.isArray(vols) ? vols : []).map((a) => Number(a && a.size) || 0)
+  return { name: String(name || ""), size: sizes.length && sizes.every((s) => s > 0) ? sizes.reduce((x, y) => x + y, 0) : 0 }
+}
+
+/** 把几卷按顺序拼成一个文件(分卷只是按字节顺序切开的,原样接回去就是整包)。 */
+export async function concatFiles(parts, dest) {
+  const fs = require("node:fs")
+  const out = fs.createWriteStream(dest)
+  try {
+    for (const p of parts) {
+      await new Promise((res, rej) => {
+        const rs = fs.createReadStream(p)
+        rs.on("error", rej)
+        rs.on("end", res)
+        rs.pipe(out, { end: false })
+      })
+    }
+  } finally {
+    await new Promise((r) => out.end(r))
+  }
+}
+
+/**
+ * 渠道带着签名清单却核不上时,这个渠道该怎么处理(调用方 wb-studio.mjs manifestTrust)。返回:
+ *   ""      没有问题;
+ *   "drop"  只是「这组分卷的体积与清单对不上」(残卷、多卷、传重了):清单本身没问题,是这组卷不能用,
+ *           这一趟不用这个渠道即可 —— 不能因此把 GitHub 那边也拒掉;
+ *   "fatal" 清单本身不可信(签名、算法、版本、资产名有问题),必须整体拒装,不退化成「靠双渠道互证」放行(issue #3)。
+ * 只有分卷源(带 whole)才有 drop:单文件源的体积对不上,说明渠道声明要下的不是清单签的那一份,照旧硬拒。
+ */
+export function manifestMismatch(source, r) {
+  if (!r || r.ok) return ""
+  if (source && source.whole && r.code === "size") return "drop"
+  return "fatal"
+}
+
 // 校验判定:缺校验值一律不许装(宁让人手动安装,也不静默跳过校验)。
 // wantSha(issue #7):上层已经决定了「这次以什么为准」(签名清单 > 资产 digest > 正文声明),
 // 这里必须用那个值比对;自己再算一遍 expectedSha256(src) 会把清单依据丢掉,
@@ -1388,6 +1451,11 @@ export const UPDATE_TRUST = {
   // SPKI DER 的 base64;换钥匙时同步改这里并跑 test/update-integrity.test.ts
   pubkey: "MCowBQYDK2VwAyEAkNXfon/rHVzO59Ldq8O2ZH67W+bVu1/OeN2yVZpszzE=",
   manifestAsset: "N.E.K.O.PluginWorkshop-Manifest.json",
+  // 码云发行版上带着分卷时,签名清单改用这个名字(内容与标准名的那份一字不差)。
+  // 因为 v1.2.89 及以前的客户端会把 .partN 当候选,拿第一卷去核标准名的清单,核不上就判「清单不可信」——
+  // 那是连 GitHub 通道一起拒掉的硬失败。老客户端不认这个新名字,有分卷的发行版上就不会出这件事;
+  // 所以同一个码云发行版上,分卷与标准名的清单不能并存(发布脚本按这个规矩放,发布后核对脚本会查)
+  volumeManifestAsset: "N.E.K.O.PluginWorkshop-Manifest-volumes.json",
 }
 
 // 版本号比较:三段子数字,缺位补 0;与 studio 侧共用这一份实现(以前两处各写一遍会漂)
@@ -1414,7 +1482,8 @@ export function cmpVersion(a, b) {
  *   不能退化成「没有清单」再靠双渠道互证放行(issue #3 指出的正是这条降级路径)。
  */
 export function verifyUpdateManifest(doc, expect, pubkeyB64) {
-  const bad = (reason, fatal) => ({ ok: false, fatal: !!fatal, manifest: null, reason })
+  // code 只给调用方要区分的那一种失败(体积对不上,见 manifestMismatch);其余失败都是「清单本身不可信」,不用区分
+  const bad = (reason, fatal, code = "") => ({ ok: false, fatal: !!fatal, manifest: null, reason, code })
   if (!doc || typeof doc !== "object") return bad("清单不是一个对象", true)
   if (doc.alg !== UPDATE_TRUST.alg) return bad("签名算法不认识:" + doc.alg, true)
   if (!doc.payload || !doc.sig) return bad("清单缺 payload 或 sig", true)
@@ -1452,7 +1521,7 @@ export function verifyUpdateManifest(doc, expect, pubkeyB64) {
     return bad("清单里的资产名(" + m.asset + ")与本次要下载的资产(" + e.asset + ")对不上", true)
   }
   if (e.size && Number(m.size) !== Number(e.size)) {
-    return bad("清单体积(" + m.size + ")与渠道声明(" + e.size + ")对不上", true)
+    return bad("清单体积(" + m.size + ")与渠道声明(" + e.size + ")对不上", true, "size")
   }
   return { ok: true, fatal: false, manifest: { ...m, sha256: sha }, reason: "" }
 }

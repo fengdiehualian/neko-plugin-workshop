@@ -2,8 +2,10 @@
 
 用途是拿「闭环证据」,而不是相信脚本自己打印的成功:GitHub 抖动时常见 release 建了但资产没传,
 或码云附件名被改成带后缀(安装器插件按精确名回退,名字错就等于没有)。
-v1.2.89 起安装包超过码云单个附件的上限(100 MB),码云那一端按设计没有安装包:本地安装包超过这个上限时,
-码云缺它不算不一致(只记一行说明),清单和正文照核;其余情况缺安装包照旧报失败。
+v1.2.90 起安装包超过码云单个附件的上限(100 MB)时,码云那一端放的是分卷(.part1、.part2 …):这里核三件事 ——
+卷名与卷数和切法(release_tls.volume_plan)对得上;每卷下回来就是本地 exe 的对应一段,拼起来正好是整包;
+带分卷的发行版上只有「分卷清单」、没有标准名的清单(老客户端拿第一卷去核标准名的清单会整体拒装)。
+装得下的安装包照旧核码云上的整包。
 
 签名清单(issue #27)也在这里核:它是自更新的信任根,以前却不在核对范围里。两端各查四件事:
   ① 找得到 —— 资产/附件里得有一个叫 N.E.K.O.PluginWorkshop-Manifest.json 的(客户端按这个精确名找,不叫 Manifest.json);
@@ -33,15 +35,14 @@ GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
 NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 # 签名清单的资产名:与客户端 wb-agent-lib.mjs 的 UPDATE_TRUST.manifestAsset、publish_release.py 的上传名是同一个
 MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
-# 码云单个附件的上限,与 publish_release.py 是同一个数:v1.2.89 起安装包超过它,publish_release.py 就不往码云传,
-# 那一端没有安装包是设计如此(只在 GitHub),这里不算不一致;清单与正文照核
-GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
 # 验签公钥文件:留空 = 客户端内置公钥(正式核对唯一该用的)。只有单测拿临时钥匙签清单时才替换它。
 PUB_FILE = ""
 # issue #11:这里以前用 ssl._create_unverified_context(),而请求带着 token。
-# 现在与 publish_release.py 同一个口径:默认照常校验证书,要降级必须显式设环境变量并打印警告。
+# 现在与 publish_release.py 保持同一个口径:默认照常校验证书,要降级必须显式设环境变量并打印警告。
 sys.path.insert(0, os.path.join(ROOT, "workbench"))
 from release_tls import cred as _cred, make_context, manifest_claims, verify_manifest  # noqa: E402
+# 码云分卷(v1.2.90 起):切法、卷名、上限都只在 release_tls 定义一份 —— publish_release.py 照它切,这里照它核
+from release_tls import volume_plan, volume_name, volume_no, VOLUMES_MANIFEST_NAME  # noqa: E402
 
 CTX = make_context()
 # urllib 在 Windows 上除环境变量外还会读注册表里的系统代理(加速器/已死掉的本地代理都会留在那里),
@@ -77,11 +78,11 @@ def hash_url(url, headers=None):
     return h.hexdigest().upper(), n, ""
 
 
-def fetch_bytes(url, limit=1 << 20):
-    """把一份小文件(签名清单)整个下回来,返回 (字节, 错误说明)。
+def fetch_bytes(url, limit=1 << 20, what="一份清单"):
+    """把一份小文件(签名清单、安装包的一卷)整个下回来,返回 (字节, 错误说明)。
 
     与 hash_url 同一套口径(不走代理、照常校验证书),区别只是要正文而不是哈希。
-    超过 limit 就当不对劲:清单只有几百字节,下回来 1MB 说明这个地址给的不是清单。"""
+    超过 limit 就当不对劲:调用方给的上限就是「这份文件最多该有多大」(清单只有几百字节,下回来 1MB 说明这个地址给的不是清单)。"""
     if not url:
         return b"", "接口没给下载地址"
     req = urllib.request.Request(url, headers={"user-agent": "neko"})
@@ -91,7 +92,7 @@ def fetch_bytes(url, limit=1 << 20):
     except Exception as e:
         return b"", "下载失败:%s" % str(e)[:140]
     if len(blob) > limit:
-        return b"", "下回来超过 %d 字节,不像一份清单" % limit
+        return b"", "下回来超过 %s 字节,不是%s" % (format(limit, ","), what)
     if not blob:
         return b"", "下载到的内容是空的"
     return blob, ""
@@ -156,23 +157,29 @@ def agree(tag, want, items, show, none):
                 "  ".join("%s %s %s" % (src, "≠" if src in bad else "=", show(got)) for src, got in items))
 
 
-def check_manifest(label, rows, ev, expect, local_size, local_sha):
+def check_manifest(label, rows, ev, expect, local_size, local_sha, name=MANIFEST_NAME, forbidden=()):
     """一端的签名清单闭环(issue #27),返回不过的条数;每一条不过都单独占一行。
 
     rows 是这一端全部资产/附件条目;ev 是核对 exe 时攒下的证据 {"sha": [(出处, SHA256)], "size": [(出处, 字节数)]}。
-    查的顺序就是客户端认它的顺序:找得到 → 下得回来 → 验得过(客户端内置公钥)→ 说的就是这份 exe。"""
+    查的顺序就是客户端认它的顺序:找得到 → 下得回来 → 验得过(客户端内置公钥)→ 说的就是这份 exe。
+    name 是客户端在这一端找清单用的精确名(码云带分卷的发行版上是「分卷清单」那个名字);
+    forbidden 是这一端不许出现的清单名(码云带分卷时不许有标准名的那份:老客户端会因此整体拒装)。"""
     names = [x.get("name") for x in rows]
-    found = [x for x in rows if x.get("name") == MANIFEST_NAME]
+    fails = 0
+    clash = sorted({str(n) for n in names if n in forbidden})
+    if clash:
+        fails += line("清单与分卷并存", False, "码云发行版上有分卷,却还放着 %s:v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装,删掉它" % clash)
+    found = [x for x in rows if x.get("name") == name]
     if len(found) != 1:
         # 名字相近但不是精确名的(比如手滑传成了 Manifest.json)顺带点出来:客户端只认精确名,差一个字符就等于没有
-        alike = [n for n in names if n and n != MANIFEST_NAME and "manifest" in str(n).lower()]
-        return line("清单精确名", False, "命中 %d 个 / 全部名 %s(客户端按 %s 这个精确名找)%s"
-                    % (len(found), names[:4] or "无", MANIFEST_NAME,
-                       ";有名字相近但不是精确名的 %s" % alike if alike else ""))
+        alike = [n for n in names if n and n != name and "manifest" in str(n).lower()]
+        return fails + line("清单精确名", False, "命中 %d 个 / 全部名 %s(客户端按 %s 这个精确名找)%s"
+                            % (len(found), names[:4] or "无", name,
+                               ";有名字相近但不是精确名的 %s" % alike if alike else ""))
     # 下载地址与客户端同一个取法:码云的附件条目偶尔只给 url(客户端 resolveReleaseSources 也是 browser_download_url 退到 url)
     blob, err = fetch_bytes(found[0].get("browser_download_url") or found[0].get("url") or "")
     if err:
-        return line("清单下载", False, "%s:%s" % (MANIFEST_NAME, err))
+        return fails + line("清单下载", False, "%s:%s" % (name, err))
     fd, mpath = tempfile.mkstemp(prefix="neko_manifest_", suffix=".json")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -184,12 +191,13 @@ def check_manifest(label, rows, ev, expect, local_size, local_sha):
         except OSError:
             pass
     if not ok:
-        return line("清单验签", False, said)
+        return fails + line("清单验签", False, said)
     try:
         m = manifest_claims(blob)
     except Exception as e:
-        return line("清单内容", False, "清单正文解不出来:%s" % str(e)[:100])
-    fails = line("清单验签", True, "%s验得过" % (("指定公钥 " + PUB_FILE + " ") if PUB_FILE else "客户端内置公钥"))
+        return fails + line("清单内容", False, "清单正文解不出来:%s" % str(e)[:100])
+    # 用 += 接着前面的条数:上面「清单与分卷并存」记下的失败不能在这里被盖掉
+    fails += line("清单验签", True, "%s验得过" % (("指定公钥 " + PUB_FILE + " ") if PUB_FILE else "客户端内置公钥"))
     fails += line("清单资产名", str(m.get("asset") or "") == NAME,
                   "清单写的是 %s(客户端只认 %s)" % (m.get("asset") or "(空)", NAME))
     fails += line("清单版本", no_v(m.get("version")) == no_v(expect),
@@ -203,6 +211,53 @@ def check_manifest(label, rows, ev, expect, local_size, local_sha):
     items = list(ev["size"]) + ([("本地 exe", local_size)] if local_size else [])
     fails += agree("清单体积", m.get("size"), items, show_size, "这一端的 exe 没下回、接口没报体积、本地也没有 exe 可比")
     return fails
+
+
+def check_volumes(rows, plan, blob, no_asset, ev):
+    """码云上的安装包是分卷时(v1.2.90 起)核这一组分卷,返回不过的条数。
+
+    rows 是码云这一端全部附件;plan 是 release_tls.volume_plan(按本地 exe 的字节数切出来的卷表),blob 是本地 exe 的字节。
+    三件事:卷名与卷数和切法对得上;接口报了各卷字节数就逐卷比;每卷下回来就是本地 exe 的对应一段 —— 拼起来正好是整包,
+    拼回来那份整包的 SHA256 / 字节数写进 ev,留给清单那两条用。"""
+    want = [volume_name(NAME, no) for no, _off, _ln in plan]
+    got = sorted((x for x in rows if volume_no(x.get("name"), NAME)), key=lambda x: volume_no(x.get("name"), NAME))
+    names = [x.get("name") for x in got]
+    span = lambda ns: "%d 卷(.part1–.part%d)" % (len(ns), len(ns)) if ns else "0 卷"
+    if names != want:
+        return line("分卷齐全", False, "码云上 %s %s,应为 %s %s" % (span(names), names, span(want), want))
+    fails = line("分卷齐全", True, "%s %s,与切法一致" % (span(names), names))
+    sizes = [x.get("size") for x in got]
+    if all(isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in sizes):
+        ev["size"].append(("接口分卷合计", sum(sizes)))
+        fails += line("分卷体积", sizes == [ln for _no, _off, ln in plan], "接口报的各卷字节数 %s" % sizes)
+    else:
+        print("  · 分卷体积          接口没报各卷字节数,以下回实测为准")
+    if no_asset:
+        print("  · 分卷本体          --no-asset:没有下回核对")
+        return fails
+    merged = hashlib.sha256()
+    n = 0
+    bad = []
+    for x, (_no, off, ln) in zip(got, plan):
+        piece, err = fetch_bytes(x.get("browser_download_url") or x.get("url") or "", ln, "安装包的一卷")
+        mine = blob[off:off + ln]
+        if err:
+            bad.append("%s:%s" % (x.get("name"), err))
+        elif len(piece) != ln:
+            bad.append("%s 下回 %s 字节,应为 %s 字节" % (x.get("name"), format(len(piece), ","), format(ln, ",")))
+        elif piece != mine:
+            bad.append("%s 与本地 exe 的第 %s–%s 字节不一致(下回 SHA256 %s…,本地 %s…)" % (
+                x.get("name"), format(off, ","), format(off + ln - 1, ","),
+                hashlib.sha256(piece).hexdigest()[:16].upper(), hashlib.sha256(mine).hexdigest()[:16].upper()))
+        else:
+            merged.update(piece)
+            n += ln
+    if bad:
+        return fails + line("分卷本体", False, "; ".join(bad)[:230])
+    ev["sha"].insert(0, ("分卷下回实算", merged.hexdigest().upper()))
+    ev["size"].insert(0, ("分卷下回合计", n))
+    return fails + line("分卷本体", True, "%d 卷逐卷下回,与本地 exe 的对应段落逐字节一致;拼回 %s 字节 %s…" % (
+        len(got), format(n, ","), merged.hexdigest()[:16].upper()))
 
 
 def main():
@@ -286,20 +341,27 @@ def main():
         rows = [x for x in (att_list or []) if isinstance(x, dict)]
         atts = [x.get("name") for x in rows]
         exact = [x for x in rows if x.get("name") == NAME]
-        if len(exact) == 1:
+        # v1.2.90 起:安装包超过分卷上限时码云上放的是分卷(.part1、.part2 …),不是整包。本地没有 exe 时(local_size 为 0)
+        # 切不出卷表,就按码云上有没有分卷来看
+        plan = volume_plan(local_size) if local_size else []
+        vols = [x for x in rows if volume_no(x.get("name"), NAME)]
+        ev = {"sha": [], "size": []}
+        if vols or plan:
+            if exact:
+                fails += line("附件精确名", False, "码云上整包 %s 与分卷并存,只能留一样(客户端优先用整包)" % NAME)
+            if not local_size:
+                fails += line("分卷本体", False, "本地没有 exe 可比(用 --exe 指到本地安装包)")
+            else:
+                with open(a.exe, "rb") as f:
+                    fails += check_volumes(rows, plan, f.read(), a.no_asset, ev)
+        elif len(exact) == 1:
             fails += line("附件精确名", True, "附件 %s" % (atts[:5] or "无"))
-        elif local_size > GITEE_ATTACHMENT_MAX:
-            # v1.2.89 起安装包超过码云单个附件的上限:publish_release.py 不往码云传,码云没有它是设计如此,不算失败;
-            # 安装包本身的字节级证据看 GitHub 那一侧和发布后的下载回核对。本地没有 exe(local_size 为 0)时仍按缺失报
-            print("  · 附件精确名      安装包 %s 字节,超过码云单个附件上限(%d MB),按设计只在 GitHub;码云附件 %s" % (
-                format(local_size, ","), GITEE_ATTACHMENT_MAX // (1024 * 1024), atts[:5] or "无"))
         else:
             fails += line("附件精确名", False, "附件 %s" % (atts[:5] or "无"))
         # issue #27:附件列表非空但没有同名 exe 时(比如只有清单传上去了),以前这里直接取 [0] 抛 IndexError,
         # 「附件精确名」那条失败之后脚本就崩了,后面什么都看不到。找不到就按缺失处理:失败上面已经记了,这里跳过下回与比对。
         one = next(iter(exact), None)
-        ev = {"sha": [], "size": []}
-        if one is not None:
+        if one is not None and not vols:
             ev["sha"], ev["size"] = api_evidence(one)
             if not a.no_asset:
                 gh_sha, gh_n, herr = hash_url(one.get("browser_download_url") or "")
@@ -311,7 +373,10 @@ def main():
                                   "下回 %s 字节 %s…" % (format(gh_n, ","), gh_sha[:16]))
                     ev["sha"].insert(0, ("下回实算", gh_sha))
                     ev["size"].insert(0, ("下回字节数", gh_n))
-        fails += check_manifest("Gitee", rows, ev, expect, local_size, local_sha)
+        # 带分卷的发行版:客户端找的是「分卷清单」那个名字;标准名的清单不许在(老客户端会整体拒装)
+        fails += check_manifest("Gitee", rows, ev, expect, local_size, local_sha,
+                                name=VOLUMES_MANIFEST_NAME if vols else MANIFEST_NAME,
+                                forbidden=(MANIFEST_NAME,) if vols else ())
         body = j.get("body") or ""
         m = re.search(r"SHA256:`([0-9a-fA-F]{64})`", body)
         if local_sha:

@@ -16,10 +16,13 @@
 
 发布后的签名清单核对(issue #27)也放在这里共用:manifest_claims() 取清单里被签的声明,
 verify_manifest() 用客户端内置公钥验签 —— publish_release.py 上传前、check_release_state.py 回读后各调一次。
+码云分卷的切法(v1.2.90 起)也只在这里定义一份:publish_release.py 照它切、check_release_state.py 照它核,
+两处各写一遍的话,「第几卷该多长」迟早对不上。
 """
 import base64
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -221,3 +224,39 @@ def verify_manifest(mpath, repo_dir, pub_file=""):
 def curl_no_revoke():
     """排查用的 curl 参数(与 git 同口径:吊销脱机不该变成整段不校验)"""
     return ["--ssl-no-revoke"] if os.name == "nt" else []
+
+
+# ---------- 码云分卷(v1.2.90 起) ----------
+# 码云单个附件有上限(100 MB;2026-12-06 实测 HTTP 400「文件大小已超出限制:100 MB」),v1.2.89 起的安装包放不进去。
+# publish_release.py 把 Setup.exe 按字节顺序切成几卷传上去,名字是「整包名.part1」「.part2」…(安装器插件认的就是这个写法);
+# 客户端(wb-agent-lib.mjs volumeSet)下齐后原样拼回整包,再拿签名清单里的 SHA256 核对拼出来的整包。
+# 每卷不超过 VOLUME_MAX:码云说的「100 MB」没写明是 100×1024² 还是 100×10⁶ 字节,95 MiB 在两种算法下都留了余量。
+VOLUME_MAX = 95 * 1024 * 1024
+# 码云那个上限本身,只用于说法与判定(「安装包超过码云上限」);实际上传按 VOLUME_MAX 分卷
+GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
+# 码云发行版上带着分卷时,签名清单改用这个名字(内容与标准名的那份一字不差,名字与客户端 UPDATE_TRUST.volumeManifestAsset 是同一个)。
+# v1.2.89 及以前的客户端会把 .partN 当候选,拿第一卷去核标准名的清单,核不上就判「清单不可信」—— 连 GitHub 通道一起拒掉;
+# 老客户端不认这个新名字,有分卷的发行版上就不会出这件事。所以同一个码云发行版上分卷与标准名的清单不能并存。
+VOLUMES_MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest-volumes.json"
+
+
+def volume_plan(total, vmax=None):
+    """把 total 字节切成几卷,返回 [(卷号, 起始字节, 字节数)];装得下(不超过 vmax)时返回 []。
+    卷数取 ⌈整包 / 卷上限⌉,再按这个卷数均分:只有最后一卷短一点(不会出现一卷顶着上限、其余全是零头)。"""
+    vmax = VOLUME_MAX if vmax is None else vmax
+    if total <= vmax:
+        return []
+    n = -(-total // vmax)
+    per = -(-total // n)
+    return [(i + 1, off, min(per, total - off)) for i, off in enumerate(range(0, total, per))]
+
+
+def volume_name(name, no):
+    """第 no 卷的文件名:整包名.partN(客户端与安装器插件认的都是这个写法,不带前导零)"""
+    return "%s.part%d" % (name, no)
+
+
+def volume_no(name, base):
+    """name 是 base 的第几卷(从 1 起);不是它的卷返回 0。"""
+    m = re.fullmatch(re.escape(base) + r"\.part(\d+)", str(name or ""))
+    return int(m.group(1)) if m else 0

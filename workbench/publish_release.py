@@ -6,7 +6,9 @@ r"""通用发布脚本:推 tag → GitHub Release+资产 → Gitee 发行版+附
 名字不对直接退出码 2,不推 tag、不建发行版。
 签名清单签完后、上传前会核两件事(任何一件不过就不传清单、退出码非 0):清单里的 sha256 / 体积 / 资产名就是手里这份 exe 的;
 清单能用客户端内置公钥验签(发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签)。
-码云单个附件上限 100 MB:v1.2.89 起安装包超过它,码云那一端只建发行版、传清单,安装包只在 GitHub(见 do_gitee)。
+码云单个附件上限 100 MB:安装包装得下就整包传;装不下(v1.2.89 起是这样)就按字节顺序切成几卷传(.part1、.part2 …),
+客户端下齐后拼回整包、拿签名清单核对(切法在 release_tls.volume_plan)。带分卷的码云发行版上,签名清单换一个文件名放
+(N.E.K.O.PluginWorkshop-Manifest-volumes.json):老客户端拿第一卷去核标准名的清单会整体拒装(见 do_gitee / do_manifest)。
 """
 import argparse
 import hashlib
@@ -25,8 +27,6 @@ GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
 # 仓库根由脚本位置推导,别写死本机绝对路径(issue #6:换台机器就跑不了,而且日志里泄露本机目录)
 REPO_DIR = os.environ.get("NEKO_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
-# 码云单个附件的上限:安装包超过它就不往码云传(那一端只有发行版、签名清单和单独发布的运行时包)
-GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
 # 安装包上传 GitHub 的超时(秒)。Python 把它当成整次发送的总预算,不是「多久没动静」:v1.2.89 起安装包从 40 MB 变成
 # 230 MB 上下,按 2026-12-06 实测的节点速度(不到 150 KB/s)要传二三十分钟,原来一律 900 秒会在半路报 write operation timed out
 EXE_UPLOAD_TIMEOUT = 7200
@@ -43,10 +43,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from release_tls import cred as _cred, git_nocred, make_context, resolve_git, resolve_node  # noqa: E402
 from release_tls import run_git as git_tls_run  # noqa: E402
 from release_tls import manifest_claims, verify_manifest  # noqa: E402
+# 码云分卷(v1.2.90 起):切法、卷名、上限都只在 release_tls 定义一份 —— 这里照它切,check_release_state.py 照它核
+from release_tls import (volume_plan, volume_name, volume_no,  # noqa: E402
+                         GITEE_ATTACHMENT_MAX, VOLUME_MAX, VOLUMES_MANIFEST_NAME)
 
 _opener_ctx = make_context()
 op = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_opener_ctx))
+
+
+def multipart(tok, filename, blob, ctype="application/octet-stream"):
+    """码云传附件用的 multipart 正文,返回 (字节, content-type)。token 只出现在正文里,不进 URL(issue #11)。"""
+    b = "----neko" + uuid.uuid4().hex
+    parts = [f"--{b}\r\nContent-Disposition: form-data; name=\"access_token\"\r\n\r\n{tok}\r\n".encode(),
+             f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n".encode(),
+             blob, f"\r\n--{b}--\r\n".encode()]
+    return b"".join(parts), f"multipart/form-data; boundary={b}"
 
 
 def last_line(text):
@@ -302,24 +314,34 @@ def main():
                 return "建发行版失败 HTTP %s %s" % (code, str(rel)[:160])
             gid = rel["id"]
         code, att = gitee(f"releases/{gid}/attach_files")
-        # 码云单个附件上限 100 MB(2026-12-06 实测:HTTP 400「文件大小已超出限制:100 MB」)。v1.2.89 起 Setup.exe 里装着
-        # 运行时、OpenCode 引擎、市场语料和便携版 git,超过了这个上限:码云这一端只建发行版、传签名清单,不传安装包
-        # (传了也只会被拒,白传一遍)。安装包只在 GitHub;码云的发布页照旧单独放运行时包。以前的版本(40 MB)照旧两端都传。
-        if len(blob) > GITEE_ATTACHMENT_MAX:
-            print("  Gitee 附件:安装包 %s 字节,超过码云单个附件上限(%d MB),不上传;安装包只在 GitHub" % (
-                format(len(blob), ","), GITEE_ATTACHMENT_MAX // (1024 * 1024)))
+        have = [x for x in (att if isinstance(att, list) else []) if isinstance(x, dict)]
+        # 码云单个附件上限 100 MB(2026-12-06 实测:HTTP 400「文件大小已超出限制:100 MB」)。
+        # 装得下(每卷上限 release_tls.VOLUME_MAX 以内)就传整包;v1.2.89 起的安装包装不下,按字节顺序切成几卷传(.part1、.part2 …),
+        # 切法只有 release_tls.volume_plan 一处。客户端下齐后拼回整包,再拿签名清单里的 SHA256 核对拼出来的整包;
+        # 整包传了也只会被码云拒掉,所以不白传那一遍。
+        plan = volume_plan(len(blob))
+        if plan:
+            # 先把这个整包名下的旧卷清掉(重跑时上一次留下的):多一卷、少一卷,客户端都拼不出清单签的那份整包
+            for x in have:
+                if volume_no(x.get("name"), NAME):
+                    gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
+            print("  Gitee 附件:安装包 %s 字节,超过码云单个附件上限(%d MB),分 %d 卷上传(每卷不超过 %d MB)" % (
+                format(len(blob), ","), GITEE_ATTACHMENT_MAX // (1024 * 1024), len(plan), VOLUME_MAX // (1024 * 1024)))
+            for no, off, ln in plan:
+                vname = volume_name(NAME, no)
+                body, ctype = multipart(tok, vname, blob[off:off + ln])
+                c, res = gitee(f"releases/{gid}/attach_files", raw=body, method="POST", ctype=ctype)
+                print("  Gitee 上传 %s(%s 字节):" % (vname, format(ln, ",")), c)
+                if c not in (200, 201):
+                    return "分卷 %s 上传失败 HTTP %s %s" % (vname, c, str(res)[:160])
             return ""
-        if any(x.get("name") == NAME for x in (att if isinstance(att, list) else [])):
+        if any(x.get("name") == NAME for x in have):
             print("  Gitee 附件已存在(先删后传)")
-            for x in att:
+            for x in have:
                 if x.get("name") == NAME:
                     gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
-        b = "----neko" + uuid.uuid4().hex
-        parts = [f"--{b}\r\nContent-Disposition: form-data; name=\"access_token\"\r\n\r\n{tok}\r\n".encode(),
-                 f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{NAME}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode(),
-                 blob, f"\r\n--{b}--\r\n".encode()]
-        c, res = gitee(f"releases/{gid}/attach_files", raw=b"".join(parts), method="POST",
-                      ctype=f"multipart/form-data; boundary={b}")
+        body, ctype = multipart(tok, NAME, blob)
+        c, res = gitee(f"releases/{gid}/attach_files", raw=body, method="POST", ctype=ctype)
         print("  Gitee 上传:", c, str(res)[:90])
         if c not in (200, 201):
             return "附件上传失败 HTTP %s %s" % (c, str(res)[:160])
@@ -380,7 +402,10 @@ def main():
             print("  GitHub 清单上传:", c)
             if c not in (200, 201):
                 errs.append("GitHub 清单上传 HTTP %s %s" % (c, str(res)[:120]))
-        # 码云:作为附件
+        # 码云:作为附件。发行版上是分卷时改用「分卷清单」的名字:老客户端(v1.2.89 及以前)会把 .partN 当候选,
+        # 拿第一卷去核标准名的清单,核不上就整体拒装 —— 所以带分卷的发行版上不能留标准名的清单
+        # (两份内容一字不差,只是文件名不同;为什么见 release_tls.VOLUMES_MANIFEST_NAME)
+        gname = VOLUMES_MANIFEST_NAME if volume_plan(len(blob)) else MANIFEST_NAME
         code, rel = gitee(f"releases/tags/{tag}")
         gid = (rel or {}).get("id") if isinstance(rel, dict) else None
         if not gid:
@@ -388,14 +413,11 @@ def main():
         else:
             code, att = gitee(f"releases/{gid}/attach_files")
             for x in (att if isinstance(att, list) else []):
-                if x.get("name") == MANIFEST_NAME:
+                if x.get("name") in (MANIFEST_NAME, VOLUMES_MANIFEST_NAME):
                     gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
-            b = "----neko" + uuid.uuid4().hex
-            parts = [f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{MANIFEST_NAME}\"\r\nContent-Type: application/json\r\n\r\n".encode(),
-                     mblob, f"\r\n--{b}--\r\n".encode()]
-            c, res = gitee(f"releases/{gid}/attach_files", raw=b"".join(parts), method="POST",
-                           ctype=f"multipart/form-data; boundary={b}")
-            print("  码云清单上传:", c, str(res)[:80])
+            mb, mctype = multipart(tok, gname, mblob, ctype="application/json")
+            c, res = gitee(f"releases/{gid}/attach_files", raw=mb, method="POST", ctype=mctype)
+            print("  码云清单上传(%s):" % gname, c, str(res)[:80])
             if c not in (200, 201):
                 errs.append("码云清单上传 HTTP %s %s" % (c, str(res)[:120]))
         return "; ".join(errs)

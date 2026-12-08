@@ -266,8 +266,32 @@ function tamperedManifest(s: Scene, file: string): string {
   return pathToFileURL(p).href
 }
 
+const VOLUMES_MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest-volumes.json"
 const PY_ARGS = ["-I", "-B"] // -B 不写字节码:不在仓库的 workbench/__pycache__ 里留 .pyc
 const PY_ENV = () => ({ ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", NODE_BIN: NODE.path, NEKO_SIGN_DIR: keys().a })
+/** 与 release_tls.volume_plan 同一个切法(测试里把卷上限调成 1000 字节,3 KB 的假安装包正好切出四卷)。 */
+function planLike(total: number, vmax: number): Array<[number, number, number]> {
+  if (total <= vmax) return []
+  const per = Math.ceil(total / Math.ceil(total / vmax))
+  return Array.from({ length: Math.ceil(total / per) }, (_, i) => [i + 1, i * per, Math.min(per, total - i * per)])
+}
+/** 把场景里的卷上限调成 1000 字节(真安装包是 230 MB,假安装包只有 3 KB,不调小切不出卷来)。 */
+const SMALL_VOLUMES = "import release_tls as _t\n_t.VOLUME_MAX = 1000\n"
+/** 码云上是分卷的场景(v1.2.90 起安装包超过单个附件上限时码云就这么放):假安装包按切法切成几卷放进场景目录,
+ *  附件列表换成「分卷清单 + 各卷」。edit 可以再改出缺卷、多卷、被换过内容的卷。 */
+function volumeScene(name: string, edit?: (s: Scene, plan: Array<[number, number, number]>) => void): Scene {
+  return scene(name, (x) => {
+    const blob = readFileSync(x.exe)
+    const plan = planLike(blob.length, 1000)
+    x.gtAtt = [{ name: VOLUMES_MANIFEST_NAME, browser_download_url: pathToFileURL(join(x.dir, "manifest.json")).href }]
+    for (const [no, off, ln] of plan) {
+      const p = join(x.dir, "vol" + no)
+      writeFileSync(p, blob.subarray(off, off + ln))
+      x.gtAtt.push({ name: NAME + ".part" + no, size: ln, browser_download_url: pathToFileURL(p).href })
+    }
+    if (edit) edit(x, plan)
+  })
+}
 /** 从 python 的输出里取回它 print("##JSON##…") 的那个对象;没带回来就把 stderr 摊开报错。 */
 function emitted(r: { status: number | null; stdout?: string; stderr?: string }): any {
   const line = String(r.stdout || "").split(/\r?\n/).filter((l) => l.startsWith("##JSON##")).pop()
@@ -335,19 +359,121 @@ describe("发布收尾核对 check_release_state.py(issue #27):签名清单进�
     expect(r.out).toContain("✗ 附件精确名")
     expect(r.out).toContain("结论: 有 1 项不一致")
   }, T)
-  rt("安装包超过码云单个附件上限(v1.2.89 起):码云没有它是设计如此,不算不一致;清单与正文照核,退出码 0", () => {
-    // publish_release.py 对超过上限的安装包不往码云传(只在 GitHub)。测试里的假安装包只有 3 KB,所以把上限调小来模拟「超过」
-    const s = scene("gitee-no-exe-big", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== NAME) })
-    const r = runCheck(s, { argv: ["--exe", s.exe], pre: "crs.GITEE_ATTACHMENT_MAX = 1000" })
+  rt("码云分卷(v1.2.90 起):卷名卷数与切法一致、每卷下回就是本地那一段、清单按「分卷清单」的名字找 → 退出码 0", () => {
+    const s = volumeScene("gitee-volumes")
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
     expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
-    expect(r.out).not.toContain("✗ 附件精确名")
-    expect(r.out).toContain("超过码云单个附件上限")
-    const [gh, gitee] = r.out.split("== Gitee ==")
-    expect(gitee).toContain("✓ 清单验签")
-    expect(gitee).toContain("✓ 说明里的 SHA256")
-    expect(gh).toContain("✓ 清单验签")
+    expect(r.out).not.toContain("✗")
+    const gitee = r.out.slice(r.out.indexOf("== Gitee =="))
+    for (const tag of ["✓ 分卷齐全", "✓ 分卷体积", "✓ 分卷本体", "✓ 清单验签", "✓ 清单 SHA256", "✓ 清单体积"]) expect(gitee, tag).toContain(tag)
+    expect(gitee).toContain("拼回 " + readFileSync(s.exe).length.toLocaleString("en-US") + " 字节")
+    expect(gitee).toContain("分卷下回实算")
+    expect(gitee).not.toContain("附件精确名") // 整包不在码云上是常态,不再报「附件精确名」
     expect(r.out).toContain("结论: 双端与本地一致")
     expect(r.rc).toBe(0)
+  }, T)
+  rt("码云缺一卷(传到一半、传丢了一卷):「分卷齐全」失败、退出码 1,点明应有几卷", () => {
+    const s = volumeScene("gitee-vol-missing", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== NAME + ".part2") })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
+    expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
+    expect(r.out).toContain("✗ 分卷齐全")
+    expect(r.out).toContain("应为 4 卷")
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("多出一卷(上一次留下的旧卷)、某一卷被换过:失败,写出是哪一卷、和本地哪一段不一致", () => {
+    const extra = volumeScene("gitee-vol-extra", (x) => { x.gtAtt.push({ ...x.gtAtt[x.gtAtt.length - 1], name: NAME + ".part5" }) })
+    const r1 = runCheck(extra, { argv: ["--exe", extra.exe], pre: SMALL_VOLUMES })
+    expect(r1.out).toContain("✗ 分卷齐全")
+    expect(r1.out).toContain("应为 4 卷")
+    expect(r1.rc).toBe(1)
+    const s = volumeScene("gitee-vol-tampered", (x) => {
+      // 第 3 卷的内容被改了一个字节(镜像被换包、传坏了):卷名卷数都对,只有下回来逐字节比才看得出来
+      const p = join(x.dir, "vol3")
+      const b = readFileSync(p)
+      b[b.length - 5] ^= 0x5a
+      writeFileSync(p, b)
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
+    expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
+    expect(r.out).toContain("✓ 分卷齐全")
+    expect(r.out).toContain("✗ 分卷本体")
+    expect(r.out).toContain(NAME + ".part3")
+    expect(r.out).toContain("不一致")
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("有分卷的码云发行版上还放着标准名的清单:「清单与分卷并存」失败 —— v1.2.89 及以前的客户端拿第一卷去核它会整体拒装", () => {
+    const s = volumeScene("gitee-vol-clash", (x) => {
+      x.gtAtt.push({ name: MANIFEST_NAME, browser_download_url: pathToFileURL(join(x.dir, "manifest.json")).href })
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
+    expect(r.out).toContain("✗ 清单与分卷并存")
+    expect(r.out).toContain(MANIFEST_NAME)
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("带分卷的发行版上没有「分卷清单」(只放了标准名那份也一样算没有):「清单精确名」失败,点明客户端找的是哪个名字", () => {
+    const s = volumeScene("gitee-vol-nomanifest", (x) => { x.gtAtt[0].name = MANIFEST_NAME })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
+    expect(r.out).toContain("✗ 清单精确名")
+    expect(r.out).toContain("客户端按 " + VOLUMES_MANIFEST_NAME + " 这个精确名找")
+    expect(r.out).toContain("名字相近但不是精确名的 ['" + MANIFEST_NAME + "']")
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("安装包超过分卷上限、码云上却没放分卷(只传了清单):「分卷齐全」失败,不再算「按设计只在 GitHub」", () => {
+    const s = scene("gitee-no-volumes", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== NAME) })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: SMALL_VOLUMES })
+    expect(r.out).toContain("✗ 分卷齐全")
+    expect(r.out).not.toContain("按设计")
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("--no-asset:分卷不下回,只核卷名卷数(接口报了体积也核);退出码 0", () => {
+    const s = volumeScene("gitee-vol-noasset")
+    const r = runCheck(s, { argv: ["--exe", s.exe, "--no-asset"], pre: SMALL_VOLUMES })
+    const gitee = r.out.slice(r.out.indexOf("== Gitee =="))
+    expect(gitee).toContain("✓ 分卷齐全")
+    expect(gitee).toContain("✓ 分卷体积")
+    expect(gitee).toContain("--no-asset:没有下回核对")
+    expect(gitee).not.toContain("分卷下回实算")
+    expect(r.rc).toBe(0)
+  }, T)
+  rt("release_tls 的切法:卷数取整后均分、只有最后一卷短一点、拼起来正好是整包;每卷比码云的上限小;卷名与客户端、安装器插件认的是同一个写法", () => {
+    if (!PY.path) throw new Error(TOOLS)
+    // 断言放在 Python 那边(切法对不对它自己知道),这里只收结论
+    const code = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import release_tls as t
+def inv(total, vmax=None):
+    p = t.volume_plan(total, vmax)
+    off = 0
+    for no, o, ln in p:
+        assert o == off and ln > 0, (total, vmax, p)
+        assert vmax is None or ln <= vmax, (total, vmax, p)
+        off = o + ln
+    assert off == (total if p else 0), (total, vmax, p)
+    return p
+big = inv(229736448)
+print("##JSON##" + json.dumps({
+    "real": [len(big), big[0][2], big[-1][2]],
+    "edge": [inv(t.VOLUME_MAX), [x[2] for x in inv(t.VOLUME_MAX + 1)], [x[2] for x in inv(3 * t.VOLUME_MAX + 1)]],
+    "ok": all(inv(n, 1000) is not None for n in range(0, 20000)) and all(inv(n) is not None for n in range(0, 5000, 7)),
+    "max": [t.VOLUME_MAX, t.GITEE_ATTACHMENT_MAX, t.VOLUME_MAX < t.GITEE_ATTACHMENT_MAX, t.VOLUME_MAX < 100000000],
+    "names": [t.volume_name("N.E.K.O.PluginWorkshop-Setup.exe", 3),
+              t.volume_no("N.E.K.O.PluginWorkshop-Setup.exe.part12", "N.E.K.O.PluginWorkshop-Setup.exe"),
+              t.volume_no("N.E.K.O.PluginWorkshop-Setup.exe", "N.E.K.O.PluginWorkshop-Setup.exe"),
+              t.volume_no("x.part1", "N.E.K.O.PluginWorkshop-Setup.exe")],
+}))
+`
+    const r = spawnSync(PY.path, [...PY_ARGS, "-X", "utf8", "-c", code, join(ROOT, "workbench")], {
+      encoding: "utf8", windowsHide: true, timeout: 120000, env: PY_ENV(), maxBuffer: 16 * 1024 * 1024,
+    })
+    const res = emitted(r)
+    expect(res.real, "v1.2.89 的安装包:三卷、均分").toEqual([3, 76578816, 76578816])
+    expect(res.edge[0]).toEqual([])
+    expect(res.edge[1]).toEqual([49807361, 49807360])
+    expect(res.edge[2].length).toBe(4)
+    expect(res.ok).toBe(true)
+    expect(res.max).toEqual([95 * 1024 * 1024, 100 * 1024 * 1024, true, true])
+    expect(res.names).toEqual(["N.E.K.O.PluginWorkshop-Setup.exe.part3", 12, 0, 0])
   }, T)
   rt("一端没有清单:退出码 1,点明是哪一端、客户端按哪个精确名找;另一端照常通过", () => {
     const s = scene("gitee-no-manifest", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== MANIFEST_NAME) })
@@ -685,11 +811,22 @@ describe("文档与口径(issue #27)", () => {
     expect(src).toContain('check_manifest("GitHub"')
     expect(src).toContain('check_manifest("Gitee"')
   })
-  test("check_release_state.py:码云缺安装包只在「本地安装包超过码云上限」时才不算不一致,上限与 publish_release.py 是同一个数", () => {
-    const src = read("workbench/check_release_state.py")
-    expect(src).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
-    expect(src).toContain("elif local_size > GITEE_ATTACHMENT_MAX:")
-    expect(read("workbench/publish_release.py")).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
+  test("码云分卷的口径只有一份:切法、卷名、上限、分卷清单的名字都在 release_tls.py,发布与核对两个脚本都从那里取", () => {
+    const tls = read("workbench/release_tls.py")
+    expect(tls).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
+    expect(tls).toContain("VOLUME_MAX = 95 * 1024 * 1024")
+    expect(tls).toContain('VOLUMES_MANIFEST_NAME = "' + VOLUMES_MANIFEST_NAME + '"')
+    for (const f of ["workbench/publish_release.py", "workbench/check_release_state.py"]) {
+      const src = read(f)
+      expect(src, f + " 没从 release_tls 取切法").toMatch(/from release_tls import .*volume_plan/)
+      // 上限不许再各写一份(两处各写一遍,迟早一个改了另一个没改)
+      expect(src, f).not.toMatch(/^GITEE_ATTACHMENT_MAX = /m)
+      expect(src, f).not.toMatch(/^VOLUME_MAX = /m)
+    }
+    const crs = read("workbench/check_release_state.py")
+    expect(crs).toContain("fails += check_volumes(rows, plan, f.read(), a.no_asset, ev)")
+    expect(crs).toContain("name=VOLUMES_MANIFEST_NAME if vols else MANIFEST_NAME")
+    expect(crs).toContain("forbidden=(MANIFEST_NAME,) if vols else ()")
   })
   test("publish_release.py:用法示例是精确名;文件名断言排在碰 git / 凭据 / 网络之前;签完先核对再上传", () => {
     const src = read("workbench/publish_release.py")
@@ -706,11 +843,14 @@ describe("文档与口径(issue #27)", () => {
     for (const later of ["with open(a.exe", "cred(", "git_nocred(", "uploads.github.com"]) expect(gate, "文件名断言要排在 " + later + " 之前").toBeLessThan(at(later))
     // 清单的核对(manifest_problems)必须排在清单上传之前
     expect(at("bad = manifest_problems(mpath, blob, tag)")).toBeLessThan(at("releases/{rid}/assets?name={MANIFEST_NAME}"))
-    // v1.2.89 起安装包超过码云单个附件上限 100 MB:那一端不传安装包(传了也只会被拒),只建发行版、传清单;
+    // 码云分卷(v1.2.90 起):装得下传整包,装不下按切法切成几卷传(先清掉同一个整包名下的旧卷);
+    // 带分卷的发行版上,码云的清单换「分卷清单」的名字放(标准名的那份一并删掉:老客户端会因此整体拒装)
+    expect(at("plan = volume_plan(len(blob))")).toBeLessThan(at('if any(x.get("name") == NAME for x in have):'))
+    expect(src).toContain("if volume_no(x.get(\"name\"), NAME):")
+    expect(src).toContain("vname = volume_name(NAME, no)")
+    expect(src).toContain("gname = VOLUMES_MANIFEST_NAME if volume_plan(len(blob)) else MANIFEST_NAME")
+    expect(src).toContain("if x.get(\"name\") in (MANIFEST_NAME, VOLUMES_MANIFEST_NAME):")
     // 传 GitHub 的那一次要给够时间(整次发送的总预算,不是「多久没动静」)
-    expect(src).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
-    expect(at("if len(blob) > GITEE_ATTACHMENT_MAX:")).toBeLessThan(at('gitee(f"releases/{gid}/attach_files", raw=b"".join(parts), method="POST"'))
-    expect(src).toContain("超过码云单个附件上限(%d MB),不上传;安装包只在 GitHub")
     expect(src).toContain("EXE_UPLOAD_TIMEOUT = 7200")
     expect(src).toMatch(/ctype="application\/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT\)/)
   })

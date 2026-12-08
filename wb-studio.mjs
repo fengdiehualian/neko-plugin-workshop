@@ -20,7 +20,7 @@ import { join, dirname, basename, normalize, resolve, relative, isAbsolute, deli
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST, pathEscapeKind } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST, pathEscapeKind, volumeSet, wholeOfVolumes, concatFiles, manifestMismatch, SETUP_EXE_NAME } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -7772,11 +7772,16 @@ async function resolveReleaseSources() {
       try {
         const j = await fetchJSON(feed)
         // 本机演练源可以内联一份已签好的清单(manifest 字段),这样能连着验签逻辑一起测
+        // 源里的资产全是 Setup.exe 的分卷时,核清单按拼出来的整包算(与码云通道同一个做法)
+        const feedAssets = j.assets || []
+        const feedVols = volumeSet(feedAssets, SETUP_EXE_NAME)
+        const useVols = !!feedVols && feedVols.length === feedAssets.length
         out.push({
           source: "feed",
           version: String(j.version || "").replace(/^v/i, ""),
           notes: j.notes || "",
-          assets: (j.assets || []).map((a) => ({ ...a, digest: a.digest || a.sha256 || "" })),
+          assets: (useVols ? feedVols : feedAssets).map((a) => ({ ...a, digest: a.digest || a.sha256 || "" })),
+          ...(useVols ? { whole: wholeOfVolumes(feedVols, SETUP_EXE_NAME) } : {}),
           manifestUrl: j.manifestUrl || "",
           manifest: j.manifest || null,
         })
@@ -7808,16 +7813,21 @@ async function resolveReleaseSources() {
     const all = j.assets || j.attach_files || []
     // 别的平台/架构的包不进候选(含分卷):挑法与 GitHub 通道共用 pickReleaseAsset
     const assets = all.filter((a) => /\.(zip|exe|part\d+)$/i.test(a.name) && !isOtherPlatformAsset(a.name))
-    const parts = assets.filter((a) => /\.part\d+$/i.test(a.name)).sort((x, y) => Number(x.name.match(/part(\d+)/)[1]) - Number(y.name.match(/part(\d+)/)[1]))
+    // 整包放得下就用整包;放不下时码云上是 Setup.exe 的分卷(.part1、.part2 …):卷号连续才算一组分卷,下齐后原样拼回整包
     const single = pickReleaseAsset(assets)
-    const list = single ? [single] : parts
+    const vols = single ? null : volumeSet(all, SETUP_EXE_NAME)
+    const list = single ? [single] : vols || []
+    // 清单:整包照旧认标准名;分卷的发行版认「分卷清单」那个名字 —— 有分卷的发行版上不能放标准名的清单,
+    // 否则 v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装(见 UPDATE_TRUST.volumeManifestAsset)
     const man = all.find((a) => a.name === UPDATE_TRUST.manifestAsset)
+      || (vols ? all.find((a) => a.name === UPDATE_TRUST.volumeManifestAsset) : undefined)
     if (list.length && j.tag_name) {
       out.push({
         source: "gitee",
         version: String(j.tag_name).replace(/^v/i, ""),
         notes: j.body || "",
         assets: list.map((a) => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest || "" })),
+        ...(vols ? { whole: wholeOfVolumes(list, SETUP_EXE_NAME) } : {}),
         manifestUrl: man ? man.browser_download_url || man.url || "" : "",
       })
     }
@@ -7838,11 +7848,12 @@ async function manifestTrust(sources, version) {
   for (const s of cands) {
     try {
       const doc = s.manifest || (await fetchJSON(s.manifestUrl))
-      const asset = (s.assets || [])[0] || {}
+      // 分卷源核的是拼出来的整包(清单记的是整包的资产名与字节数),不是第一卷
+      const whole = s.whole || (s.assets || [])[0] || {}
       const r = verifyUpdateManifest(doc, {
         version,
-        asset: asset.name || "",
-        size: Number(asset.size) || 0,
+        asset: whole.name || "",
+        size: Number(whole.size) || 0,
       })
       if (r.ok) {
         // 构建来源提交也打印出来:release 的 tag 指向哪个提交我们控制不了(挪不得),
@@ -7853,7 +7864,8 @@ async function manifestTrust(sources, version) {
         return { sha: r.manifest.sha256, size: Number(r.manifest.size) || 0, fatal: false, reason: "" }
       }
       console.warn("[wb-studio] 清单不可信(" + s.source + "):" + r.reason)
-      if (r.fatal) lastFatal = r.reason
+      if (manifestMismatch(s, r) === "drop") s.unusable = r.reason
+      else if (r.fatal) lastFatal = r.reason
     } catch (e) {
       console.warn("[wb-studio] 取更新清单失败(" + s.source + "):", String((e && e.message) || e).slice(0, 120))
     }
@@ -7876,20 +7888,23 @@ async function checkUpdate() {
       new Promise((_, rej) => setTimeout(() => rej(new Error("检查超时(网络无响应)")), 18000)),
     ])
     updateState.checkedAt = Date.now()
-    // v1.2.88 及以前的说法只提网络:从 v1.2.89 起安装包超过码云单个附件的上限,码云发布页不再提供 Setup.exe,
-    // 只能访问码云的用户同样会走到这里,所以要连同原因一起说
-    if (!list.length) throw new Error("GitHub 与码云都没取到版本信息:v1.2.89 起安装包只在 GitHub 发布(码云放不下),请检查能不能打开 GitHub,或加速器")
+    // 码云上的安装包是分卷:传到一半、缺一卷时这一趟也认不出来,说法里一并点到(稍后再试就好)
+    if (!list.length) throw new Error("GitHub 与码云都没取到版本信息:请检查能不能打开 GitHub 或码云,或加速器(码云上的安装包分卷不全时也会这样,稍后再试)")
     const top = list.map((s) => s.version).sort((a, b) => cmpVersion(b, a))[0]
     // 信任根:只认「说的是本次目标版本」的清单(issue #3)。
     // 低版本的合法清单绝不能拿来给高版本背书 —— 那正是「劫持一端谎报高版本 + 附一张旧真签名」的骗法。
     const trust = await manifestTrust(list, top)
     updateState.trustSize = Number(trust.size) || 0 // 进度分母:验签清单里的字节数(双渠道互证路径没有清单,保持 0 走资产声明/content-length 兜底)
-    const plan = planUpdateTarget(list, trust)
-    const best = list.find((s) => cmpVersion(s.version, plan.version) === 0) || list[0]
+    // 分卷与清单对不上的渠道(残卷、多卷、传重了):清单本身没问题,是这组卷不能用 —— 这一趟不用这个渠道,别的通道照常
+    const usable = list.filter((s) => !s.unusable)
+    for (const s of list) if (s.unusable) console.warn("[wb-studio] 这趟不用 " + s.source + " 通道:" + s.unusable)
+    if (!usable.length) throw new Error("码云上的安装包分卷与签名清单对不上(" + list[0].unusable + "),这一趟先不更新,稍后再试")
+    const plan = planUpdateTarget(usable, trust)
+    const best = usable.find((s) => cmpVersion(s.version, plan.version) === 0) || usable[0]
     updateState.latest = plan.version || best.version
     updateState.source = best.source
     updateState.notes = String(best.notes || "").slice(0, 1500)
-    updateState.sources = list
+    updateState.sources = usable
     updateState.trustSha = plan.ok ? String(plan.sha || "") : ""
     updateState.trustRoot = plan.trustRoot || ""
     updateState.blockReason = plan.ok ? "" : plan.reason
@@ -7909,7 +7924,7 @@ function updateTotalBytes() {
   return src.assets.reduce((n, a) => n + (Number(a.size) || 0), 0)
 }
 
-async function downloadOne(url, dest) {
+async function downloadOne(url, dest, solo = true) {
   const fs = require("node:fs")
   // 取消信号贯穿 fetch 与读循环:abort 时挂起的 read() 立即退出,不必等停滞看门狗兜底
   const cancelSignal = updateCancelFlag && updateCancelFlag.ctrl ? updateCancelFlag.ctrl.signal : undefined
@@ -7920,11 +7935,11 @@ async function downloadOne(url, dest) {
   }
   if (!res.ok || !res.body) throw new Error("下载失败 HTTP " + res.status)
   // 进度分母兜底:清单没给 size、资产声明也为空(码云 latest 的常态)时,用首响应的 content-length。
-  // 只做显示:content-length 与 release API 报的字节数不同源(重定向那一跳尤其如此),完整性仍由 SHA256 硬校验把关
-  if (!updateState.total) {
-    const cl = Number(res.headers.get("content-length") || 0)
-    if (cl > 0) updateState.total = cl
-  }
+  // 只做显示:content-length 与 release API 报的字节数不同源(重定向那一跳尤其如此),完整性仍由 SHA256 硬校验把关。
+  // 分卷(solo 为 false)时这里不设分母 —— 那只是其中一卷的长度,当分母会让进度条第一卷就冲到 100%;
+  // 把它返回给 downloadFrom,等各卷加起来再设
+  const declared = Number(res.headers.get("content-length") || 0)
+  if (solo && declared > 0 && !updateState.total) updateState.total = declared
   const out = fs.createWriteStream(dest)
   const reader = res.body.getReader()
   let lastAt = Date.now()
@@ -7955,31 +7970,15 @@ async function downloadOne(url, dest) {
         lastAt = now
         lastBytes = updateState.received
       }
-      if (!out.write(Buffer.from(value))) await new Promise((r) => out.once("drain", r))
-    }
+    if (!out.write(Buffer.from(value))) await new Promise((r) => out.once("drain", r))
+  }
   } finally {
     // reader.cancel() 返回 Promise:流已因 abort/停滞出错时会以 rejection 收场,
     // try/catch 接不住异步拒绝(实测 abort 取消后 bun 会报 unhandled rejection),必须 .catch
     try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {}
     await new Promise((res2) => out.end(res2))
   }
-}
-
-async function mergeParts(parts, dest) {
-  const fs = require("node:fs")
-  const out = fs.createWriteStream(dest)
-  try {
-    for (const p of parts) {
-      await new Promise((res, rej) => {
-        const rs = fs.createReadStream(p)
-        rs.on("error", rej)
-        rs.on("end", res)
-        rs.pipe(out, { end: false })
-      })
-    }
-  } finally {
-    await new Promise((r) => out.end(r))
-  }
+  return declared
 }
 
 // 通道测速:只拉第一份资产的头 1MB(上限 7 秒),谁快走谁。
@@ -8054,14 +8053,19 @@ async function downloadFrom(src) {
   if (src.assets.length === 1) {
     await downloadOne(src.assets[0].url, exe)
   } else {
+    // 分卷:候选里已按卷号排好,逐卷下载后原样拼回整包(清单与 SHA256 核的都是拼出来的整包)。
+    // 各卷先落盘再拼:拼的时候临时多占一份安装包的空间,拼完即删
     const parts = []
+    let declared = 0
     for (const a of src.assets) {
       const p = join(UPDATE_DIR, String(a.name).replace(/[^\w.-]/g, "_"))
-      await downloadOne(a.url, p)
+      declared += await downloadOne(a.url, p, false)
       parts.push(p)
     }
+    // 进度分母兜底(清单没给、接口也没报体积时):各卷响应声明的字节数之和
+    if (!updateState.total && declared > 0) updateState.total = declared
     updateState.phase = "merging"
-    await mergeParts(parts, exe)
+    await concatFiles(parts, exe)
     for (const p of parts) fs.rmSync(p, { force: true })
   }
   updateState.phase = "verifying"

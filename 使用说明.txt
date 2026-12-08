@@ -10,16 +10,23 @@
    见后面「进阶:装到别的文件夹」一节。
 2. v1.2.89 起安装包里带着要用的一切:工坊程序、ZCode 底座、运行时(bun、Python 和它要用的库)、OpenCode 引擎、
    市场语料和便携版 git。新机器第一次安装不用联网,也不用先装 Git;安装包大,就是因为这些都在里面
-   (v1.2.88 的安装包是 40 MB,运行时要另下)。码云发布页放不下这么大的安装包(单个附件上限 100 MB),
-   Setup.exe 只在 GitHub 发布页。
+   (v1.2.88 的安装包是 40 MB,运行时要另下)。安装包太大,码云发布页(单个附件上限 100 MB)上把它分成了几个
+   文件:N.E.K.O.PluginWorkshop-Setup.exe.part1、.part2、.part3(230 MB 上下时是三个),按顺序拼起来就是
+   GitHub 发布页上那个 Setup.exe。
 3. 安装器的规矩是「已有的不覆盖、缺的才从包里补」:工坊程序每次覆盖;运行时、OpenCode 引擎、市场语料只在
    缺失时放进去,电脑上已有的原样保留(自己换过的引擎、自己取过的语料不会被冲掉);便携版 git 只在安装包里
    的那一份换了时才重放。runtime 和 workspace 两个文件夹不会被动,配置、对话和做好的插件都在里面。
 4. 以后更新:在工坊里点「检查更新」,或直接运行新版的 Setup.exe。更新下的是整个安装包(230 MB 上下);
-   电脑上已有的运行时、引擎、语料不用重下,安装器只替换工坊程序。
-   只能访问码云的用户要先知道:码云发布页从 v1.2.89 起不再提供 Setup.exe,工坊里的「检查更新」会提示
-   「没取到版本信息」,这不是工坊坏了。要更新,请到 GitHub 发布页下载 Setup.exe(发布说明末尾「校验」
-   一段有它的 SHA256,可以用 certutil -hashfile 文件名 SHA256 核对),或者请能打开 GitHub 的人把文件传给你。
+   电脑上已有的运行时、引擎、语料不用重下,安装器只替换工坊程序。从码云更新时,工坊自己把几个分卷下载齐、
+   拼成安装包、核对过校验值再安装,不用你动手。
+   只能访问码云、工坊还是 v1.2.89 或更早的:那一版的「检查更新」认不了分卷,要先手动更新一次到 v1.2.90。
+   到码云发布页把几个分卷下载到同一个文件夹,在那个文件夹的窗口上方的地址栏里输入 cmd 并回车,把下面这一行
+   粘贴进去再回车(分卷是三个时是这样;文件名以发布页为准):
+
+       copy /b N.E.K.O.PluginWorkshop-Setup.exe.part1+N.E.K.O.PluginWorkshop-Setup.exe.part2+N.E.K.O.PluginWorkshop-Setup.exe.part3 N.E.K.O.PluginWorkshop-Setup.exe
+
+   然后双击拼出来的 N.E.K.O.PluginWorkshop-Setup.exe 安装。发布说明末尾「校验」一段有它的 SHA256,可以先用
+   certutil -hashfile N.E.K.O.PluginWorkshop-Setup.exe SHA256 核对。以后的更新就能在工坊里直接点了。
 5. 底座默认是随包的 ZCode。想用 OpenCode 底座:引擎已经随安装包装在 _engine 文件夹里,到「⚙ 设置 → 🧩 底座」
    里切到 OpenCode(内置),点「保存」。想用自己的一份 opencode-cli.exe,放进 _engine 文件夹,或在
    wb-studio.config.json 的 engineExe 里填它的路径。从早期完整包(v1.2.15 及以前)装起的工坊,原有的

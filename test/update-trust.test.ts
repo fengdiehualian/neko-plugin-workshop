@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { verifyUpdateManifest, planUpdateTarget, expectedSha256, cmpVersion, UPDATE_TRUST } from "../wb-agent-lib.mjs"
+import { verifyUpdateManifest, planUpdateTarget, expectedSha256, cmpVersion, UPDATE_TRUST, manifestMismatch, wholeOfVolumes } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #12:哈希与包同渠道 → 渠道被劫持就能一起换;
 // 信任根改成内置公钥验签的清单,并要求多渠道互相印证。
@@ -50,11 +50,13 @@ describe("verifyUpdateManifest:签名与内容都要对得上本次目标(issue 
     const r = verifyUpdateManifest(GOOD, { ...okExpect, asset: "别的包.exe" }, TEST_PUB)
     expect(r.ok).toBe(false)
     expect(r.fatal).toBe(true)
+    expect(r.code).toBe("")
   })
-  test("清单体积与渠道声明不符 → 拒绝", () => {
+  test("清单体积与渠道声明不符 → 拒绝(只有这一种失败带 code,分卷源靠它区分「这组卷不能用」)", () => {
     const r = verifyUpdateManifest(GOOD, { ...okExpect, size: 999 }, TEST_PUB)
     expect(r.ok).toBe(false)
     expect(r.fatal).toBe(true)
+    expect(r.code).toBe("size")
   })
   test("payload 被改坏(解不出 JSON)也 fatal", () => {
     const r = verifyUpdateManifest({ ...GOOD, payload: Buffer.from("不是 JSON", "utf8").toString("base64") }, okExpect, TEST_PUB)
@@ -89,6 +91,71 @@ describe("planUpdateTarget:清单不可信时不能靠双渠道互证放行(issu
   })
   test("兼容旧调用:直接传 sha 字符串", () => {
     expect(planUpdateTarget([src({ version: "9.9.9" })], GOOD_SHA).ok).toBe(true)
+  })
+})
+
+// 码云单个附件有上限,v1.2.89 起的安装包放不进去:v1.2.90 起码云上放的是 Setup.exe 的分卷(.part1、.part2 …)。
+// 清单记的始终是整包的资产名与字节数,所以分卷源核清单核的是「拼出来的整包」,不是第一卷。
+describe("码云分卷(v1.2.90 起):清单核的是拼出来的整包;卷对不上清单只是这组卷不能用", () => {
+  const part = (no: number, size: number | null) => ({ name: GOOD_ASSET + ".part" + no, url: "u" + no, size })
+  // 与 wb-studio.mjs resolveReleaseSources 码云一段出来的形状一样:assets 是按卷号排好的卷,whole 是拼出来的整包
+  const gitee = (sizes: Array<number | null>) => {
+    const assets = sizes.map((s, i) => part(i + 1, s))
+    return { source: "gitee", version: GOOD_VERSION, notes: "", assets, whole: wholeOfVolumes(assets, GOOD_ASSET), manifestUrl: "u" }
+  }
+  const check = (s: { whole: { name: string; size: number } }) =>
+    verifyUpdateManifest(GOOD, { version: GOOD_VERSION, asset: s.whole.name, size: s.whole.size }, TEST_PUB)
+
+  test("各卷体积之和就是清单里的整包体积 → 验得过;只有码云一个通道也靠这份清单放行", () => {
+    const s = gitee([4000000, 4000000, 4345678])
+    expect(s.whole).toEqual({ name: GOOD_ASSET, size: GOOD_SIZE })
+    const r = check(s)
+    expect(r.ok).toBe(true)
+    const p = planUpdateTarget([s], { sha: r.manifest.sha256, fatal: false, reason: "" }) as { ok: boolean; trustRoot: string; channels: string[]; reason: string }
+    expect(p.ok, p.reason).toBe(true)
+    expect(p.trustRoot).toBe("manifest")
+    expect(p.channels).toEqual(["gitee"])
+    // 老写法(拿第一卷去核)正是对不上的那一种:v1.2.89 及以前的客户端因此见不得「分卷 + 标准名清单」
+    expect(verifyUpdateManifest(GOOD, { version: GOOD_VERSION, asset: s.assets[0].name, size: s.assets[0].size as number }, TEST_PUB).ok).toBe(false)
+  })
+
+  test("各卷体积之和对不上清单(残卷、多卷、传重了):drop —— 这组卷不能用,但清单结论本身是好的,别的通道照常", () => {
+    const r = check(gitee([4000000, 4000000]))
+    expect(r.ok).toBe(false)
+    expect(r.code).toBe("size")
+    const s = gitee([4000000, 4000000])
+    expect(manifestMismatch(s, r)).toBe("drop")
+    // studio 的做法:标成 unusable 的渠道这一趟不用;同一版本的 GitHub 通道拿着清单照常放行
+    const p = planUpdateTarget([src({ version: GOOD_VERSION })], { sha: GOOD_SHA, fatal: false, reason: "" }) as { ok: boolean; reason: string }
+    expect(p.ok, p.reason).toBe(true)
+  })
+
+  test("清单本身有问题(签名被改、版本不对、资产名不对):分卷源也一样 fatal,不能当成「这组卷不能用」放过", () => {
+    const s = gitee([4000000, 8345678])
+    const expectIt = { version: GOOD_VERSION, asset: s.whole.name, size: s.whole.size }
+    const tampered = { ...GOOD, sig: Buffer.alloc(64, 7).toString("base64") }
+    expect(manifestMismatch(s, verifyUpdateManifest(tampered, expectIt, TEST_PUB))).toBe("fatal")
+    expect(manifestMismatch(s, verifyUpdateManifest(GOOD, { ...expectIt, version: "v9.9.10" }, TEST_PUB))).toBe("fatal")
+    expect(manifestMismatch(s, verifyUpdateManifest(GOOD, { ...expectIt, asset: "别的包.exe" }, TEST_PUB))).toBe("fatal")
+    expect(manifestMismatch(s, verifyUpdateManifest(GOOD, expectIt, TEST_PUB))).toBe("")
+    // 单文件源没有 drop:体积对不上说明渠道声明要下的不是清单签的那一份,照旧硬拒
+    const single = { source: "gitee", assets: [{ name: GOOD_ASSET, size: 999 }] }
+    expect(manifestMismatch(single, verifyUpdateManifest(GOOD, { ...expectIt, size: 999 }, TEST_PUB))).toBe("fatal")
+    expect(manifestMismatch(single, verifyUpdateManifest(GOOD, expectIt, TEST_PUB))).toBe("")
+  })
+
+  test("接口没报体积(码云 latest 接口的常态)、或只有一部分卷报了:整包体积记 0,清单不核体积,完整性靠拼出来的整包过 SHA256", () => {
+    const none = gitee([null, null])
+    expect(none.whole.size).toBe(0)
+    expect(check(none).ok).toBe(true)
+    expect(gitee([4000000, null]).whole.size).toBe(0)
+  })
+
+  test("带分卷的码云发行版上清单换一个名字放(老客户端不认它);与发布脚本是同一个名字", () => {
+    expect(UPDATE_TRUST.volumeManifestAsset).toBe("N.E.K.O.PluginWorkshop-Manifest-volumes.json")
+    expect(UPDATE_TRUST.volumeManifestAsset).not.toBe(UPDATE_TRUST.manifestAsset)
+    const tls = readFileSync(new URL("../workbench/release_tls.py", import.meta.url), "utf8")
+    expect(tls).toContain('VOLUMES_MANIFEST_NAME = "' + UPDATE_TRUST.volumeManifestAsset + '"')
   })
 })
 
