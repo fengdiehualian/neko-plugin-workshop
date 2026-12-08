@@ -335,6 +335,20 @@ describe("发布收尾核对 check_release_state.py(issue #27):签名清单进�
     expect(r.out).toContain("✗ 附件精确名")
     expect(r.out).toContain("结论: 有 1 项不一致")
   }, T)
+  rt("安装包超过码云单个附件上限(v1.2.89 起):码云没有它是设计如此,不算不一致;清单与正文照核,退出码 0", () => {
+    // publish_release.py 对超过上限的安装包不往码云传(只在 GitHub)。测试里的假安装包只有 3 KB,所以把上限调小来模拟「超过」
+    const s = scene("gitee-no-exe-big", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== NAME) })
+    const r = runCheck(s, { argv: ["--exe", s.exe], pre: "crs.GITEE_ATTACHMENT_MAX = 1000" })
+    expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
+    expect(r.out).not.toContain("✗ 附件精确名")
+    expect(r.out).toContain("超过码云单个附件上限")
+    const [gh, gitee] = r.out.split("== Gitee ==")
+    expect(gitee).toContain("✓ 清单验签")
+    expect(gitee).toContain("✓ 说明里的 SHA256")
+    expect(gh).toContain("✓ 清单验签")
+    expect(r.out).toContain("结论: 双端与本地一致")
+    expect(r.rc).toBe(0)
+  }, T)
   rt("一端没有清单:退出码 1,点明是哪一端、客户端按哪个精确名找;另一端照常通过", () => {
     const s = scene("gitee-no-manifest", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== MANIFEST_NAME) })
     const r = runCheck(s, { argv: ["--exe", s.exe] })
@@ -670,6 +684,12 @@ describe("文档与口径(issue #27)", () => {
     expect(src).not.toMatch(/== NAME\]\[0\]/)
     expect(src).toContain('check_manifest("GitHub"')
     expect(src).toContain('check_manifest("Gitee"')
+  })
+  test("check_release_state.py:码云缺安装包只在「本地安装包超过码云上限」时才不算不一致,上限与 publish_release.py 是同一个数", () => {
+    const src = read("workbench/check_release_state.py")
+    expect(src).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
+    expect(src).toContain("elif local_size > GITEE_ATTACHMENT_MAX:")
+    expect(read("workbench/publish_release.py")).toContain("GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024")
   })
   test("publish_release.py:用法示例是精确名;文件名断言排在碰 git / 凭据 / 网络之前;签完先核对再上传", () => {
     const src = read("workbench/publish_release.py")

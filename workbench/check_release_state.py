@@ -2,6 +2,8 @@
 
 用途是拿「闭环证据」,而不是相信脚本自己打印的成功:GitHub 抖动时常见 release 建了但资产没传,
 或码云附件名被改成带后缀(安装器插件按精确名回退,名字错就等于没有)。
+v1.2.89 起安装包超过码云单个附件的上限(100 MB),码云那一端按设计没有安装包:本地安装包超过这个上限时,
+码云缺它不算不一致(只记一行说明),清单和正文照核;其余情况缺安装包照旧报失败。
 
 签名清单(issue #27)也在这里核:它是自更新的信任根,以前却不在核对范围里。两端各查四件事:
   ① 找得到 —— 资产/附件里得有一个叫 N.E.K.O.PluginWorkshop-Manifest.json 的(客户端按这个精确名找,不叫 Manifest.json);
@@ -31,6 +33,9 @@ GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
 NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 # 签名清单的资产名:与客户端 wb-agent-lib.mjs 的 UPDATE_TRUST.manifestAsset、publish_release.py 的上传名是同一个
 MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
+# 码云单个附件的上限,与 publish_release.py 是同一个数:v1.2.89 起安装包超过它,publish_release.py 就不往码云传,
+# 那一端没有安装包是设计如此(只在 GitHub),这里不算不一致;清单与正文照核
+GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
 # 验签公钥文件:留空 = 客户端内置公钥(正式核对唯一该用的)。只有单测拿临时钥匙签清单时才替换它。
 PUB_FILE = ""
 # issue #11:这里以前用 ssl._create_unverified_context(),而请求带着 token。
@@ -281,7 +286,15 @@ def main():
         rows = [x for x in (att_list or []) if isinstance(x, dict)]
         atts = [x.get("name") for x in rows]
         exact = [x for x in rows if x.get("name") == NAME]
-        fails += line("附件精确名", len(exact) == 1, "附件 %s" % (atts[:5] or "无"))
+        if len(exact) == 1:
+            fails += line("附件精确名", True, "附件 %s" % (atts[:5] or "无"))
+        elif local_size > GITEE_ATTACHMENT_MAX:
+            # v1.2.89 起安装包超过码云单个附件的上限:publish_release.py 不往码云传,码云没有它是设计如此,不算失败;
+            # 安装包本身的字节级证据看 GitHub 那一侧和发布后的下载回核对。本地没有 exe(local_size 为 0)时仍按缺失报
+            print("  · 附件精确名      安装包 %s 字节,超过码云单个附件上限(%d MB),按设计只在 GitHub;码云附件 %s" % (
+                format(local_size, ","), GITEE_ATTACHMENT_MAX // (1024 * 1024), atts[:5] or "无"))
+        else:
+            fails += line("附件精确名", False, "附件 %s" % (atts[:5] or "无"))
         # issue #27:附件列表非空但没有同名 exe 时(比如只有清单传上去了),以前这里直接取 [0] 抛 IndexError,
         # 「附件精确名」那条失败之后脚本就崩了,后面什么都看不到。找不到就按缺失处理:失败上面已经记了,这里跳过下回与比对。
         one = next(iter(exact), None)
