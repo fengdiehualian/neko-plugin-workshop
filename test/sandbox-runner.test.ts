@@ -1510,6 +1510,14 @@ describe("runner:启停沙箱服务(二期,方案 9.4)", () => {
   }
   const stateFile = (shop: Shop) => join(shop.root, "sandbox.json")
   const called = (shop: Shop) => join(shop.root, "fake-start-called")
+  /** 等假脚本的 start 把 sandbox.json 写出来。start-hang 是写完才挂着,可它要先过解释器启动这一段,快慢看机器;
+   *  靠「状态文件还在」说话的断言(之后还能停止、重启是 stop + start 两行)得先等它。不等的话收进程可能赶在写文件之前 ——
+   *  Linux 上一收就死,CI 上红过(2026-12-08,ubuntu);Windows 上 taskkill 起得慢,一直没露。 */
+  async function waitStateFile(shop: Shop, ms = 10_000) {
+    const deadline = Date.now() + ms
+    while (!existsSync(stateFile(shop)) && Date.now() < deadline) await sleep(25)
+    return existsSync(stateFile(shop))
+  }
   /** 日志里起过几个阶段进程(每起一个打一句「已起 pid=」) */
   const spawned = (logs: string[]) => logs.filter((m) => m.includes("已起 pid=")).length
   const names = (o: Rec) => o.stages.map((s: Rec) => s.name)
@@ -1736,7 +1744,8 @@ describe("runner:启停沙箱服务(二期,方案 9.4)", () => {
       }
       expect(state.svc.id, "没建新的启停记录").toBe(opR.op.id)
       expect(spawned(logs), "被拒的不该起进程").toBe(n)
-      // 启停结束后都能再发
+      // 启停结束后都能再发。前提:挂着的 start 已经把 sandbox.json 写出来了(「停止」发得出去靠的是有在跑的记录)
+      expect(await waitStateFile(shop), "假脚本的 start 写出了 sandbox.json").toBe(true)
       await settleOp(state)
       expect(startOp(shop, state, "stop").ok, true).toBe(true)
       await waitOpEnd(state)
@@ -1833,6 +1842,8 @@ describe("runner:启停沙箱服务(二期,方案 9.4)", () => {
       expect(await stopSandboxRun(state, trial.id)).toEqual({ ok: true, stopped: false, note: "已经结束了" })
       expect(state.svc.alive).toBe(true)
       expect(pidAlive(pid)).toBe(true)
+      // 前提:start 已经把 sandbox.json 写出来了(下面「再重启是 stop、start 两行」靠的是它在)
+      expect(await waitStateFile(shop), "假脚本的 start 写出了 sandbox.json").toBe(true)
       // 按启停的 id 停:停掉的就是它那个进程
       const res = (await stopSandboxRun(state, opId)) as Rec
       expect(res).toEqual({ ok: true, stopped: true, pid, stopFailed: "" })
