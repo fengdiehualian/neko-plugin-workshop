@@ -479,8 +479,6 @@
 
 ## Linux 版
 
-Linux 版目前已暂停更新,下面这些只给已经在用 Linux 版的用户参考。
-
 Linux 版的启动脚本是 start.sh(包里也有 start.cmd,那是 Windows 上用的,这里不用它)。
 除下面「Linux 版不一样的地方」注明的几处外,本文件其余内容对 Linux 版同样适用。
 
