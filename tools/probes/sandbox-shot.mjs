@@ -1656,7 +1656,7 @@ const REPRO_PACK = [
   ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
   ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
   ["#sbPreview", "is", "el.querySelectorAll('.sb-note').length >= 3"],
-  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里的参数写成了占位'))"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.startsWith('🗂') && n.textContent.includes('默认保留 7 天'))"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].at(-1).textContent === 'ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。'"],
@@ -1675,7 +1675,7 @@ const REPRO_PACK_VALUES = [
   ["#sbPreview", "shown"],
   ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
   ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
-  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里带上了参数值(参数里可能有隐私)'))"],
   ["#sbPreview", "is", "![...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里的参数写成了占位'))"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.startsWith('🗂') && n.textContent.includes('默认保留 7 天'))"],
@@ -1844,7 +1844,7 @@ const serviceRules = (pid, port) => [
   ["#sbServiceTitle", "is", "el.textContent.trim() === '🔁 服务状态 · 🟢 在跑 · 启动、停止、重启的按钮在这一块里面(点开才看得见)'"],
   ["#sbServiceBody", "has", "这一块是工坊自己读沙箱文件夹里的 sandbox.json、按端口探宿主得到的,都不是事件。"],
   ["#sbServiceBody", "is", "[...el.querySelectorAll('button')].map(function(b){return b.textContent.trim()+(b.disabled?'(灰)':'')}).join('|') === '▶ 启动沙箱服务(灰)|⏹ 停止沙箱服务|🔁 重启沙箱服务|🔄 刷新状态'"],
-  ["#sbServiceBody", "is", "el.querySelector('.sb-acts button').title === '服务已经在跑:要换一个就点「🔁 重启沙箱服务」。'"],
+  ["#sbServiceBody", "is", "el.querySelector('.sb-acts button').title === '服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。'"],
   ["#sbServiceBody", "no", "启动命令跑完了"],
   ["#sbServiceBody", "no", "这次启停的事件"],
   ["#sbServiceBody", "no", "按 PID 停止"],
@@ -1869,7 +1869,7 @@ const THEME_SET = [
   ["#sbPreview", "shown"],
   ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
   ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
-  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+  ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
   ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].at(-1).textContent === 'ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。'"],
   ["#sbPreview pre", "is", "el.textContent.startsWith('【试运行复现包】(工坊 · 试运行沙箱)\\n')"],
   ["#sbPreview pre", "has", "--args <参数已略去> --json"],
@@ -2512,7 +2512,7 @@ const SVC_DONE_START = "✅ 启动命令跑完了:forge 报告已就绪(事件 s
 // 停止那条 ok 事件只说明 forge 的停止命令正常结束(真停了、进程早就不在、进程号被复用没杀,事件里分不出来),所以不说「已停止」(审查意见后改的,文案表同步)。
 // 只到「不是事件)。」为止:页面在它后面还接着半句「服务现在在不在,以下面探到的为准。」
 const SVC_DONE_STOP = "✅ 停止命令跑完了:forge 的停止命令正常结束(事件 status=ok、退出码 0),sandbox.json 已不在(工坊看的,不是事件)。"
-const SVC_WHY_RUNNING = "服务已经在跑:要换一个就点「🔁 重启沙箱服务」。"
+const SVC_WHY_RUNNING = "服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。"
 
 /** 这一段核结果行的办法。svcWait 回来的是按钮行下面那几层的文字,结果行是其中一层:文案表里的那一句要在这一层的开头(后面还可以跟着
  *  「以探到的为准」那半句)。不能写成 lines.includes(整句):那是按「有一层正好等于这句」比,页面多出半句就核不过 ——

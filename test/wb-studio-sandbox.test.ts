@@ -968,7 +968,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(html).toContain("#sbRaw>summary,#sbErr>summary,#sbHistory>summary,#sbService>summary{color:var(--ink)}")
       // 帮助文字里有运行历史那一条:说全了「参数只记键名」,也说了最多留几条;原因标签是宿主回的原值、记之前过了换参数值,也照实写了(总审查意见第 17、18 条)。
       // 这个数在帮助文字里是写死的(页面模板只许插值 process 这类全局变量,插模块里的常量会让对外面快照那组用例求值不了),所以这里拿它和 SANDBOX_HISTORY_MAX 比:常量改了这儿就红
-      expect(html).toContain("运行历史:面板下方的「🕘 运行历史」每跑完一次试运行多一条,记时间、结论、退出码和七步各自的状态;参数只记名字(键名,最多列前 50 个)、不记值,不含插件返回的数据和事件原文。原因标签是宿主回的一个代号,面板在后面附中文名:里面和这次参数值相同的片段换成 <参数已略去>再记,认得出是长参数值的半截时整条不记;插件只把参数的一小段拼进去的,工坊认不出来。历史只在内存里,工坊重启就没有了;最多留 " + sandboxEvents.SANDBOX_HISTORY_MAX + " 条,满了挤掉最旧的。")
+      expect(html).toContain("运行历史:面板下方的「🕘 运行历史」每跑完一次试运行多一条,记时间、结论、退出码和七步各自的状态;参数只记名字(键名,最多列前 50 个)、不记值,不含插件返回的数据和事件原文。原因标签是宿主回的一个代号,面板在后面附中文名:里面和这次参数值相同的片段换成 <参数已略去>再记,认得出是长参数值的半截时,原因标签这一项不记(换成一句占位);插件只把参数的一小段拼进去的,工坊认不出来。历史只在内存里,工坊重启就没有了;最多留 " + sandboxEvents.SANDBOX_HISTORY_MAX + " 条,满了挤掉最旧的。")
       // 二期·两次对比:帮助文字里那一条整句在;样式里勾选框那几条在(文字是正文色;状态色一处都没有加)。表画在运行历史那一块里,不另加 id;
       // 按钮的字样、标记之间的脚本没有禁用字样,由下面「标记之间的脚本」那两圈循环管
       expect(html).toContain("两次对比:展开「运行历史」,在两条记录前面勾上「用来对比」,点「对比选中的两条」,两条并排成一张表,不一样的格子标着「变了」(一次只比两条:勾第三条时最早勾的那条自动取消)。比的是退出码、七步各自的状态、原因标签这些,不比插件返回的数据。")
@@ -1063,7 +1063,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       // 二期·复现包:按钮的字样在标记之间的脚本里;帮助文字里那一条整句在(说「不含」的只有插件返回的数据和事件原文这两样真的没有的;
       // 参数值不说「不含」);固定的第一句一字不改;复现包那一段自己不发请求(包在页面上现算,只进剪贴板,24p 核的是行为)
       expect(seg).toContain("'复制复现包'")
-      expect(seg).toContain("⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。")
+      expect(seg).toContain("⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。")
       // 提醒的最后一句是固定的「不会自动复制」(说清这里只是预览、点了「📋 复制」才进剪贴板):常量在,画预览框时总把它放在最后
       // (复看截图时指出预览里没说这一句;画出来的次序由 29p 起的几条核)
       expect(seg).toContain("const SB_REPRO_MANUAL='ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。'")
@@ -1214,7 +1214,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(manual).toContain(squash("- 「让 AI 帮我修」放进输入框的那段话带着 forge 记下的说明原文和本机路径:说明原文里和这次参数值逐字相同的片段已换成占位,留着长参数值的半截的整段不带,刷新页面之后没法核的也整段不带;插件只打印了参数的一小段、改了大小写或者做了运算的,工坊认不出来,那一段可能还在。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话只该待在输入框里,不要往公开的地方贴。只有你按了发送,它才会离开这台机器:"))
       // 使用说明第 5 条第 4)、5) 项照实写了(总审查意见第 1、2、3、18 条;零基础用户审读意见之后改成白话):原因标签记之前过换参数值、键名最多列 50 个;
       // 报错原文整段不带的两种;用户名怎么换的(完整的规则在帮助文字的「复现包」那一条,这里是要点)
-      expect(manual).toContain(squash("原因标签里要是带着参数值,记之前先换成占位;只带着长参数值的半截的,整条不记(插件只把参数的一小段拼进去的,工坊认不出来)。"))
+      expect(manual).toContain(squash("原因标签里要是带着参数值,记之前先换成占位;只带着长参数值的半截的,原因标签这一项不记、换成一句占位(插件只把参数的一小段拼进去的,工坊认不出来)。"))
       expect(manual).toContain(squash("和参数的键名(只记名字,不记值;键名最多列前 50 个)"))
       expect(manual).toContain(squash("和参数值逐字相同的片段换成 <参数已略去>,里面留着长参数值的一大段的整段不带;刷新页面之后工坊手里没有这次的参数、核对不了,报错原文整段不带。"))
       expect(manual).toContain(squash("路径里「Users\\你的用户名\\」那一段换成 <用户>(带空格的用户名只换到空格前;汉字名后面直接跟着别的字的,那些字跟着一起换),别的地方出现的名字换不了。"))
@@ -2324,7 +2324,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     const reproBox = (w: PageWorld) => w.els.sbPreview.all().find((e) => e.tagName === "input")
     /** 预览框里的提醒条(第一层里面带 sb-note 类的那几个),每条的文字 */
     const reproNotes = (w: PageWorld) => w.els.sbPreview.all().filter((e) => e.className.startsWith("sb-note")).map((e) => e.textContent)
-    const REPRO_FIXED = "⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。"
+    const REPRO_FIXED = "⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。"
     /** 提醒里最后一句(固定的,总在最下面):说清这里只是预览、点了「📋 复制」才进剪贴板、不会自动复制
      *  (复看截图时指出预览里没说这一句;和「让 AI 帮我修」预览里那句「不会自动发送」同一个位置)。和页面的 SB_REPRO_MANUAL 逐字相同 */
     const REPRO_MANUAL = "ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。"
@@ -2395,6 +2395,9 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       // 最后一句:只是预览、点了「📋 复制」才进剪贴板、不会自动复制(勾没勾「带上参数值」都在)
       expect(reproNotes(w)[4]).toBe(REPRO_MANUAL)
       expect(reproNotes(w).at(-1)).toBe(REPRO_MANUAL)
+      // 出处说实话(收尾时改的):提醒里不把说明原文说成「插件报错原文」—— 它是 forge 记下的,多半是插件抛出来的,可也可能是 forge、宿主写的。
+      // 固定的第一句也在 reproNotes 里,以前只钉了它的字,没管它说得对不对
+      for (const bad of ["插件报错原文", "插件自己写的", "报错原文是插件"]) expect(reproNotes(w).join("\n"), `提醒里不该有:${bad}`).not.toContain(bad)
       // 勾选框:灰着,原因写在提示里;文字是「带上参数值」
       const cb = card.childNodes[6].childNodes[0]
       expect([card.childNodes[6].tagName, cb.tagName, cb.type, cb.checked, cb.disabled, cb.title]).toEqual(["label", "input", "checkbox", false, true, "刷新页面后这次的参数值没有保留"])
@@ -3365,7 +3368,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(reply.storage).toBe("memory")
       expect(reply.max).toBe(50)
       expect(text(fixed[0])).toBe("历史只存在内存里:工坊重启就没有了,也不会写进任何文件。最多留 50 条,满了挤掉最旧的。")
-      const NOTE = "每条记的有:时间、结论、插件、入口、参数的键名(不记值)、最长等待、有没有带 --yes、退出码、进程退出码、事件状态、归因、原因标签、宿主里的运行状态、是否已取消、HTTP 码、七步各自的状态、装载方式、日志路径和结果目录,另有运行编号和有没有行没存下;不记事件原文、说明文字、插件返回的数据和 stderr。原因标签是宿主回的原值:里面和这次参数值相同的片段已换成 <参数已略去>,认得出是长参数值的半截时整条不记;插件只把参数的一小段拼进去的,工坊认不出来。"
+      const NOTE = "每条记的有:时间、结论、插件、入口、参数的键名(不记值)、最长等待、有没有带 --yes、退出码、进程退出码、事件状态、归因、原因标签、宿主里的运行状态、是否已取消、HTTP 码、七步各自的状态、装载方式、日志路径和结果目录,另有运行编号和有没有行没存下;不记事件原文、说明文字、插件返回的数据和 stderr。原因标签是宿主回的原值:里面和这次参数值相同的片段已换成 <参数已略去>,认得出是长参数值的半截时,原因标签这一项不记(换成一句占位);插件只把参数的一小段拼进去的,工坊认不出来。"
       expect(text(fixed[1])).toBe(NOTE)
       // 「记的有」要把摘要的字段逐样列全(评审意见:写成「只记」又列不全,就是说了假话)。守卫不拿整句做包含判断:
       // 「插件」「退出码」在后半句的「插件返回的数据」「进程退出码」里也出现,拿整句做 toContain 的话,清单里删掉这两样也不会红。
@@ -5555,7 +5558,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     const DONE_RESTART_START_ONLY = "✅ 重启命令跑完了:没有在跑的记录(工坊看的,沙箱文件夹里没有 sandbox.json),所以只执行了启动;forge 报告 status=ok、退出码 0。" + NOW
     const UNCONFIRMED = "⚠ 停止沙箱服务之后,没能确认它已经退出(工坊看了沙箱文件夹,状态文件还在,不是事件)。端口可能还被它占着:先看下面的表,再决定要不要手动处理。"
     const KILLED = "⏹ 这次启动沙箱服务已经按你的要求停掉了(工坊记的,不是事件)。"
-    const RUNNING_WHY = "服务已经在跑:要换一个就点「🔁 重启沙箱服务」。"
+    const RUNNING_WHY = "服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。"
     const STALE_WHY = "有在跑的记录但连不上:先点「⏹ 停止沙箱服务」,停干净了再启动。"
     const STOPPED_WHY = "沙箱服务没有在跑的记录,没有可停的。"
     // 试运行在这一页上跑着(页面接着它,这一页上就有它的「⏹ 按 PID 停止」)/ 试运行是别的页签点的(这一页上没有那个按钮,也不会自己解锁)
@@ -5589,6 +5592,13 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     const waitCalled = async (studio: Studio) => {
       for (let i = 0; i < 400 && !existsSync(join(studio.root, "fake-start-called")); i++) await sleep(25)
       return existsSync(join(studio.root, "fake-start-called"))
+    }
+    /** 等假脚本的 start 把 sandbox.json 写出来(在调用标记之后几毫秒)。后面要靠「状态文件还在」说话的断言得等它:
+     *  不等的话「⏹ 按 PID 停止」可能赶在 Python 启动完、写文件之前就把进程收掉,那时没有状态文件,探出来是「没在跑」
+     *  (平时 taskkill 自己起得慢,赶不上;机器忙的时候红过一次 —— 2026-12-08,门禁和别的扫描同时跑) */
+    const waitState = async (studio: Studio) => {
+      for (let i = 0; i < 400 && !existsSync(join(studio.root, "sandbox.json")); i++) await sleep(25)
+      return existsSync(join(studio.root, "sandbox.json"))
     }
     const text = (el: FakeEl) => el.textContent
     const button = (root: FakeEl, re: RegExp) => root.all().find((e) => e.tagName === "button" && re.test(e.textContent))
@@ -6135,6 +6145,8 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         const w2 = await open(s, { fail: pass })
         await click(w2, /启动沙箱服务/)
         expect((w2.inst.op as Rec).alive).toBe(true)
+        // 前提:start 已经把 sandbox.json 写出来了(下面「有记录但连不上」靠的是状态文件还在、端口上没人应)
+        expect(await waitState(s), "假脚本的 start 写出了 sandbox.json(start-hang 是写完才挂着)").toBe(true)
         await click(w2, /按 PID 停止/)
         expect(w2.confirms.at(-1)).toBe(ASK_KILL)
         expect(posts.at(-1)).toBe("/api/sandbox/stop " + JSON.stringify({ runId: (w2.inst.op as Rec).id }))

@@ -576,7 +576,7 @@ describe("截图探针:两次对比的三个页面帮手(histCheck / histCount /
 
 const REPRO_PACK = listOf("REPRO_PACK")
 const REPRO_PACK_VALUES = listOf("REPRO_PACK_VALUES")
-const REPRO_FIXED = "⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。"
+const REPRO_FIXED = "⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。"
 /** 提醒的最后一句(固定的,总在最下面;2026-12-08 复看截图时指出以前没有这一句):说清只是预览、点了「📋 复制」才进剪贴板、不会自动复制。
  *  和页面的 SB_REPRO_MANUAL 逐字相同(页面那边的整句由 test/wb-studio-sandbox.test.ts 钉着,这边核探针的清单) */
 const REPRO_MANUAL = "ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。"
@@ -638,7 +638,7 @@ describe("截图探针:复现包的截前核对(REPRO_PACK、REPRO_PACK_VALUES,p
       ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
       ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
       ["#sbPreview", "is", "el.querySelectorAll('.sb-note').length >= 3"],
-      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
       ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里的参数写成了占位'))"],
       ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.startsWith('🗂') && n.textContent.includes('默认保留 7 天'))"],
       REPRO_MANUAL_RULE,
@@ -655,7 +655,7 @@ describe("截图探针:复现包的截前核对(REPRO_PACK、REPRO_PACK_VALUES,p
       ["#sbPreview", "shown"],
       ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
       ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
-      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
       ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里带上了参数值(参数里可能有隐私)'))"],
       ["#sbPreview", "is", "![...el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('复现命令里的参数写成了占位'))"],
       ["#sbPreview", "is", "[...el.querySelectorAll('.sb-note')].some((n) => n.textContent.startsWith('🗂') && n.textContent.includes('默认保留 7 天'))"],
@@ -702,7 +702,7 @@ describe("截图探针:复现包的截前核对(REPRO_PACK、REPRO_PACK_VALUES,p
     expect(onBad.some((x) => x.includes("!el.querySelector('input[type=checkbox]').checked"))).toBe(true)
     // 不变的那几条两份都过:固定那句、forge 落盘的提醒、没有隐私哨兵、没有 export 的痕迹
     for (const bad of [offBad, onBad]) {
-      for (const keep of ["⚠ 里面有本机路径和插件报错原文", "默认保留 7 天", "SB-PRIVACY-", "(result|items|success|count|json_keys|trigger_response|export_item_id)"]) {
+      for (const keep of ["⚠ 里面有本机路径和 forge 记下的报错原文", "默认保留 7 天", "SB-PRIVACY-", "(result|items|success|count|json_keys|trigger_response|export_item_id)"]) {
         expect(bad.some((x) => x.includes(keep)), "不该报的报了:" + keep).toBe(false)
       }
     }
@@ -737,7 +737,7 @@ describe("截图探针:复现包的截前核对(REPRO_PACK、REPRO_PACK_VALUES,p
     expect(one(few, REPRO_NOW_OFF_KEY)).toContain(`el.querySelectorAll('.sb-note')].some((n) => n.textContent.includes('${REPRO_NOW_OFF_KEY}'))`)
     const quiet = reproPage()
     quiet.fixed.own = REPRO_FIXED.replace(",贴到公开的 issue 前看一眼", "") // 少了后半句也算
-    expect(one(quiet, "贴到公开的 issue 前看一眼")).toBe("#sbPreview .sb-note 上这句话不成立:el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'")
+    expect(one(quiet, "贴到公开的 issue 前看一眼")).toBe("#sbPreview .sb-note 上这句话不成立:el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'")
     // 没有落盘提醒
     const noKeep = reproPage()
     noKeep.card.kids.splice(noKeep.card.kids.indexOf(noKeep.keep), 1)
@@ -1272,7 +1272,7 @@ function withService(p: ReturnType<typeof servicePage>) {
 describe("截图探针:服务状态的启停的五个页面帮手(svcTitle / svcLines / svcButton / svcClick / svcWait)", () => {
   // 只是喂给替身页面的一行字(和页面上现在的写法保持一致,审查意见后改过措辞)
   const DONE_STOP = "✅ 停止命令跑完了:forge 的停止命令正常结束(事件 status=ok、退出码 0),sandbox.json 已不在(工坊看的,不是事件)。服务现在在不在,以下面探到的为准。"
-  const WHY = "服务已经在跑:要换一个就点「🔁 重启沙箱服务」。"
+  const WHY = "服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。"
 
   test("svcTitle 是摘要行的文字;svcLines 是按钮行下面那几层(不含表、不含按钮行和固定说明)", () => {
     const p = servicePage({ lines: [DONE_STOP, "⚠ 另一句"], state: "没在跑" })
@@ -1886,7 +1886,7 @@ describe("截图探针:两次对比自己再核的几条(COMPARE_ROWS,p2-02、p2
 
 const SVC_TITLE = "🔁 服务状态 · 🟢 在跑 · 启动、停止、重启的按钮在这一块里面(点开才看得见)"
 const SVC_FIXED_TAIL = "这一块是工坊自己读沙箱文件夹里的 sandbox.json、按端口探宿主得到的,都不是事件。"
-const SVC_WHY = "服务已经在跑:要换一个就点「🔁 重启沙箱服务」。"
+const SVC_WHY = "服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。"
 /** 三列表 12 行的项目名和每一行的来源(页面上的原话,先后照 sbRenderService) */
 const SVC_ROW_NAMES = ["进程号(pid)", "端口", "启动时间", "模式(mode)", "源码目录(repo)", "日志文件(log,只显示路径,工坊没读它)", "沙箱根(root)", "这个进程号上有没有进程", "/health", "/plugins", "/plugin/status", "探测时间"]
 const SVC_FILE_SRC = "读自沙箱文件夹里的 sandbox.json"
@@ -1947,7 +1947,7 @@ describe("截图探针:服务状态的截前核对(serviceRules(pid, port),p2-05
       ["#sbServiceTitle", "is", "el.textContent.trim() === '🔁 服务状态 · 🟢 在跑 · 启动、停止、重启的按钮在这一块里面(点开才看得见)'"],
       ["#sbServiceBody", "has", "这一块是工坊自己读沙箱文件夹里的 sandbox.json、按端口探宿主得到的,都不是事件。"],
       ["#sbServiceBody", "is", "[...el.querySelectorAll('button')].map(function(b){return b.textContent.trim()+(b.disabled?'(灰)':'')}).join('|') === '▶ 启动沙箱服务(灰)|⏹ 停止沙箱服务|🔁 重启沙箱服务|🔄 刷新状态'"],
-      ["#sbServiceBody", "is", "el.querySelector('.sb-acts button').title === '服务已经在跑:要换一个就点「🔁 重启沙箱服务」。'"],
+      ["#sbServiceBody", "is", "el.querySelector('.sb-acts button').title === '服务已经在跑:想重新启动它就点「🔁 重启沙箱服务」。'"],
       ["#sbServiceBody", "no", "启动命令跑完了"],
       ["#sbServiceBody", "no", "这次启停的事件"],
       ["#sbServiceBody", "no", "按 PID 停止"],
@@ -2081,7 +2081,7 @@ describe("截图探针:四套主题的合图自己再核的几条(THEME_SET,p2-0
       ["#sbPreview", "shown"],
       ["#sbPreview", "is", "el.children.length === 1 && el.firstElementChild.className === 'sb-preview'"],
       ["#sbPreview .sb-preview-t", "is", "el.textContent.trim() === '📋 复现包:先看一眼再复制'"],
-      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。'"],
+      ["#sbPreview .sb-note", "is", "el.textContent.trim() === '⚠ 里面有本机路径和 forge 记下的报错原文,贴到公开的 issue 前看一眼。'"],
       REPRO_MANUAL_RULE,
       ["#sbPreview pre", "is", "el.textContent.startsWith('【试运行复现包】(工坊 · 试运行沙箱)\\n')"],
       ["#sbPreview pre", "has", "--args <参数已略去> --json"],

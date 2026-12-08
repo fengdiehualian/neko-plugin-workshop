@@ -296,21 +296,30 @@ def main():
     with zipfile.ZipFile(a.out, "a", zipfile.ZIP_DEFLATED) as z:
         z.writestr("BUILD_INFO.json", json.dumps(info, ensure_ascii=False, indent=1) + "\n")
 
+    def reject(message):
+        # 拒出包时把这一轮打出来的包也删掉,和开头删旧包是同一个道理(2026-12-08 实测:被拒的包留在原地,
+        # BUILD_INFO 和版本号都对,下一步打 exe 的那两道核对拦不住它)。删不掉就在那句后面说明包还在
+        try:
+            os.remove(a.out)
+        except OSError as e:
+            sys.exit("%s\n(被拒的包没能删掉,先手动删除再重跑:%s,%s)" % (message, a.out, e))
+        sys.exit("%s\n(被拒的包已删除:%s)" % (message, a.out))
+
     count, missing, small, leaked, clobber, outside = verify(a.out)
     if outside:
-        sys.exit(
+        reject(
             "载荷里出现白名单之外的条目,拒绝出包(%d 条):\n  %s\n"
             "  修:给 .gitattributes 加 export-ignore(改完先提交),或确认它属于运行时\n"
             "  并把前缀登记进 build_payload.py 的 allow_prefix(登记动作本身就是过一遍打包口径)。"
             % (len(outside), "\n  ".join(outside[:12]))
         )
     if missing or small:
-        sys.exit(
+        reject(
             "载荷不完整,拒绝出包!\n  缺条目:%s\n  体积异常:%s\n  (历史上就因缺 _zcode 少打 30MB,别放过)"
             % (missing, small)
         )
     if leaked:
-        sys.exit(
+        reject(
             "载荷里混进了不该分发的内容,拒绝出包!\n  命中:%s\n"
             "  market-corpus 是第三方源码(实测 GPL/AGPL/未声明占多数),按 THIRD_PARTY_NOTICES.md 的口径不打包分发;"
             "tools/probes 里是本机排查脚本(含路径线索)。\n"
@@ -319,7 +328,7 @@ def main():
             % ", ".join(sorted(set(leaked))[:6])
         )
     if clobber:
-        sys.exit(
+        reject(
             "载荷里带着本机配置文件,拒绝出包:%s\n"
             "  覆盖安装会把用户的端口/引擎口/模型/界面设定冲回开发机默认值(本轮实测踩到)。\n"
             "  修:在 .gitattributes 里给它加 export-ignore(改完要先提交,git archive 才认新属性)。"
