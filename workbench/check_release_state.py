@@ -168,7 +168,7 @@ def check_manifest(label, rows, ev, expect, local_size, local_sha, name=MANIFEST
     fails = 0
     clash = sorted({str(n) for n in names if n in forbidden})
     if clash:
-        fails += line("清单与分卷并存", False, "码云发行版上有分卷,却还放着 %s:v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装,删掉它" % clash)
+        fails += line("清单与分卷并存", False, "码云发行版上有分卷,却还放着 %s:GitHub 那份清单取不到时,v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装,删掉它" % clash)
     found = [x for x in rows if x.get("name") == name]
     if len(found) != 1:
         # 名字相近但不是精确名的(比如手滑传成了 Manifest.json)顺带点出来:客户端只认精确名,差一个字符就等于没有

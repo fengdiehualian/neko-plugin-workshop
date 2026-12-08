@@ -1452,8 +1452,9 @@ export const UPDATE_TRUST = {
   pubkey: "MCowBQYDK2VwAyEAkNXfon/rHVzO59Ldq8O2ZH67W+bVu1/OeN2yVZpszzE=",
   manifestAsset: "N.E.K.O.PluginWorkshop-Manifest.json",
   // 码云发行版上带着分卷时,签名清单改用这个名字(内容与标准名的那份一字不差)。
-  // 因为 v1.2.89 及以前的客户端会把 .partN 当候选,拿第一卷去核标准名的清单,核不上就判「清单不可信」——
-  // 那是连 GitHub 通道一起拒掉的硬失败。老客户端不认这个新名字,有分卷的发行版上就不会出这件事;
+  // v1.2.89 及以前的客户端会把 .partN 当候选,拿第一卷去核标准名的清单,核不上就判「清单不可信」—— 那是连 GitHub 通道
+  // 一起拒掉的硬失败。它平时先核 GitHub 那份、验过就不再看码云这份,要到「GitHub 的清单取不到」时才会撞上;
+  // 而那种网络下,正是码云该顶用的时候。老客户端不认这个新名字,有分卷的发行版上就不会出这件事;
   // 所以同一个码云发行版上,分卷与标准名的清单不能并存(发布脚本按这个规矩放,发布后核对脚本会查)
   volumeManifestAsset: "N.E.K.O.PluginWorkshop-Manifest-volumes.json",
 }

@@ -115,7 +115,8 @@ describe("码云分卷(v1.2.90 起):清单核的是拼出来的整包;卷对不�
     expect(p.ok, p.reason).toBe(true)
     expect(p.trustRoot).toBe("manifest")
     expect(p.channels).toEqual(["gitee"])
-    // 老写法(拿第一卷去核)正是对不上的那一种:v1.2.89 及以前的客户端因此见不得「分卷 + 标准名清单」
+    // 老写法(拿第一卷去核)正是对不上的那一种:GitHub 的清单取不到时,v1.2.89 及以前的客户端就这样去核码云上标准名的那份,
+    // 所以有分卷的发行版上不能放标准名的清单(放的是老客户端不认的「分卷清单」)
     expect(verifyUpdateManifest(GOOD, { version: GOOD_VERSION, asset: s.assets[0].name, size: s.assets[0].size as number }, TEST_PUB).ok).toBe(false)
   })
 

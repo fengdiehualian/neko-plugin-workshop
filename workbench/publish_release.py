@@ -8,7 +8,8 @@ r"""通用发布脚本:推 tag → GitHub Release+资产 → Gitee 发行版+附
 清单能用客户端内置公钥验签(发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签)。
 码云单个附件上限 100 MB:安装包装得下就整包传;装不下(v1.2.89 起是这样)就按字节顺序切成几卷传(.part1、.part2 …),
 客户端下齐后拼回整包、拿签名清单核对(切法在 release_tls.volume_plan)。带分卷的码云发行版上,签名清单换一个文件名放
-(N.E.K.O.PluginWorkshop-Manifest-volumes.json):老客户端拿第一卷去核标准名的清单会整体拒装(见 do_gitee / do_manifest)。
+(N.E.K.O.PluginWorkshop-Manifest-volumes.json):GitHub 那份清单取不到时,老客户端(v1.2.89 及以前)拿第一卷去核码云上标准名的清单会整体拒装
+(见 do_gitee / do_manifest)。
 """
 import argparse
 import hashlib
@@ -329,8 +330,9 @@ def main():
                 format(len(blob), ","), GITEE_ATTACHMENT_MAX // (1024 * 1024), len(plan), VOLUME_MAX // (1024 * 1024)))
             for no, off, ln in plan:
                 vname = volume_name(NAME, no)
-                body, ctype = multipart(tok, vname, blob[off:off + ln])
-                c, res = gitee(f"releases/{gid}/attach_files", raw=body, method="POST", ctype=ctype)
+                # 变量名别叫 body:那是外层「发布说明正文」的名字,在这里一赋值它就成了局部变量,上面建发行版那几行会读不到
+                form, form_type = multipart(tok, vname, blob[off:off + ln])
+                c, res = gitee(f"releases/{gid}/attach_files", raw=form, method="POST", ctype=form_type)
                 print("  Gitee 上传 %s(%s 字节):" % (vname, format(ln, ",")), c)
                 if c not in (200, 201):
                     return "分卷 %s 上传失败 HTTP %s %s" % (vname, c, str(res)[:160])
@@ -340,8 +342,8 @@ def main():
             for x in have:
                 if x.get("name") == NAME:
                     gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
-        body, ctype = multipart(tok, NAME, blob)
-        c, res = gitee(f"releases/{gid}/attach_files", raw=body, method="POST", ctype=ctype)
+        form, form_type = multipart(tok, NAME, blob)
+        c, res = gitee(f"releases/{gid}/attach_files", raw=form, method="POST", ctype=form_type)
         print("  Gitee 上传:", c, str(res)[:90])
         if c not in (200, 201):
             return "附件上传失败 HTTP %s %s" % (c, str(res)[:160])
@@ -403,8 +405,8 @@ def main():
             if c not in (200, 201):
                 errs.append("GitHub 清单上传 HTTP %s %s" % (c, str(res)[:120]))
         # 码云:作为附件。发行版上是分卷时改用「分卷清单」的名字:老客户端(v1.2.89 及以前)会把 .partN 当候选,
-        # 拿第一卷去核标准名的清单,核不上就整体拒装 —— 所以带分卷的发行版上不能留标准名的清单
-        # (两份内容一字不差,只是文件名不同;为什么见 release_tls.VOLUMES_MANIFEST_NAME)
+        # GitHub 那份清单取不到时会拿第一卷去核码云这份标准名的清单,核不上就整体拒装 ——
+        # 所以带分卷的发行版上不能留标准名的清单(两份内容一字不差,只是文件名不同;为什么见 release_tls.VOLUMES_MANIFEST_NAME)
         gname = VOLUMES_MANIFEST_NAME if volume_plan(len(blob)) else MANIFEST_NAME
         code, rel = gitee(f"releases/tags/{tag}")
         gid = (rel or {}).get("id") if isinstance(rel, dict) else None
@@ -415,8 +417,8 @@ def main():
             for x in (att if isinstance(att, list) else []):
                 if x.get("name") in (MANIFEST_NAME, VOLUMES_MANIFEST_NAME):
                     gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
-            mb, mctype = multipart(tok, gname, mblob, ctype="application/json")
-            c, res = gitee(f"releases/{gid}/attach_files", raw=mb, method="POST", ctype=mctype)
+            mb, mtype = multipart(tok, gname, mblob, ctype="application/json")
+            c, res = gitee(f"releases/{gid}/attach_files", raw=mb, method="POST", ctype=mtype)
             print("  码云清单上传(%s):" % gname, c, str(res)[:80])
             if c not in (200, 201):
                 errs.append("码云清单上传 HTTP %s %s" % (c, str(res)[:120]))

@@ -401,7 +401,7 @@ describe("发布收尾核对 check_release_state.py(issue #27):签名清单进�
     expect(r.out).toContain("不一致")
     expect(r.rc).toBe(1)
   }, T)
-  rt("有分卷的码云发行版上还放着标准名的清单:「清单与分卷并存」失败 —— v1.2.89 及以前的客户端拿第一卷去核它会整体拒装", () => {
+  rt("有分卷的码云发行版上还放着标准名的清单:「清单与分卷并存」失败 —— GitHub 那份清单取不到时,v1.2.89 及以前的客户端拿第一卷去核它会整体拒装", () => {
     const s = volumeScene("gitee-vol-clash", (x) => {
       x.gtAtt.push({ name: MANIFEST_NAME, browser_download_url: pathToFileURL(join(x.dir, "manifest.json")).href })
     })
@@ -598,6 +598,146 @@ print("##JSON##" + json.dumps({
 }, ensure_ascii=True))
 `
 
+// publish_release.py 的 main() 整个真跑一遍,传输层换成进程内的假的:每一条 HTTP 请求按地址记进 state,上传的字节留着自己拼。
+// 签名用的是测试钥匙(sign 那一次补上 --pub,让它自验得过;清单核对也拿测试公钥真验,不放水)。vmax 大于 0 时把卷上限调小。
+const PUBLISH_MAIN_PRELUDE = String.raw`
+import sys, os, io, json, base64, re, hashlib, contextlib, importlib.util, subprocess, shutil
+ROOT_DIR, WORK = sys.argv[1], sys.argv[2]
+IN = json.loads(base64.b64decode(sys.argv[3]).decode("utf-8"))
+sys.path.insert(0, os.path.join(ROOT_DIR, "workbench"))
+import release_tls as tls
+if IN["vmax"] > 0:
+    tls.VOLUME_MAX = IN["vmax"]
+_spec = importlib.util.spec_from_file_location("pubrel", os.path.join(ROOT_DIR, "workbench", "publish_release.py"))
+p = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(p)
+# 脚本把签出来的清单写在 <仓库>/build/ 下:把它眼里的「仓库」换成临时目录里的一份(只放它要用的两个文件),
+# 测试就不去动真仓库的 build/
+rd = os.path.join(WORK, "repo")
+os.makedirs(os.path.join(rd, "workbench"))
+shutil.copy(os.path.join(ROOT_DIR, "package.json"), rd)
+shutil.copy(os.path.join(ROOT_DIR, "workbench", "update_sign.cjs"), os.path.join(rd, "workbench"))
+p.REPO_DIR = rd
+with open(IN["exe"], "rb") as f:
+    BLOB = f.read()
+NAME, MANIFEST, VOLUMES_MANIFEST = p.NAME, "N.E.K.O.PluginWorkshop-Manifest.json", tls.VOLUMES_MANIFEST_NAME
+state = {"gh_release": None, "gh_assets": [], "gt_release": None, "gt_assets": [], "next_id": 100}
+
+def multipart_file(raw):
+    head = raw[:400].decode("latin1")
+    name = re.search(r'filename="([^"]+)"', head).group(1)
+    boundary = re.search(r"--(----neko[0-9a-f]+)", head).group(1)
+    start = raw.index(b"\r\n\r\n", raw.index(b'filename="')) + 4
+    end = raw.index(("\r\n--" + boundary + "--").encode("latin1"), start)
+    return name, raw[start:end]
+
+def fake_call(url, data=None, method="GET", ctype="application/json", raw=None, headers=None, timeout=900):
+    if "api.github.com" in url or "uploads.github.com" in url:
+        if method == "POST" and url.endswith("/releases"):
+            state["gh_release"] = {"id": 11}
+            return 201, dict(state["gh_release"])
+        if "/releases/tags/" in url:
+            return (200, dict(state["gh_release"])) if state["gh_release"] else (404, "Not Found")
+        if method == "PATCH":
+            return 200, dict(state["gh_release"])
+        if url.endswith("/assets") and method == "GET":
+            return 200, [dict(a) for a in state["gh_assets"]]
+        if "uploads.github.com" in url and method == "POST":
+            name = url.split("name=")[1]
+            state["gh_assets"] = [a for a in state["gh_assets"] if a["name"] != name]
+            state["gh_assets"].append({"id": state["next_id"], "name": name, "size": len(raw), "blob": raw, "url": url})
+            state["next_id"] += 1
+            return 201, {"id": state["next_id"], "size": len(raw)}
+        if method == "DELETE":
+            return 204, ""
+        return 404, "Not Found"
+    if "gitee.com" in url:
+        if method == "POST" and url.endswith("/releases"):
+            state["gt_release"] = {"id": 7}
+            return 201, dict(state["gt_release"])
+        if "/releases/tags/" in url:
+            return (200, dict(state["gt_release"])) if state["gt_release"] else (200, "null")
+        if method == "PATCH":
+            return 200, dict(state["gt_release"])
+        if url.endswith("/attach_files") and method == "GET":
+            return 200, [dict(a) for a in state["gt_assets"]]
+        if url.endswith("/attach_files") and method == "POST":
+            name, content = multipart_file(raw)
+            state["gt_assets"].append({"id": state["next_id"], "name": name, "size": len(content), "blob": content})
+            state["next_id"] += 1
+            return 201, {"id": state["next_id"], "name": name}
+        if "/attach_files/" in url and method == "DELETE":
+            aid = int(url.rsplit("/", 1)[1])
+            state["gt_assets"] = [a for a in state["gt_assets"] if a["id"] != aid]
+            return 204, ""
+        return 404, "Not Found"
+    raise AssertionError("unexpected url " + url)
+
+class FakeGit:
+    def __init__(self, stdout=""):
+        self.stdout, self.stderr, self.returncode = stdout, "", 0
+
+p.call = fake_call
+p.cred = lambda host: "fake-token"
+p.git_nocred = lambda args, cwd=None: FakeGit("0" * 40 if args and args[0] == "rev-parse" else "")
+p.git_tls_run = lambda args, cwd=None, timeout=0: FakeGit()
+p.resolve_git = lambda: "git"
+p.resolve_node = lambda: IN["node"]
+_real_run = subprocess.run
+def run_with_pub(cmd, *a, **kw):
+    if isinstance(cmd, list) and cmd and "sign" in cmd:
+        cmd = list(cmd) + ["--pub", IN["pub"]]
+    return _real_run(cmd, *a, **kw)
+p.subprocess.run = run_with_pub
+p.time.sleep = lambda seconds: None   # 脚本失败后的重试间隔:这里不等,让它失败得快一点
+_real_verify = p.verify_manifest
+p.verify_manifest = lambda mpath, repo_dir, pub_file="": _real_verify(mpath, repo_dir, pub_file or IN["pub"])
+
+def run_once():
+    sys.argv = ["publish_release.py", "--exe", IN["exe"], "--notes", IN["notes"]]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = p.main()
+    return rc, buf.getvalue()
+
+def snapshot():
+    def claims_ok(rows, name):
+        for a in rows:
+            if a["name"] == name:
+                m = tls.manifest_claims(a["blob"])
+                return m["sha256"].upper() == hashlib.sha256(BLOB).hexdigest().upper() and m["size"] == len(BLOB)
+        return False
+    whole = [a["blob"] == BLOB for a in state["gh_assets"] + state["gt_assets"] if a["name"] == NAME]
+    merged = b"".join(a["blob"] for a in state["gt_assets"] if tls.volume_no(a["name"], NAME))
+    return {"gh": sorted(a["name"] for a in state["gh_assets"]),
+            "gt": [a["name"] for a in state["gt_assets"]],
+            "volumes": [a["size"] for a in state["gt_assets"] if tls.volume_no(a["name"], NAME)],
+            "merged_is_installer": (merged == BLOB) if merged else None,
+            "whole_ok": all(whole) if whole else None,
+            "gh_manifest_ok": claims_ok(state["gh_assets"], MANIFEST),
+            "gt_manifest_ok": claims_ok(state["gt_assets"], MANIFEST) or claims_ok(state["gt_assets"], VOLUMES_MANIFEST)}
+
+rc1, out1 = run_once()
+first = snapshot()
+rc2, out2 = run_once()
+rerun = snapshot()
+print("##JSON##" + json.dumps({"rc": [rc1, rc2], "first": first, "rerun": rerun, "out": out1[-700:] + " || " + out2[-500:]}, ensure_ascii=True))
+`
+
+/** 跑一遍 PUBLISH_MAIN_PRELUDE:dir 里放一份假安装包和一份更新说明,vmax 是调小后的卷上限(0 = 不调)。 */
+function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; rerun: any; out: string } {
+  if (!PY.path) throw new Error(TOOLS)
+  const K = keys()
+  rmSync(dir, { recursive: true, force: true })
+  const exe = fakeSetup(dir)
+  const notes = join(dir, "notes.md")
+  writeFileSync(notes, "release notes for the main() dry run\n", "utf8")
+  const r = spawnSync(PY.path, [...PY_ARGS, "-X", "utf8", "-", ROOT, dir, Buffer.from(JSON.stringify({ exe, notes, vmax, node: NODE.path, pub: K.pubA })).toString("base64")], {
+    input: PUBLISH_MAIN_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 180000,
+  })
+  return emitted(r) as { rc: number[]; first: any; rerun: any; out: string }
+}
+
 describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", () => {
   function runPublish(args: string[]) {
     if (!PY.path) throw new Error(TOOLS)
@@ -662,6 +802,32 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     // 不给测试公钥就是拿仓库里真正的客户端内置公钥验:测试钥匙签的清单必须过不了(发布机的钥匙与内置公钥不是一对时的情形)
     expect(got.wrong_key.join(" ")).toContain("客户端内置公钥验签不过")
     expect(got.unreadable.join(" ")).toContain("读不出来")
+  }, T)
+  // main() 以前完全没有真跑过的用例:只测它的前几道断言和 manifest_problems()。v1.2.90 给码云加分卷上传时就因此漏了一个
+  // 局部变量与外层重名的错(建发行版那一步直接抛异常)。这里把网络、git、凭据全换成进程内的假的,真跑 main() 两遍
+  // (第二遍是「发行版已存在」的重跑),只看它到底往两端传了什么。
+  rt("main() 真跑(假的传输层):安装包超过卷上限 → GitHub 整包 + 标准名清单;码云是连续的几卷 + 分卷清单,拼回去就是整包;重跑结果相同", () => {
+    const r = runPublishMain(join(WORK27, "publish-main-volumes"), 1000)
+    const { first, rerun } = r
+    expect(r.rc, r.out).toEqual([0, 0])
+    expect(first.gh).toEqual([MANIFEST_NAME, NAME])
+    expect(first.gt).toEqual([NAME + ".part1", NAME + ".part2", NAME + ".part3", NAME + ".part4", VOLUMES_MANIFEST_NAME])
+    // 3 KB 的假安装包按 1000 字节的卷上限:4 卷,只有最后一卷短
+    expect(first.volumes).toEqual([751, 751, 751, 749])
+    expect(first.merged_is_installer).toBe(true)
+    expect(first.gh_manifest_ok, "GitHub 上的清单说的就是这份 exe").toBe(true)
+    expect(first.gt_manifest_ok, "码云上的分卷清单与标准名的那份一字不差").toBe(true)
+    expect(rerun).toEqual(first)
+  }, T)
+  rt("main() 真跑(假的传输层):安装包装得下 → 两端都是整包 + 标准名清单,码云上没有分卷、也没有分卷清单", () => {
+    const r = runPublishMain(join(WORK27, "publish-main-single"), 0)
+    expect(r.rc, r.out).toEqual([0, 0])
+    expect(r.first.gh).toEqual([MANIFEST_NAME, NAME])
+    expect(r.first.gt).toEqual([NAME, MANIFEST_NAME])
+    expect(r.first.whole_ok, "两端上传的字节就是本地这份 exe").toBe(true)
+    expect(r.first.merged_is_installer).toBeNull()
+    expect(r.first.gh_manifest_ok && r.first.gt_manifest_ok).toBe(true)
+    expect(r.rerun).toEqual(r.first)
   }, T)
 })
 

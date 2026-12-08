@@ -7818,7 +7818,7 @@ async function resolveReleaseSources() {
     const vols = single ? null : volumeSet(all, SETUP_EXE_NAME)
     const list = single ? [single] : vols || []
     // 清单:整包照旧认标准名;分卷的发行版认「分卷清单」那个名字 —— 有分卷的发行版上不能放标准名的清单,
-    // 否则 v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装(见 UPDATE_TRUST.volumeManifestAsset)
+    // 否则 GitHub 那份清单取不到时,v1.2.89 及以前的客户端会拿第一卷去核它、核不上就整体拒装(见 UPDATE_TRUST.volumeManifestAsset)
     const man = all.find((a) => a.name === UPDATE_TRUST.manifestAsset)
       || (vols ? all.find((a) => a.name === UPDATE_TRUST.volumeManifestAsset) : undefined)
     if (list.length && j.tag_name) {
@@ -7898,7 +7898,7 @@ async function checkUpdate() {
     // 分卷与清单对不上的渠道(残卷、多卷、传重了):清单本身没问题,是这组卷不能用 —— 这一趟不用这个渠道,别的通道照常
     const usable = list.filter((s) => !s.unusable)
     for (const s of list) if (s.unusable) console.warn("[wb-studio] 这趟不用 " + s.source + " 通道:" + s.unusable)
-    if (!usable.length) throw new Error("码云上的安装包分卷与签名清单对不上(" + list[0].unusable + "),这一趟先不更新,稍后再试")
+    if (!usable.length) throw new Error("安装包分卷与签名清单对不上(" + list[0].unusable + "),这一趟先不更新,稍后再试")
     const plan = planUpdateTarget(usable, trust)
     const best = usable.find((s) => cmpVersion(s.version, plan.version) === 0) || usable[0]
     updateState.latest = plan.version || best.version
