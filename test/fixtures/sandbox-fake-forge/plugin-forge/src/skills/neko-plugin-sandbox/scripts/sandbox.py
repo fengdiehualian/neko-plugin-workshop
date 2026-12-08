@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""工坊测试用的假 sandbox.py —— 「试运行沙箱」面板端到端测试的替身（一期）。
+"""工坊测试用的假 sandbox.py —— 「试运行沙箱」面板端到端测试的替身（一期建，二期加了 start）。
 
 真脚本是 plugin-forge 的 skills/neko-plugin-sandbox/scripts/sandbox.py（main，4bdf1ce1），
-下文写的「sandbox.py:行号」都指它。这里只实现面板会调的三个子命令：stop、plugin-add、run。
+下文写的「sandbox.py:行号」都指它。这里只实现面板会调的四个子命令：stop、plugin-add、run、start。
 开关与真脚本一致：--json（写在子命令前后都行）、--root、--args、--timeout、--yes、--src；
 run 的其余开关（--port、--python、--keep-days 等）照真脚本收下：--port 进 start 事件的 detail，
---python 只影响 doctor / install 事件里的解释器路径，别的用不上。
+--python 只影响 doctor / install 事件里的解释器路径，别的用不上。start 的开关（--port、--timeout、
+--python、--plugin-startup-timeout、--no-isolate-home）也照真脚本收下：只有 --timeout 进失败时那句说明。
 
 **事件的形状照真脚本抄**：出口 _EventLog.emit、七步的先后、每一条带哪些键、键的先后、
 哪些键省略，都对得上 sandbox.py:1217-1237 与 1731-1948；判定逻辑（run_over_http、
@@ -17,18 +18,38 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
 
 **做什么、不做什么**
 - run：按入口 id 选剧本，往 stdout 一行一条吐事件，进程退出码等于最后一条事件的 exit_code。
-  不写盘、不起进程、不发请求；也不看沙箱里有没有这个插件（剧本只由入口 id 定）。
+  不写盘、不起进程、不发请求；也不看沙箱里有没有这个插件（剧本只由入口 id 定；只有 case.marker
+  另看沙箱根里的 run-fail / run-hang 两个标记，见「标记文件」）。
 - plugin-add：真的把 --src 复制到 <仓库目录>/plugin/plugins/<id>/。仓库目录取 <ROOT>/config.json
   的 repo，没有这个键就是 <ROOT>/repo（sandbox.py:64-67）。只写沙箱根以内：config.json 把 repo
   指到沙箱根外面时退 2，不像真脚本那样照写。
 - stop：只读、只删 <ROOT>/sandbox.json，从不查进程，更不杀进程。
-- 从不联网，从不起子进程。写盘只有两处：plugin-add 的复制、stop 删 sandbox.json。
+- start（二期，面板「服务状态」里的启动、重启会调，面板只传 --root 和 --json）：不起宿主、不等 /health、
+  不挑端口。先往沙箱根写 fake-start-called（自己的进程号），再写 sandbox.json（七个键同真脚本，sandbox.py:768-770；
+  端口读 <ROOT>/fake-port 里的整数、没有就写 43117），日志路径只拼出来、不建文件。沙箱根里没有 config.json
+  就退 2（真脚本是找不到 plugin/user_plugin_server.py 时退 2）；面板自己按 config.json 判、先于起进程。
+- 从不联网，从不起子进程。写盘只有三处：plugin-add 的复制、start 写调用标记与 sandbox.json、stop 删 sandbox.json。
 - run 不写 sandbox.json（真脚本起完宿主会写）。所以面板的「停止沙箱服务」阶段，只在测试自己
   往沙箱根放了 sandbox.json 之后才会出现；放了之后，pid 不是数字就得到方案 S39 那条 fail 事件。
 
 **run 的剧本**（入口 id → 演什么 → 退出码；括号里是方案 10.1 的编号）
   case.exit0         跑通，data.mode 是 real-import（S00）→ 0
   case.exit10        入口在宿主里报错，PLUGIN_ERROR（S10）→ 10
+  case.detailecho    跟 exit10 一样退 10，但报错原文（detail）里原样带着收到的入口参数：json.dumps(args_parsed,
+                    ensure_ascii=False) 的输出拼在那句报错后面（二期复现包的用例：核「报错里回显的参数值换没换掉」；
+                    参数不进事件里测试专用的那个键，只进 detail）→ 10
+  case.detailraw     跟 exit10 一样退 10，但报错原文里原样（不是 repr，不带引号）拼着第一个参数值：插件把多行文本的
+                    参数直接放进自己的报错就是这样。forge 发事件前会把说明里的回车、换行各换成一个空格（_short），
+                    事件里是压平之后的样子（二期复现包的用例：核「压平之后的参数值换没换掉」）→ 10
+  case.reasonecho    跟 exit10 一样退 10，但原因标签（总结事件的 data.reason）是第一个参数值转成大写：宿主回的
+                    error.code 是插件自己定的、里面拼着入口参数，forge 的 classify_run_failure 原样转成大写后当标签用
+                    （sandbox.py:1392、:1407）。二期收尾的用例（总审查意见第 18 条）：核「运行历史记摘要之前
+                    给原因标签过一遍换参数值」；参数只进 data.reason，不进 detail → 10
+  case.reasonpart    跟 reasonecho 一样，但原因标签只是第一个参数值中间的 14 个字（插件把 error.code 定成了参数值
+                    中间的一段）：留着长参数值的半截、换不掉，运行历史整条不记 → 10
+  case.brief200      跟 exit10 一样退 10，但宿主回的报错很长：forge 先把它截在 200 字再加「…」（sandbox.py:1545 的
+                    _err_brief），事件里的说明正好是「run 状态 failed：」加 201 个字。核「forge 截在 200 字时，结果卡、
+                    失败摘要、复现包都写明后面没有了」（二期复现包的用例）→ 10
   case.exit10dry     第 4 步干装载失败：步骤事件归因 sandbox、总结事件归因 plugin；dry_load 的输出是真跑记录
                     02-demo_broken 那 6 行的原文（只换插件目录），forge 先截在 400 字再加「…」：插件目录 74 个字
                     及以上时正好 407 个字、以「…」结尾（S10b）→ 10
@@ -48,6 +69,9 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
   case.flood         7 行正常事件之后再打 2500 行噪声（S47）→ 0
   case.xss           同 exit10，但 detail 与 export.result 里带 HTML（方案 7.10 的行为守卫）→ 10
   case.privacy       跑通，export.result 里有隐私哨兵（方案 6.8 的隐私用例）→ 0
+  case.marker        没有标记时同 case.privacy；沙箱根里有 run-fail 就照 case.exit10 演退 10，有 run-hang（没有 run-fail）
+                    就照 case.hang 演（打完 4 行睡 60 秒）。同一个入口三种结局：二期截图探针靠它在运行历史里留下
+                    「没跑通、已停止、跑通」三条同插件、同入口的记录（两次对比的两条不同入口时表上面另有一句「只作参考」）→ 0 / 10
   case.emoji         跑通，export.result 里有中文和 emoji → 0
   case.echoargs      跑通，最后一条 run 事件带 fake.args_raw（参数往返）→ 0
   case.hang          打完 4 行睡 60 秒再接着跑完（给按 PID 停止用）→ 0
@@ -63,6 +87,9 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
   case.realsample        跑通，repro 按真跑记录的「读得到」形状给（commit 有值、same_checkout 为 true）→ 0
   case.export12      跑通，export 里 12 条，事件里的摘要只带前 8 行、count 是 12 → 0
   case.blankline     跑通，prepare 事件之后往 stdout 夹两个空行（后端给空行也编号）→ 0
+  case.break6        前 6 步都发 ok（第 6 步那条带 log_path），之后一条事件都不发、退 2，没有总结事件（S35b）。
+                    二期「让 AI 帮我修」的用例：核「断在第 6 步之后」的结果卡上，任务文本里日志路径还在，
+                    没被说成「这次没有宿主日志」→ 2
 表里没有的入口 id 按 case.exit0 走。带 --yes 时 case.exit20、case.exit20noscan 改走放行，都退 0：
 前者 guard 是 ok、detail 带「已 --yes 放行」（S20c）；后者 guard 先 warn 再 skip（S20d）。
 
@@ -82,6 +109,15 @@ auto_start = false；没写的配「干装载失败」的剧本（case.exit10dry
   fail-plugin-add   plugin-add 见到就退 2，并发一条 fail 事件（detail 里写明是标记让它失败的）。
   stop-noconfirm    stop 发 ok、退 0，但不删 sandbox.json（真脚本没确认退出时就是这样，
                     sandbox.py:1078-1087）。
+  start-fail        start 照写 sandbox.json 之后发 fail、退 2，状态文件不删（真脚本等不到 /health 时就是这样，
+                    sandbox.py:774-776）。
+  start-hang        start 写完 sandbox.json 先睡 60 秒再发 ok（给时限、互斥、按 PID 停止用）。
+  fake-port         里面是一个整数：start 往 sandbox.json 里写的端口；没有这个文件、或读不出整数就写 43117。
+                    测试先把假的宿主服务起在一个随机端口上，再把端口写进来：面板看到的就是「在跑」。
+  fake-start-called start 一被调就写（内容是它的进程号），真脚本没有这一步。测试靠它核「面板没自己调过 start」：
+                    只要 start 被调过，哪怕随后退 2，这个文件也在。
+  run-fail          只对 case.marker 起作用：run 见到它就照 case.exit10 演退 10（别的入口不看它）。
+  run-hang          只对 case.marker 起作用：run 见到它就照 case.hang 演；沙箱根里同时有 run-fail 时先算 run-fail。
 
 **事件里的 `fake`**（让测试能断言后端是怎么调脚本的；真脚本没有这个键，面板当不认识的字段忽略）
   fake.flags       argv 里出现过的开关名，按出现顺序，不带任何取值。
@@ -98,6 +134,7 @@ stdout 的编码这里不兜底，和真脚本一样：没设 PYTHONUTF8 时按�
   python -B sandbox.py run demo case.exit20 --root ROOT --json
   python -B sandbox.py plugin-add --root ROOT --src <插件目录> --json
   python -B sandbox.py stop --root ROOT --json
+  python -B sandbox.py start --root ROOT --json
 """
 from __future__ import annotations
 
@@ -142,6 +179,13 @@ REPORT_KEY = "fake"                      # 事件里唯一多出来的顶层键�
 ARGS_REDACTED = "<--args 的值已略去>"     # argv 回报里顶替 --args 取值的占位
 FAIL_PLUGIN_ADD = "fail-plugin-add"      # 沙箱根里有它：plugin-add 退 2
 STOP_NOCONFIRM = "stop-noconfirm"        # 沙箱根里有它：stop 发 ok、不删 sandbox.json
+START_FAIL = "start-fail"                # 沙箱根里有它：start 写完 sandbox.json 发 fail、退 2
+START_HANG = "start-hang"                # 沙箱根里有它：start 写完 sandbox.json 先睡 START_HANG_SECONDS
+START_HANG_SECONDS = 60                  # 同 case.hang:用例没收住时工坊退出收尾会把这棵树收掉
+START_PORT_FILE = "fake-port"            # 沙箱根里有它：start 往 sandbox.json 里写这个端口
+START_CALLED = "fake-start-called"       # start 一被调就写（内容是进程号）：真脚本没有这一步
+RUN_FAIL = "run-fail"                    # 沙箱根里有它：case.marker 照 case.exit10 演退 10（别的入口不看它）
+RUN_HANG = "run-hang"                    # 沙箱根里有它：case.marker 照 case.hang 演（没有 run-fail 时才轮到它）
 PRIVACY_SENTINEL = "SB-PRIVACY-" + "SENTINEL-4f9c2e7a"
 # 「版本更新」用的版本串由常量拼出来：源码里不留第二个版本标记，
 # 面板读脚本文本判版本（方案 6.1 第一道检查）时不会被它带偏
@@ -217,6 +261,10 @@ def load_state(root: Path) -> dict:                        # sandbox.py:129-133
     if not p.is_file():
         die(f"未找到 {p}，请先 start")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_state(root: Path, data: dict) -> None:             # sandbox.py:136-137
+    (root / STATE_FILE).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def venv_python(root: Path) -> Path:                       # sandbox.py:213-216
@@ -720,6 +768,16 @@ def _case(**over):
 CASES = {
     "case.exit0": _case(),                                             # S00
     "case.exit10": _case(plan=_entry_error("PLUGIN_ERROR", "boom")),   # S10
+    # 二期复现包的用例:报错原文里回显这次收到的入口参数(插件把参数打印进自己的报错,是常有的事)
+    "case.detailecho": _case(plan=_entry_error("PLUGIN_ERROR", "boom"), detail_echo=True),
+    # 报错原文里原样拼着第一个参数值（多行文本，不带引号）
+    "case.detailraw": _case(plan=_entry_error("PLUGIN_ERROR", "boom"), detail_raw=True),
+    # 原因标签里带着这次收到的入口参数(宿主回的 error.code 是插件自己定的,forge 转成大写后当标签用):运行历史记摘要之前要过换参数值。
+    # reason_echo="part" 的那个:标签只是参数值中间的一段(换不掉的半截)
+    "case.reasonecho": _case(plan=_entry_error("PLUGIN_ERROR", "boom"), reason_echo="whole"),
+    "case.reasonpart": _case(plan=_entry_error("PLUGIN_ERROR", "boom"), reason_echo="part"),
+    # 宿主回的报错很长：forge 先把它截在 200 字再加「…」（sandbox.py:1545 的 _err_brief），事件里的说明正好是「run 状态 failed：」加 201 个字
+    "case.brief200": _case(plan=_entry_error("PLUGIN_ERROR", "宿主回的报错很长。" * 40)),
     "case.exit10dry": _case(dry_rc=1, dry_out=DRY_FAIL),               # S10b
     "case.exit11": _case(plan=_entry_error("DEPENDENCY_MISSING", "No module named 'numpy'")),   # S11
     "case.exit12": _case(plan=_entry_error(                             # S12
@@ -751,6 +809,9 @@ CASES = {
     "case.flood": _case(flood=FLOOD_LINES),                            # S47
     "case.xss": _case(plan=_entry_error("PLUGIN_ERROR", XSS_TEXT)),
     "case.privacy": _case(plan=_ok_with({"success": True, "data": {"note": PRIVACY_SENTINEL}})),
+    # 二期截图探针用(tools/probes/sandbox-shot.mjs):同一个入口按沙箱根里的 run-fail / run-hang 选结局,挑法在 cmd_run 里。
+    # 没有标记时同 case.privacy(跑通,export.result 里有隐私哨兵):复现包的截图核「export 不进包」才有东西可核
+    "case.marker": _case(plan=_ok_with({"success": True, "data": {"note": PRIVACY_SENTINEL}})),
     "case.emoji": _case(plan=_ok_with({"success": True, "data": {"text": "你好，世界 🌍", "mood": "🐱"}})),
     "case.echoargs": _case(echo_args=True),
     "case.hang": _case(pause=("dry_load", 60.0)),
@@ -760,6 +821,8 @@ CASES = {
     # 带 --yes 才停,而且停在扫描之前:确认之后重跑的那一次被停掉,扫描结果还是上一轮确认时列的那些
     "case.exit20hang": _case(scan=(RISK_REPORT, None), pause_yes=("dry_load", 60.0)),
     "case.empty": _case(crash=True),                                   # S36
+    # 前 6 步都发 ok(第 6 步那条带 log_path),之后一条事件都不发、退 2,没有总结事件(S35b):事件流没走完
+    "case.break6": _case(break_after_start=True),
 }
 # 表里没有的入口 id 一律按它走
 DEFAULT_CASE = "case.exit0"
@@ -844,6 +907,43 @@ def cmd_plugin_add(args):
             "插件会被注册但不会被 autostart；只能走 /plugin/<id>/start 手动拉起")
 
 
+def cmd_start(args):
+    """演 start 的结局，但不起宿主、不等 /health、不挑端口（二期，面板「服务状态」的启动、重启会调）。
+
+    先后照真脚本的 cmd_start（sandbox.py:748-780）：
+      1. 往沙箱根写 START_CALLED（自己的进程号）。真脚本没有这一步：测试靠它核「面板没自己调过 start」。
+      2. 没有 config.json 就 die（真脚本是找不到 plugin/user_plugin_server.py 时 die，「先 prepare」）。
+         面板自己按 config.json 判、先于起进程，这里只是兜底。
+      3. 写 sandbox.json，七个键同真脚本（sandbox.py:768-770）：pid 写自己的，端口读 START_PORT_FILE 里的整数、
+         读不出就写 DEFAULT_PORT（真脚本是挑一个空着的端口），日志路径只拼出来、不建文件。
+      4. 沙箱根里有 START_FAIL：演「等不到 /health」——状态文件照写、die 退 2、状态文件不删（sandbox.py:774-776）。
+         有 START_HANG：先睡 START_HANG_SECONDS 再发 ok（给时限、互斥、按 PID 停止用）。其余直接发 ok。
+    """
+    root = Path(args.root).expanduser().resolve()
+    (root / START_CALLED).write_text(str(os.getpid()), encoding="utf-8")
+    repo = repo_dir(root)
+    if not (root / CONFIG_FILE).is_file():
+        die(f"找不到 {repo / 'plugin' / 'user_plugin_server.py'}，先 prepare")
+    port = DEFAULT_PORT
+    port_file = root / START_PORT_FILE
+    if port_file.is_file():
+        try:
+            port = int(port_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            port = DEFAULT_PORT
+    log_file = root / "logs" / f"server-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    log(f"启动插件服务器  port={port}  log={log_file}")
+    save_state(root, {"pid": os.getpid(), "port": port, "root": str(root),
+                      "repo": str(repo), "log": str(log_file), "mode": "start",
+                      "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    if (root / START_FAIL).is_file():
+        die(f"{args.timeout}s 内 /health 未就绪，见 {log_file}")
+    if (root / START_HANG).is_file():
+        time.sleep(START_HANG_SECONDS)
+    log(f"就绪  http://127.0.0.1:{port}/health")
+    log(f"pid={os.getpid()}（用 stop 停止）")
+
+
 def cmd_stop(args):
     """演 stop 的几种结局，但从不查进程、从不杀进程。
 
@@ -892,6 +992,12 @@ def cmd_run(args):
     ev = _EventLog(_JSON_MODE["on"])
     ev.report = _report(sys.argv[1:])
     case = CASES.get(args.entry, CASES[DEFAULT_CASE])
+    if args.entry == "case.marker":
+        # case.marker：结局另看沙箱根里的两个标记（见文件头「标记文件」），先算 run-fail
+        if (root / RUN_FAIL).is_file():
+            case = _case(plan=_entry_error("PLUGIN_ERROR", "boom"))
+        elif (root / RUN_HANG).is_file():
+            case = _case(pause=("dry_load", 60.0))
     ev.schema = case.get("schema", RUN_EVENT_SCHEMA)
     ev.schema_of = case.get("schema_of", {})
     if case.get("crash"):
@@ -1033,6 +1139,10 @@ def cmd_run(args):
             http_status=200, log_path=log_path,
             detail=f"port={port} {'新起' if fresh else '复用'} · 插件状态={state or '未列出'}")
     after("start")
+    if case.get("break_after_start"):
+        # case.break6：第 6 步发完就断。沙箱服务已经起来，日志路径在第 6 步那条事件上；后面没有第 7 步、没有总结事件，
+        # 进程退 2（面板判「事件流没走完」）。第 6 步之后的收尾都不演
+        return 2
     # 真脚本在这之后查插件在宿主里的状态（sandbox.py:1891-1903）：没列出、或状态是字符串 failed / error / stopped / not_loaded
     # 才算不在跑 —— run fail、不带 data。宿主 0.9.1 给的是状态对象，str() 之后不在那几个字符串里，
     # 所以真机上只有「没列出」走得到这一支。发事件的语句原样照抄；真脚本这时看宿主日志末段，有 ModuleNotFoundError
@@ -1061,12 +1171,31 @@ def cmd_run(args):
     # 假脚本不写盘——隐私用例要扫整个实例目录，哨兵串只能出现在 stdout 上。
     art = root / "runs" / run_id
     extra = {"args_raw": args.args_json} if case.get("echo_args") else None
+    detail = out.get("detail") or out.get("reason")
+    if case.get("detail_echo"):
+        # case.detailecho：插件把自己的 args 字典打印进了报错。按 json.dumps 的默认写法（逗号和冒号后面各一个空格）
+        detail = f"{detail}:入口收到 {json.dumps(args.args_parsed, ensure_ascii=False)}"
+    elif case.get("detail_raw"):
+        # case.detailraw：插件把第一个参数值原样（不带引号）拼进了报错。下面的 emit 照 forge 的 _short(detail, 500)
+        # 把回车、换行各换成一个空格，事件里带着的是压平之后的样子
+        first = next(iter(args.args_parsed.values()), None)
+        if first is not None:
+            detail = f"{detail}:收到原文 {first}"
+    # case.reasonecho / case.reasonpart：宿主回的 error.code 里拼着入口参数，forge 的 classify_run_failure 转成大写后当原因标签用
+    # （sandbox.py:1392）。前者是整个参数值，后者只是参数值中间的 14 个字
+    reason = out.get("reason")
+    mode = case.get("reason_echo")
+    if mode:
+        first = next(iter(args.args_parsed.values()), None)
+        if first is not None:
+            reason = str(first)[10:24] if mode == "part" else str(first)
+            reason = reason.upper()
     ev.emit("run", "ok" if out["exit"] == 0 else "fail",
             duration_ms=dur, http_status=out["http"].get("export") or out["http"].get("create"),
             attribution=out.get("attribution"), exit_code=out["exit"], log_path=log_path,
-            detail=out.get("detail") or out.get("reason"),
+            detail=detail,
             data={"run_id": run_id, "status": (out.get("record") or {}).get("status"),
-                  "reason": out.get("reason"), "http": out["http"], "export": summary,
+                  "reason": reason, "http": out["http"], "export": summary,
                   "artifact_dir": str(art), "canceled": out.get("canceled", False),
                   "risks": risks}, extra=extra)
     if ev.enabled:
@@ -1119,12 +1248,23 @@ def main():
                        help="每一步输出一行 JSON 事件")
         return p
 
-    # 子命令与开关同 sandbox.py:3025-3029、3061-3065、3067-3089（删掉了假脚本用不到的那几个子命令）
+    # 子命令与开关同 sandbox.py:3025-3029、3045-3055、3061-3065、3067-3089（删掉了假脚本用不到的那几个子命令）
     a = j(sub.add_parser("plugin-add", help="把待测插件放进沙箱"))
     a.add_argument("--root", required=True)
     a.add_argument("--src", required=True)
     a.add_argument("--link", action="store_true", help="真脚本是软链而非复制（仅类 Unix）；假脚本一律复制")
     a.set_defaults(func=cmd_plugin_add)
+
+    s = j(sub.add_parser("start", help="启动插件服务器并等待 /health（假脚本只写 sandbox.json，不起宿主）"))
+    s.add_argument("--root", required=True)
+    s.add_argument("--port", type=int, default=DEFAULT_PORT,
+                   help="真脚本是指定端口；假脚本读 <ROOT>/fake-port，带上只是不报错")
+    s.add_argument("--timeout", type=int, default=300, help="等待 /health 就绪的秒数；只进失败时那句说明")
+    s.add_argument("--plugin-startup-timeout", type=float, default=60.0, help="假脚本用不上")
+    s.add_argument("--python", default=None, help="假脚本用不上")
+    s.add_argument("--no-isolate-home", dest="isolate_home", action="store_false", default=True,
+                   help="假脚本用不上")
+    s.set_defaults(func=cmd_start)
 
     x = j(sub.add_parser("stop", help="停止沙箱服务（假脚本只清 sandbox.json，不碰进程）"))
     x.add_argument("--root", required=True)

@@ -7,10 +7,14 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, killSandboxTreeSync,
-  locateSandboxScript, normalizeSandboxArgs, probeSandboxEnv, publicSandboxRun, readForgePin, readPluginToml,
-  readSandboxConfig, resolveSandboxPaths, sandboxChildEnv, sandboxCommandLines, sandboxRunSnapshot,
-  startSandboxRun, startSandboxRunAsync, stopSandboxRun,
+  locateSandboxScript, normalizeSandboxArgs, probeSandboxEnv, publicSandboxRun, quoteCmdArg, readForgePin, readPluginToml,
+  readSandboxConfig, resolveSandboxPaths, sandboxArgKeys, sandboxChildEnv, sandboxCommandLines, sandboxRunSnapshot,
+  startSandboxRun, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
 } from "../src/studio/sandbox-runner.mjs"
+import {
+  applySandboxLine, createSandboxState as createSandboxEventState, judgeSandboxServiceOp, SANDBOX_ARG_MASK,
+  SANDBOX_HISTORY_REASON_HELD, sandboxQuoteCmdArg,
+} from "../src/studio/sandbox-events.mjs"
 
 // 试运行沙箱 runner 的单测(方案 10.4):不需要 Python。
 //
@@ -35,6 +39,7 @@ import {
 // case.tree 那两条在 ubuntu 上同样要绿 —— POSIX 上 detached 起的孙进程另起了一个会话,光给进程组发信号到不了它。
 // 另有两组只在别的平台上有意义的断言(退出码 128 + 信号号、阶段进程退了之后的补刀),Windows 上走 taskkill 也一样要绿。
 // 全部在临时目录里跑,不碰任何工坊实例。会挂着的剧本由用例收尾:先 stop,再按 pid 兜底。
+// 启停沙箱服务(二期,方案 9.4:启动、停止、重启)在下面「启停沙箱服务」那一组里:同一套起进程、切行、杀树,记录放在 state.svc。
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const FAKE = join(ROOT, "test", "fixtures", "sandbox-fake.mjs")
@@ -167,6 +172,16 @@ async function waitEnd(state: Rec, ms = 20_000): Promise<Rec> {
   return publicSandboxRun(state, state.cur) as Rec
 }
 
+/** 等后端把这次退 20 的许可登记上,返回那时候的进程状态。不带确认的那一次,插件源码摘要是和进程同时在后台算的
+ *  (sandbox-runner.mjs 的 startDigest):进程退得比摘要快的时候,许可要等摘要到了才登记(settleGrant),刚结束那一刻
+ *  canConfirm 还是假 —— 设计如此。平常摘要早就算完,这一步等不到一轮;等太久就是真没登记上,后面的断言会红。
+ *  「断言手里有许可」之前都要先过它,不然就是在赌摘要比进程快 */
+async function waitConfirmable(state: Rec, ms = 15_000): Promise<Rec> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline && !(publicSandboxRun(state, state.cur) as Rec).canConfirm) await sleep(10)
+  return publicSandboxRun(state, state.cur) as Rec
+}
+
 /** 接下来的 ms 毫秒里,试运行是不是一直算在进行中。 */
 async function waitAlive(state: Rec, ms: number) {
   const deadline = Date.now() + ms
@@ -230,6 +245,40 @@ async function settle(state: Rec, ...extraPids: unknown[]) {
   if (run && run.alive) await stopSandboxRun(state, run.id).catch(() => {})
   killSandboxTreeSync(state)
   sweep(pid, ...extraPids)
+}
+
+// ---- 启停沙箱服务(二期,方案 9.4) ----
+
+/** 发一次启停(启动 / 停止 / 重启沙箱服务)。action 故意不限类型:用例要核「不认识的动作」怎么回。 */
+function startOp(shop: Shop, state: Rec, action: unknown, extra: Record<string, unknown> = {}) {
+  return startSandboxServiceOp(state, action, shop.ctx(extra)) as Rec
+}
+
+/** 等到这次启停结束,返回给页面的操作对象。 */
+async function waitOpEnd(state: Rec, ms = 20_000): Promise<Rec> {
+  const deadline = Date.now() + ms
+  while (state.svc && state.svc.alive && Date.now() < deadline) await sleep(25)
+  return publicSandboxRun(state, state.svc) as Rec
+}
+
+/** 这次启停的事件行原文(可以只取某个阶段的)。 */
+const opTexts = (state: Rec, stage?: string) =>
+  ((state.svc ? state.svc.lines : []) as Rec[]).filter((l) => !stage || l.stage === stage).map((l) => l.text as string)
+
+/** 像页面那样把这次启停的行喂进一个事件状态,再下结论(结论的规矩在共享模块里,这里拿同一个函数算)。 */
+function opVerdict(state: Rec) {
+  const st = createSandboxEventState()
+  for (const line of (state.svc ? state.svc.lines : []) as Rec[]) applySandboxLine(st, line.text, line.stage, line.n)
+  return judgeSandboxServiceOp(st, publicSandboxRun(state, state.svc))
+}
+
+/** 收掉一次还在跑的启停:先走 runner 的停止,再同步杀树,最后按 pid 兜底。 */
+async function settleOp(state: Rec) {
+  const op = state.svc
+  const pid = op ? op.pid : null
+  if (op && op.alive) await stopSandboxRun(state, op.id).catch(() => {})
+  killSandboxTreeSync(state)
+  sweep(pid)
 }
 
 afterAll(async () => {
@@ -919,7 +968,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
       expect(run1.exitCode).toBe(20)
       expect(run1.yesUsed).toBe(false)
       expect(hasYes(state)).toBe(false)
-      expect(run1.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
 
       // 不带 confirmFor:照旧退 20、没有 --yes
       const second = start(shop, state, { entry: "case.exit20" })
@@ -927,7 +976,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
       const run2 = await waitEnd(state)
       expect(run2.exitCode).toBe(20)
       expect(hasYes(state)).toBe(false)
-      expect(run2.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
 
       // 带 confirmFor:--yes 用上,只对这一次有效
       const third = start(shop, state, { entry: "case.exit20", confirmFor: run2.id })
@@ -958,7 +1007,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
       const argsText = '{"text": "你好"}'
       expect(start(shop, state, { entry: "case.exit20", argsText }).ok).toBe(true)
       const run1 = await waitEnd(state)
-      expect(run1.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
 
       const otherArgs = start(shop, state, { entry: "case.exit20", argsText: '{"text": "再见"}', confirmFor: run1.id })
       expect(otherArgs.status).toBe(400)
@@ -972,7 +1021,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
       // 重新拿到一张许可,再换入口试
       expect(start(shop, state, { entry: "case.exit20", argsText }).ok).toBe(true)
       const run2 = await waitEnd(state)
-      expect(run2.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
       const otherEntry = start(shop, state, { entry: "case.ok", argsText, confirmFor: run2.id })
       expect(otherEntry.status).toBe(400)
       expect(otherEntry.error).toContain("确认已失效")
@@ -992,7 +1041,8 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
       expect(start(shop, state, { entry: "case.exit20", stages: ["plugin-add", "run"] }).ok).toBe(true)
       const run1 = await waitEnd(state)
       expect(run1.exitCode).toBe(20)
-      expect(run1.canConfirm).toBe(true)
+      // 许可登记上了(摘要算完了)再改插件:许可里记的是改之前的摘要
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
 
       writeFileSync(join(dir, "__init__.py"), readFileSync(join(dir, "__init__.py"), "utf8") + "\n# 改了一行\n", "utf8")
       const r = start(shop, state, { entry: "case.exit20", stages: ["plugin-add", "run"], confirmFor: run1.id })
@@ -1015,7 +1065,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
     try {
       expect(start(shop, state, { entry: "case.exit20", stages: ["plugin-add", "run"] }).ok).toBe(true)
       const run1 = await waitEnd(state)
-      expect(run1.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
       touch(join(dir, "vendor", "v.py"), "x = 2\n")
       const r = start(shop, state, { entry: "case.exit20", stages: ["plugin-add", "run"], confirmFor: run1.id })
       expect(r.ok).toBe(false)
@@ -1055,7 +1105,7 @@ describe("runner:一次性 --yes 许可(方案 6.9)", () => {
     try {
       expect(start(shop, state, { entry: "case.exit20" }, { timeouts: { yesGrantMs: 600 } }).ok).toBe(true)
       const run1 = await waitEnd(state)
-      expect(run1.canConfirm).toBe(true)
+      expect((await waitConfirmable(state)).canConfirm).toBe(true)
       await sleep(900)
       expect(publicSandboxRun(state, state.cur).canConfirm).toBe(false)
       const r = start(shop, state, { entry: "case.exit20", confirmFor: run1.id }, { timeouts: { yesGrantMs: 600 } })
@@ -1170,6 +1220,732 @@ describe("runner:事件行不进任何日志(方案 6.8)", () => {
       expect(all).not.toContain('"step"')
     } finally {
       await settle(state)
+    }
+  }, 60_000)
+})
+
+// ---------------------------------------------------------------- 运行历史(二期,方案 9.1)
+
+describe("runner:运行历史(二期,方案 9.1)", () => {
+  /** 摘要的键,先后钉住(和 test/sandbox-events.test.ts 的 SUMMARY_KEYS 是同一张单子) */
+  const KEYS = [
+    "id", "startedAt", "endedAt", "verdict", "label", "icon", "tone",
+    "exitCode", "status", "attribution", "reason", "hostStatus", "http", "canceled", "procExitCode",
+    "stepStatus", "stepState", "loadMode", "logPath", "artifactDir",
+    "pluginRef", "pluginId", "entry", "argKeys", "argKeysMore", "timeoutSec", "yesUsed", "overflow", "droppedLines",
+  ]
+  const ARG_SECRET = "参数哨兵-不要进历史"
+  const failLines = (logs: string[]) => logs.filter((m) => m.includes("提取运行摘要失败"))
+
+  /** 等到许可登记上(退 20 的那一次:源码摘要在后台算,算完才登记) */
+  async function waitGrant(state: Rec, ms = 8000) {
+    const deadline = Date.now() + ms
+    while (!state.grant && Date.now() < deadline) await sleep(20)
+    return state.grant
+  }
+
+  test("跑完一次就多一条:id 是这次 runId、结论是跑通了;再跑一次是两条、新的在前;带参数时只记键名、按书写顺序(纯数字的键也不跑前)", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const logs: string[] = []
+    try {
+      expect(state.history).toEqual([])
+      // 参数里故意混着纯数字的键:JSON 解析会把它们提到最前、按数值排(Object.keys 给的是 1、2、10、text、n),历史里要照书写的先后
+      const NUM_SECRET = ["数值甲", "数值乙", "数值丙"]
+      const first = start(shop, state, { entry: "case.ok", argsText: `{"text": "${ARG_SECRET}", "n": 1, "2": "${NUM_SECRET[0]}", "10": "${NUM_SECRET[1]}", "1": "${NUM_SECRET[2]}"}` }, { log: (m: string) => logs.push(m) })
+      expect(first.ok).toBe(true)
+      expect(state.history, "进程还没结束:这一条还没记").toEqual([])
+      const run1 = await waitEnd(state)
+      expect(state.history).toHaveLength(1)
+      expect(Object.keys(state.history[0])).toEqual(KEYS)
+      // 假脚本的七步事件都不带 data、总结事件只带命令行与环境:所以事件里那一组(归因、原因标签……)都是 null
+      expect(state.history[0]).toEqual({
+        id: run1.id, startedAt: run1.startedAt, endedAt: run1.endedAt,
+        verdict: "passed", label: "跑通了", icon: "✅", tone: "ok",
+        exitCode: 0, status: "ok", attribution: null, reason: null, hostStatus: null, http: null, canceled: null, procExitCode: 0,
+        stepStatus: ["ok", "ok", "ok", "ok", "ok", "ok", "ok"],
+        stepState: ["passed", "passed", "passed", "passed", "passed", "passed", "passed"],
+        loadMode: "unknown", logPath: null, artifactDir: null,
+        pluginRef: "ws:demo", pluginId: "demo", entry: "case.ok",
+        argKeys: ["text", "n", "2", "10", "1"], argKeysMore: 0, timeoutSec: 60, yesUsed: false, overflow: false, droppedLines: 0,
+      })
+      // 日志只写「已记入运行历史」加 runId
+      expect(logs.filter((m) => m.includes("运行历史"))).toEqual([`[sandbox] 已记入运行历史 ${run1.id}`])
+      const all = logs.join("\n")
+      expect(all).not.toContain(ARG_SECRET)
+      for (const v of NUM_SECRET) expect(all, "参数的值不进日志").not.toContain(v)
+      expect(all).not.toContain("run-event@")
+
+      // 再跑一次:两条,新的在前
+      const second = start(shop, state, { entry: "case.exit3" })
+      expect(second.ok).toBe(true)
+      const run2 = await waitEnd(state)
+      expect(state.history.map((x) => x.id)).toEqual([run2.id, run1.id])
+      // 没带参数的那一次:键名是 null(和「带了参数、是空对象」的 [] 分开说,总审查意见第 17 条)
+      expect(state.history[0]).toMatchObject({ verdict: "incomplete", label: "事件流没走完", tone: "dashed", exitCode: null, procExitCode: 3, argKeys: null, argKeysMore: 0 })
+      expect(state.history[1].id).toBe(run1.id) // 前一条没被动过
+    } finally {
+      await settle(state)
+    }
+  }, 90_000)
+
+  test("历史里只有白名单:假脚本塞进事件的命令行和环境变量不进历史,沙箱根的路径也不进", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      const r = start(shop, state, { entry: "case.exit20", argsText: `{"text": "${ARG_SECRET}"}` })
+      expect(r.ok).toBe(true)
+      await waitEnd(state)
+      // 前提:事件行里确实有这些东西(否则下面的「不含」是空过)。路径在事件的 JSON 里是转义过的,所以解析出来比
+      const data = JSON.parse(textsOf(state).at(-1)!).data as Rec
+      expect(data.argv).toEqual(expect.any(Array))
+      expect(data.cwd).toBe(shop.root)
+      expect(data.argv).toContain(shop.root)
+      expect(data.script).toContain("sandbox.py")
+      expect(data.script.startsWith(shop.dir)).toBe(true)
+      expect(data.argv.join(" ")).toContain(ARG_SECRET) // 命令行里带着参数原文
+      expect(data.risks).toEqual(["写盘", "联网"])
+      expect(data.scanned).toBe(true)
+      expect(data.env.PYTHONUTF8).toBe("1")
+      const text = JSON.stringify(state.history)
+      expect(state.history).toHaveLength(1)
+      expect(Object.keys(state.history[0])).toEqual(KEYS)
+      // 参数的键名(text)在记录里,是应当的;参数的值、别的一切都不在
+      for (const bad of ["argv", "cwd", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "script", shop.root, shop.dir,
+        "sandbox.py", "写盘", "联网", "scanned", "risks", "run-event@", '"step"', ARG_SECRET, "参数哨兵"]) {
+        expect(text, `历史里不该有:${bad}`).not.toContain(bad)
+      }
+      // 退 20 这一条本身记对了:结论是等你确认、退出码 20;参数只记了键名
+      expect(state.history[0]).toMatchObject({ verdict: "confirm_required", tone: "warn", icon: "✋", exitCode: 20, procExitCode: 20, argKeys: ["text"], argKeysMore: 0 })
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("原因标签记进历史之前过一遍换参数值(总审查意见第 18 条):标签是宿主回的原值(forge 转成大写后当标签用),插件把入口参数拼了进去 —— 整个参数值(连转成大写的写法)换成 <参数已略去>;只是参数值中间一段的半截换不掉,整条原文不记、写 SANDBOX_HISTORY_REASON_HELD;日志里也没有参数值", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const logs: string[] = []
+    const SECRET = "参数哨兵-abcd-efgh-不要进历史"
+    const up = SECRET.toUpperCase()
+    const PART = SECRET.slice(4, 18) // 假脚本的 reasonpart 取的那一段
+    try {
+      expect(PART.length).toBe(14)
+      expect(start(shop, state, { entry: "case.reasonecho", argsText: `{"text": "${SECRET}"}` }, { log: (m: string) => logs.push(m) }).ok).toBe(true)
+      const run1 = await waitEnd(state)
+      // 前提:事件里的原因标签确实带着参数值(forge 把宿主回的 error.code 转成大写之后的样子),下面那句「不含」才不是空过
+      const ev = JSON.parse(textsOf(state).at(-1)!) as Rec
+      expect((ev.data as Rec).reason).toBe(up)
+      expect(state.history).toHaveLength(1)
+      expect(Object.keys(state.history[0])).toEqual(KEYS)
+      expect(state.history[0]).toMatchObject({
+        id: run1.id, verdict: "failed", exitCode: 10, attribution: "plugin", reason: SANDBOX_ARG_MASK, argKeys: ["text"], argKeysMore: 0,
+      })
+      const first = JSON.stringify(state.history)
+      for (const bad of [SECRET, up, "参数哨兵", "不要进历史"]) expect(first, `历史里不该有:${bad}`).not.toContain(bad)
+
+      // 半截:标签只是参数值中间的 14 个字,和哪条写法都不逐字相同、换不掉 —— 整条原文不记,写那一句占位
+      expect(start(shop, state, { entry: "case.reasonpart", argsText: `{"text": "${SECRET}"}` }, { log: (m: string) => logs.push(m) }).ok).toBe(true)
+      const run2 = await waitEnd(state)
+      const ev2 = JSON.parse(textsOf(state).at(-1)!) as Rec
+      expect((ev2.data as Rec).reason).toBe(PART)
+      expect(state.history.map((x) => x.id)).toEqual([run2.id, run1.id])
+      expect(Object.keys(state.history[0])).toEqual(KEYS)
+      expect(state.history[0]).toMatchObject({ verdict: "failed", exitCode: 10, attribution: "plugin", reason: SANDBOX_HISTORY_REASON_HELD, argKeys: ["text"], argKeysMore: 0 })
+      const text = JSON.stringify(state.history)
+      for (const bad of [PART, SECRET, up, "参数哨兵"]) expect(text, `历史里不该有:${bad}`).not.toContain(bad)
+      // 日志:每次只有那一句「已记入运行历史」加 runId,参数值的任何一段都不在
+      expect(logs.filter((m) => m.includes("运行历史"))).toEqual([`[sandbox] 已记入运行历史 ${run1.id}`, `[sandbox] 已记入运行历史 ${run2.id}`])
+      const all = logs.join("\n")
+      for (const bad of [PART, SECRET, up, "参数哨兵"]) expect(all, "参数的值不进日志").not.toContain(bad)
+    } finally {
+      await settle(state)
+    }
+  }, 90_000)
+
+  test("脚本没起来的那一次也有一条:结论是「沙箱脚本没起来」,七步都没收到事件", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const r = noPython(shop, state, RUN_STAGES)
+    try {
+      expect(r.ok).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.spawnError).toBe("ENOENT")
+      expect(state.history).toHaveLength(1)
+      expect(Object.keys(state.history[0])).toEqual(KEYS)
+      expect(state.history[0]).toMatchObject({
+        id: run.id, verdict: "spawn_failed", label: "沙箱脚本没起来", icon: "🚫", tone: "dashed",
+        exitCode: null, procExitCode: null, stepStatus: Array(7).fill(null), endedAt: run.endedAt,
+      })
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("历史满了(50 条)再记一条:最旧的被挤掉,还是 50 条、新的在前", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    // 历史是新的在前:old0 最新、old49 最旧
+    state.history = Array.from({ length: 50 }, (_, i) => ({ id: `old${i}` }))
+    try {
+      expect(start(shop, state).ok).toBe(true)
+      const run = await waitEnd(state)
+      expect(state.history).toHaveLength(50)
+      expect(state.history[0].id).toBe(run.id)
+      expect(state.history[1].id).toBe("old0")
+      expect(state.history[49].id).toBe("old48")
+      expect(state.history.some((x) => x.id === "old49"), "最旧的那条被挤掉").toBe(false)
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("提取失败不带崩工坊:只把 state.history 设成不可写 → 试运行照常结束,只多一句不带内容的日志,历史还是原来那个空数组", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const logs: string[] = []
+    // start() 一返回(同一个同步段里,子进程还来不及结束)就把 history 这一个属性设成不可写。
+    // 不能冻整个状态对象:startSandboxRun() 一开始就要往 state.cur、state.grant 上赋值,冻了试运行根本起不来
+    const r = start(shop, state, { entry: "case.ok" }, { log: (m: string) => logs.push(m) })
+    const empty = state.history
+    Object.defineProperty(state, "history", { writable: false })
+    try {
+      expect(r.ok).toBe(true)
+      const run = await waitEnd(state)
+      // 走到这儿用例进程还活着:finishRun() 里那句赋值抛的错被接住了,没把进程带下去
+      expect(run.alive).toBe(false)
+      expect(run.endedAt).toBeGreaterThan(0)
+      expect(run.exitCode).toBe(0)
+      // 记历史是给 state.history 赋一个新数组:不可写就抛错。要是在原来的数组上头插,这里改得动、也不抛错,下面的断言就红
+      expect(state.history).toBe(empty)
+      expect(state.history).toHaveLength(0)
+      // 只多一句「提取运行摘要失败:<错误类型>」:别的一个字都不写
+      expect(failLines(logs)).toHaveLength(1)
+      expect(failLines(logs)[0]).toMatch(/^\[sandbox\] 提取运行摘要失败:[A-Za-z]{1,40}$/)
+      expect(logs.some((m) => m.includes("已记入运行历史"))).toBe(false)
+      const line = failLines(logs)[0]
+      for (const raw of textsOf(state)) {
+        expect(raw).toContain("run-event@")
+        const ev = JSON.parse(raw) as Rec
+        for (const frag of ["run-event@", '"step"', ev.step, String(ev.ts), "case.ok", '"data"', "duration_ms"]) expect(line).not.toContain(frag)
+      }
+      // 前面的阶段日志照旧都在
+      expect(logs.some((m) => m.includes("阶段 run 开始"))).toBe(true)
+      expect(logs.some((m) => m.includes("exit=0"))).toBe(true)
+    } finally {
+      await settle(state)
+      Object.defineProperty(state, "history", { writable: true })
+    }
+  }, 60_000)
+
+  test("提取失败也不影响登记许可:退 20 的那一次历史写不进去,许可照样登记(canConfirm 为真)", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const logs: string[] = []
+    const r = start(shop, state, { entry: "case.exit20" }, { log: (m: string) => logs.push(m) })
+    Object.defineProperty(state, "history", { writable: false })
+    try {
+      expect(r.ok).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.exitCode).toBe(20)
+      expect(run.alive).toBe(false)
+      expect(state.history).toHaveLength(0)
+      expect(failLines(logs)).toHaveLength(1)
+      // 登记许可那一段排在记历史之前:赋值抛错影响不到它
+      expect(await waitGrant(state)).toMatchObject({ forRunId: run.id, pluginRef: "ws:demo", entry: "case.exit20" })
+      expect(publicSandboxRun(state, state.cur).canConfirm).toBe(true)
+      expect(sandboxRunSnapshot(state, run.id)).toMatchObject({ ok: true, run: { canConfirm: true } })
+    } finally {
+      await settle(state)
+      Object.defineProperty(state, "history", { writable: true })
+    }
+  }, 60_000)
+
+  test("参数的键名(sandboxArgKeys):最外层的键、按书写顺序(纯数字的键不跑前);不是 JSON 对象就是空数组", () => {
+    expect(sandboxArgKeys('{"text": "你好"}')).toEqual(["text"])
+    expect(sandboxArgKeys('{"b": 1, "a": {"c": [1, {"d": 2}]}}')).toEqual(["b", "a"]) // 只取最外层
+    // 纯数字的键:JSON 解析会把它们提到最前、按数值排(前提,拿 Object.keys 对照);这儿照原文里出现的先后
+    const numeric = '{"b": 1, "2": 2, "a": 3, "10": 4, "1": 5}'
+    expect(Object.keys(JSON.parse(numeric))).toEqual(["1", "2", "10", "b", "a"])
+    expect(sandboxArgKeys(numeric)).toEqual(["b", "2", "a", "10", "1"])
+    expect(sandboxArgKeys('{"2": {"9": 1}, "1": [3]}'), "里层的数字键不算").toEqual(["2", "1"])
+    // 键名里带着转义的引号、大括号、冒号;里层的键、值里的字符串都不算键
+    expect(sandboxArgKeys(String.raw`{"a\"}{b": 1, "c:d": [1, {"e": 2}], "f": {"g": "h,i"}, "k": "x:y"}`)).toEqual(['a"}{b', "c:d", "f", "k"])
+    // 键名在原文里是用转义写的:记的是解出来的那个字
+    expect(sandboxArgKeys(String.raw`{ "\u00e9": 1, "e\n": 2 }`)).toEqual(["é", "e\n"])
+    // 键和冒号之间、前后可以有空白和换行;同一个键写了两遍只记一遍(和 JSON.parse 的结果对得上)
+    expect(sandboxArgKeys('\n { "a" \t:\r\n 1,\n"z": 2 , "a": 3 }\n ')).toEqual(["a", "z"])
+    expect(sandboxArgKeys("")).toEqual([])
+    expect(sandboxArgKeys(undefined)).toEqual([])
+    expect(sandboxArgKeys(null)).toEqual([])
+    for (const bad of ["[1,2]", "{bad", "null", '"字符串"', "123", "true"]) expect(sandboxArgKeys(bad), bad).toEqual([])
+    // 这样的键名也照记:只是名字,渲染成纯文本;不拿它去读任何对象上的属性
+    expect(sandboxArgKeys('{"__proto__": 1, "constructor": 2, "": 3}')).toEqual(["__proto__", "constructor", ""])
+  })
+})
+
+// ---------------------------------------------------------------- 启停沙箱服务(二期,方案 9.4)
+
+describe("runner:启停沙箱服务(二期,方案 9.4)", () => {
+  /** 起一步之前的准备:forge 核对得过、沙箱准备过(<ROOT>/config.json 在)。返回记日志的数组 */
+  function prepared(shop: Shop) {
+    writePin(shop)
+    touch(join(shop.root, "config.json"), JSON.stringify({ mode: "cloned" }))
+    const logs: string[] = []
+    return { logs, log: (m: string) => logs.push(m) }
+  }
+  const stateFile = (shop: Shop) => join(shop.root, "sandbox.json")
+  const called = (shop: Shop) => join(shop.root, "fake-start-called")
+  /** 日志里起过几个阶段进程(每起一个打一句「已起 pid=」) */
+  const spawned = (logs: string[]) => logs.filter((m) => m.includes("已起 pid=")).length
+  const names = (o: Rec) => o.stages.map((s: Rec) => s.name)
+
+  test("启动:阶段只有 start,命令行只带 --root 和 --json;一行事件是 ok;sandbox.json 写出来、七个键都在;不进运行历史、不动许可、不顶掉上一次试运行;日志只有元信息", async () => {
+    const shop = makeShop()
+    const { logs, log } = prepared(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      // 先跑完一次试运行:它的记录(和历史里那一条)要在启停之后还留着
+      expect(state.svc, "新状态里没有启停的记录").toBe(null)
+      const first = start(shop, state, { entry: "case.ok" }, { log })
+      expect(first.ok).toBe(true)
+      const trial = await waitEnd(state)
+      expect(state.history).toHaveLength(1)
+      const n0 = spawned(logs)
+
+      const r = startOp(shop, state, "start", { log })
+      expect(r.ok, r.error).toBe(true)
+      expect(r.op).toMatchObject({ kind: "service", action: "start", yesUsed: false, alive: true, canConfirm: false, stage: "start" })
+      expect(spawned(logs), "起了一个阶段进程").toBe(n0 + 1)
+      const op = await waitOpEnd(state)
+      expect(op.alive).toBe(false)
+      expect(op.endedAt).not.toBe(null)
+      expect(names(op)).toEqual(["start"])
+      expect(op).toMatchObject({ exitCode: 0, spawnError: "", stage: "start", stageAborted: "", stopped: false, timedOut: false })
+      // 命令行:数组形式,只有 --root 和 --json —— 没有 --port、--python、--timeout、--plugin-startup-timeout、--no-isolate-home、--force
+      const texts = opTexts(state)
+      expect(texts).toHaveLength(1)
+      const ev = JSON.parse(texts[0]) as Rec
+      expect([ev.step, ev.status]).toEqual(["start", "ok"])
+      expect(ev.data.argv).toEqual(["start", "--root", shop.root, "--json"])
+      expect(ev.data.argv.filter((a: string) => a.startsWith("--"))).toEqual(["--root", "--json"])
+      expect(ev.data.script).toBe(shop.forgeScript) // 真被执行的就是 forge 核对过的那一个文件
+      expect(ev.data.cwd).toBe(shop.root)
+      // 状态文件:真脚本的七个键(sandbox.py:768-770),进程号是假脚本自己的
+      const st = JSON.parse(readFileSync(stateFile(shop), "utf8")) as Rec
+      expect(Object.keys(st).sort()).toEqual(["log", "mode", "pid", "port", "repo", "root", "started_at"])
+      expect(st).toMatchObject({ pid: op.pid, port: 43117, mode: "start", root: shop.root })
+      expect(readFileSync(called(shop), "utf8"), "调用标记里是假脚本自己的进程号").toBe(String(op.pid))
+      // 不进运行历史、不登记许可;上一次试运行的记录没被顶掉,它的 kind 是 trial
+      expect(state.history.map((x: Rec) => x.id)).toEqual([trial.id])
+      expect(state.grant).toBe(null)
+      expect(state.cur.id).toBe(trial.id)
+      expect(state.cur.kind).toBe("trial")
+      // 日志:只有动作、阶段名、进程号、退出码、耗时;沙箱根的路径、事件行都不在
+      const mine = logs.slice(logs.findIndex((m) => m.includes("启停开始")))
+      expect(mine[0]).toBe("[sandbox] 启停开始 动作=start")
+      expect(mine.some((m) => m === "[sandbox] 阶段 start 开始")).toBe(true)
+      expect(mine.some((m) => m.includes("阶段 start 结束 exit=0") && m.includes("耗时="))).toBe(true)
+      expect(mine.some((m) => m.includes("运行历史"))).toBe(false)
+      for (const bad of ["run-event@", '"step"', shop.root, shop.dir, "sandbox.json"]) expect(mine.join("\n"), `日志里不该有:${bad}`).not.toContain(bad)
+    } finally {
+      await settleOp(state)
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("停止:先有 sandbox.json 才起进程,命令行只有 --root 和 --json(不带 --force),完事文件没了;没有 sandbox.json 时回 400、没起进程", async () => {
+    const shop = makeShop()
+    const { logs, log } = prepared(shop)
+    const state = createSandboxState()
+    try {
+      const no = startOp(shop, state, "stop", { log })
+      expect(no).toEqual({ ok: false, status: 400, error: "沙箱服务没有在跑的记录,没有可停的。" })
+      expect(state.svc).toBe(null)
+      expect(spawned(logs), "被拒的不该起进程").toBe(0)
+
+      touch(stateFile(shop), "{}")
+      const r = startOp(shop, state, "stop", { log })
+      expect(r.ok, r.error).toBe(true)
+      expect(r.op).toMatchObject({ kind: "service", action: "stop", stage: "stop" })
+      const op = await waitOpEnd(state)
+      expect(names(op)).toEqual(["stop"])
+      expect(op).toMatchObject({ exitCode: 0, stageAborted: "" })
+      const texts = opTexts(state)
+      expect(texts).toHaveLength(1)
+      const ev = JSON.parse(texts[0]) as Rec
+      expect([ev.step, ev.status, ev.exit_code]).toEqual(["stop", "ok", 0])
+      expect(ev.data.argv).toEqual(["stop", "--root", shop.root, "--json"])
+      expect(existsSync(stateFile(shop)), "确认退出才会删状态文件").toBe(false)
+      expect(existsSync(called(shop)), "停止不碰 start 的调用标记").toBe(false)
+    } finally {
+      await settleOp(state)
+    }
+  }, 60_000)
+
+  test("重启:有 sandbox.json 是 stop → start,两行事件、行号连续;没有 sandbox.json 就只有 start(服务没在跑时重启等于启动);下一次启停整体替换上一次", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    const state = createSandboxState()
+    try {
+      const a = startOp(shop, state, "restart")
+      expect(a.ok, a.error).toBe(true)
+      const opA = await waitOpEnd(state)
+      expect(names(opA)).toEqual(["start"])
+      expect(opTexts(state).map((t) => (JSON.parse(t) as Rec).step)).toEqual(["start"])
+      // start 写下了 sandbox.json:再重启一次就是先停后起
+      const b = startOp(shop, state, "restart")
+      expect(b.ok).toBe(true)
+      const opB = await waitOpEnd(state)
+      expect(names(opB)).toEqual(["stop", "start"])
+      expect(opB.stages.every((s: Rec) => s.exitCode === 0 && s.endedAt >= s.startedAt)).toBe(true)
+      expect(opB).toMatchObject({ kind: "service", action: "restart", exitCode: 0, stage: "start", stageAborted: "" })
+      expect(opTexts(state).map((t) => (JSON.parse(t) as Rec).step)).toEqual(["stop", "start"])
+      expect(state.svc.id).toBe(opB.id)
+      expect(state.svc.lines.map((l: Rec) => l.n)).toEqual([0, 1])
+      expect(state.svc.lines.map((l: Rec) => l.stage)).toEqual(["stop", "start"])
+      expect(existsSync(stateFile(shop)), "重启之后服务有记录").toBe(true)
+      expect(sandboxRunSnapshot(state, opA.id), "上一次启停的记录已经没了").toMatchObject({ ok: false, status: 404, error: "这次启停的记录已经没了" })
+    } finally {
+      await settleOp(state)
+    }
+  }, 60_000)
+
+  test("重启遇到 stop-noconfirm:forge 照样发 ok、退 0,可 sandbox.json 还在 → stageAborted 是「没确认停掉」,没有起 start(没有调用标记)", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    const state = createSandboxState()
+    try {
+      touch(stateFile(shop), "{}")
+      touch(join(shop.root, "stop-noconfirm"))
+      const r = startOp(shop, state, "restart")
+      expect(r.ok, r.error).toBe(true)
+      const op = await waitOpEnd(state)
+      expect(names(op)).toEqual(["stop"])
+      expect(op).toMatchObject({ exitCode: 0, stage: "stop", stageAborted: "没确认停掉", alive: false })
+      expect(JSON.parse(opTexts(state)[0])).toMatchObject({ step: "stop", status: "ok" })
+      expect(opTexts(state, "start")).toEqual([])
+      expect(existsSync(called(shop)), "没确认停掉就硬起启动,会复用一个没停掉的旧宿主").toBe(false)
+      expect(existsSync(stateFile(shop))).toBe(true)
+      expect(opVerdict(state)).toMatchObject({ id: "unconfirmed", stage: "stop" })
+    } finally {
+      await settleOp(state)
+      rmSync(join(shop.root, "stop-noconfirm"), { force: true })
+    }
+  }, 60_000)
+
+  test("start-fail:照真脚本等不到就绪的结局 —— 发 fail、exit_code 2、带说明;sandbox.json 照写、不删;结论是「没成功」,说明在 start 这一条上", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    const state = createSandboxState()
+    try {
+      touch(join(shop.root, "start-fail"))
+      const r = startOp(shop, state, "start")
+      expect(r.ok, r.error).toBe(true)
+      const op = await waitOpEnd(state)
+      expect(names(op)).toEqual(["start"])
+      expect(op).toMatchObject({ exitCode: 2, stage: "start", stageAborted: "", timedOut: false })
+      const ev = JSON.parse(opTexts(state)[0]) as Rec
+      expect([ev.step, ev.status, ev.exit_code]).toEqual(["start", "fail", 2])
+      expect(ev.detail).toContain("/health 未就绪")
+      expect(existsSync(stateFile(shop)), "和真脚本一样,等不到就绪时状态文件不删").toBe(true)
+      expect(existsSync(called(shop))).toBe(true)
+      const v = opVerdict(state)
+      expect(v.id).toBe("failed")
+      expect(v.stage).toBe("start")
+      expect(v.detail).toBe(ev.detail)
+    } finally {
+      await settleOp(state)
+    }
+  }, 60_000)
+
+  test("时限:startMs 到点就杀树、记 timedOut(不记 stopped),人话原因里是「启动沙箱服务…等太久」;进程真的没了,一行事件都没发。默认 330 秒写死在 runner 里", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    const state = createSandboxState()
+    try {
+      touch(join(shop.root, "start-hang"))
+      const r = startOp(shop, state, "start", { timeouts: { startMs: 500 } })
+      expect(r.ok, r.error).toBe(true)
+      const pid = r.op.pid
+      expect(pidAlive(pid)).toBe(true)
+      const op = await waitOpEnd(state)
+      expect(op.timedOut).toBe(true)
+      expect(op.stopped).toBe(false)
+      expect(op.stopFailed).toBe("")
+      expect(op).toMatchObject({ stage: "start", stageAborted: "启动沙箱服务等太久,工坊把它停了(超过 1 秒)", alive: false })
+      expect(opTexts(state), "start-hang 到点才发 ok:被杀之前一行都没有").toEqual([])
+      expect(await waitDead(pid)).toBe(true)
+      expect(state.svc.alive).toBe(false)
+      expect(opVerdict(state)).toMatchObject({ id: "timed_out", stage: "start", status: null })
+      // 页面上「超过 N 秒」的那个数来自这里:forge 等就绪默认 300 秒(sandbox.py:3048),留 30 秒给解释器启动和收尾。
+      // 默认值没法在用例里等出来(330 秒),所以对着源码钉住
+      expect(readFileSync(RUNNER, "utf8")).toContain("startMs: 330_000,")
+    } finally {
+      await settleOp(state)
+    }
+  }, 60_000)
+
+  test("互斥:试运行在跑时三种动作都回 429(trial_running);启停在跑时试运行回 429(service_busy)、再发一次启停也回 429;被拒的一个进程都不起", async () => {
+    const shop = makeShop()
+    const { logs, log } = prepared(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      expect(start(shop, state, { entry: "case.hang" }, { log }).ok).toBe(true)
+      const trialId = state.cur.id
+      let n = spawned(logs)
+      for (const action of ["start", "stop", "restart"]) {
+        const r = startOp(shop, state, action, { log })
+        expect(r, action).toEqual({ ok: false, status: 429, error: "试运行进行中,完成后再启停沙箱服务", code: "trial_running" })
+      }
+      expect(state.svc).toBe(null)
+      // 试运行自己在跑时再发一次试运行:文字不变,多带一个 code
+      const again = start(shop, state, { entry: "case.ok" }, { log })
+      expect(again).toMatchObject({ ok: false, status: 429, code: "trial_running" })
+      expect(again.error).toBe("已有一次试运行在进行,等它结束或者先停止它")
+      expect(spawned(logs), "被拒的不该起进程").toBe(n)
+      await stopSandboxRun(state, trialId)
+      await waitEnd(state)
+
+      touch(join(shop.root, "start-hang"))
+      const opR = startOp(shop, state, "start", { log })
+      expect(opR.ok, opR.error).toBe(true)
+      n = spawned(logs)
+      const trial = start(shop, state, { entry: "case.ok" }, { log })
+      expect(trial).toEqual({ ok: false, status: 429, error: "沙箱服务正在启动或停止,等它完成再试运行", code: "service_busy" })
+      expect(state.cur.id, "没建新的试运行记录").toBe(trialId)
+      for (const action of ["start", "stop", "restart"]) {
+        const r = startOp(shop, state, action, { log })
+        expect(r, action).toEqual({ ok: false, status: 429, error: "已有一次启停在进行,等它结束或者先停止它", code: "service_busy" })
+      }
+      expect(state.svc.id, "没建新的启停记录").toBe(opR.op.id)
+      expect(spawned(logs), "被拒的不该起进程").toBe(n)
+      // 启停结束后都能再发
+      await settleOp(state)
+      expect(startOp(shop, state, "stop").ok, true).toBe(true)
+      await waitOpEnd(state)
+    } finally {
+      await settleOp(state)
+      await settle(state)
+    }
+  }, 90_000)
+
+  test("没准备过、配置读不动、forge 被改:都在起进程之前拦下(400 / 400 / 503),没有调用标记、没有记录", async () => {
+    // 沙箱根里没有 config.json:启动、重启回 400(停止不看 config.json,看 sandbox.json)
+    const bare = makeShop()
+    const a = { logs: [] as string[], log: (m: string) => a.logs.push(m) }
+    writePin(bare)
+    const stateA = createSandboxState()
+    for (const action of ["start", "restart"]) {
+      const r = startOp(bare, stateA, action, a)
+      expect(r, action).toEqual({ ok: false, status: 400, error: "沙箱还没准备好,先按面板里的命令准备再运行。" })
+    }
+    expect(stateA.svc).toBe(null)
+    expect(spawned(a.logs)).toBe(0)
+    expect(existsSync(called(bare))).toBe(false)
+
+    // config.json 在,但读不动
+    touch(join(bare.root, "config.json"), "{not json")
+    const broken = startOp(bare, stateA, "start", a)
+    expect(broken.ok).toBe(false)
+    expect(broken.status).toBe(400)
+    expect(broken.error).toContain("读不到沙箱配置")
+    expect(stateA.svc).toBe(null)
+    expect(spawned(a.logs)).toBe(0)
+
+    // forge 的脚本被改了一个字节、钉版没重算:503,带着核对结果
+    const shop = makeShop()
+    const b = { logs: [] as string[], log: (m: string) => b.logs.push(m) }
+    writePin(shop)
+    touch(join(shop.root, "config.json"), "{}")
+    writeFakeForge(shop.corpusRoot, fakeSource() + "\n// 被改过\n")
+    const state = createSandboxState()
+    touch(stateFile(shop), "{}")
+    for (const action of ["start", "stop", "restart"]) {
+      const r = startOp(shop, state, action, b)
+      expect(r.ok, action).toBe(false)
+      expect(r.status, action).toBe(503)
+      expect(r.forge.check, action).toBe("mismatch")
+      expect(r.error, action).toContain("对不上")
+    }
+    expect(state.svc).toBe(null)
+    expect(spawned(b.logs)).toBe(0)
+    expect(existsSync(called(shop))).toBe(false)
+  }, 60_000)
+
+  test("动作只认那三个:没给、大小写不同、带空格、原型上的名字、别的类型都回 400,原值写在那句话里(太长的截到 40 个字);ctx 没给是调用方的错,直接抛", () => {
+    const shop = makeShop()
+    const { logs, log } = prepared(shop)
+    const state = createSandboxState()
+    const cases: [unknown, string][] = [
+      [undefined, "undefined"], [null, "null"], ["", ""], ["Start", "Start"], ["start ", "start "], ["STOP", "STOP"],
+      ["run", "run"], ["plugin-add", "plugin-add"], ["__proto__", "__proto__"], ["constructor", "constructor"], ["toString", "toString"],
+      [42, "42"], [true, "true"], [{ action: "start" }, '{"action":"start"}'], [["start"], '["start"]'],
+      ["x".repeat(100), "x".repeat(40) + "…"],
+    ]
+    for (const [action, shown] of cases) {
+      const r = startOp(shop, state, action, { log })
+      expect(r, String(action)).toEqual({ ok: false, status: 400, error: `不认识这个动作:${shown}` })
+    }
+    expect(state.svc).toBe(null)
+    expect(spawned(logs)).toBe(0)
+    expect(() => (startSandboxServiceOp as any)(null, "start", shop.ctx())).toThrow(TypeError)
+    expect(() => (startSandboxServiceOp as any)(state, "start", { config: shop.config })).toThrow(TypeError)
+  }, 30_000)
+
+  test("按 PID 停止、轮询快照:对启停的记录同样管用 —— 按 id 找得到、停的是它那棵树;快照给的是启停的行;试运行的记录照旧按它的 id 取;404 那句看实例里有哪一种记录", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      // 先留一份试运行记录(已结束):这个实例里两种记录都有
+      expect(start(shop, state, { entry: "case.ok" }).ok).toBe(true)
+      const trial = await waitEnd(state)
+
+      touch(join(shop.root, "start-hang"))
+      const r = startOp(shop, state, "start")
+      const opId = r.op.id as string
+      const pid = r.op.pid as number
+      expect(pidAlive(pid)).toBe(true)
+      // 不认识的 id:404,不动手。实例里有试运行的记录:说的还是试运行那句
+      const wrong = (await stopSandboxRun(state, "sb_不是这次")) as Rec
+      expect(wrong).toEqual({ ok: false, status: 404, error: "这次试运行的记录已经没了" })
+      expect(state.svc.alive).toBe(true)
+      expect((sandboxRunSnapshot(state, "sb_不是这次") as Rec).error).toBe("这次试运行的记录已经没了")
+      // 拿试运行的 id 来停:那一次早就结束了,如实说,不动启停
+      expect(await stopSandboxRun(state, trial.id)).toEqual({ ok: true, stopped: false, note: "已经结束了" })
+      expect(state.svc.alive).toBe(true)
+      expect(pidAlive(pid)).toBe(true)
+      // 按启停的 id 停:停掉的就是它那个进程
+      const res = (await stopSandboxRun(state, opId)) as Rec
+      expect(res).toEqual({ ok: true, stopped: true, pid, stopFailed: "" })
+      const op = await waitOpEnd(state)
+      expect(op.stopped).toBe(true)
+      expect(op.timedOut).toBe(false)
+      expect(await waitDead(pid)).toBe(true)
+      expect(opVerdict(state)).toMatchObject({ id: "stopped", action: "start" })
+
+      // 快照:start-hang 那一次写下过 sandbox.json → 再重启是 stop、start 两行
+      rmSync(join(shop.root, "start-hang"), { force: true })
+      const two = startOp(shop, state, "restart")
+      const op2 = await waitOpEnd(state)
+      const all = sandboxRunSnapshot(state, op2.id) as Rec
+      expect(all.ok).toBe(true)
+      expect(all.run).toMatchObject({ id: op2.id, kind: "service", action: "restart", alive: false })
+      expect(all.lines.map((l: Rec) => [l.n, l.stage])).toEqual([[0, "stop"], [1, "start"]])
+      expect((sandboxRunSnapshot(state, op2.id, 1) as Rec).lines.map((l: Rec) => l.n)).toEqual([1])
+      expect((sandboxRunSnapshot(state, op2.id, 99) as Rec).lines).toEqual([])
+      expect(two.op.id).toBe(op2.id)
+      // 试运行的记录没被顶掉,照旧按它的 id 取,行还是它那些
+      const t = sandboxRunSnapshot(state, trial.id) as Rec
+      expect(t.run.id).toBe(trial.id)
+      expect(t.run.kind).toBe("trial")
+      expect(t.lines.length).toBeGreaterThan(1)
+
+      // 一个只做过启停、没跑过试运行的实例:404 说启停那句
+      const only = createSandboxState()
+      expect(startOp(shop, only, "stop").ok).toBe(true)
+      await waitOpEnd(only)
+      expect(await stopSandboxRun(only, "sb_没有这个")).toEqual({ ok: false, status: 404, error: "这次启停的记录已经没了" })
+      expect(sandboxRunSnapshot(only, "sb_没有这个")).toEqual({ ok: false, status: 404, error: "这次启停的记录已经没了" })
+    } finally {
+      await settleOp(state)
+      await settle(state)
+    }
+  }, 90_000)
+
+  test("给页面的对象:试运行是 kind: trial(没有 action),启停是 kind: service 加 action,没有插件、入口那些试运行才有的键;内部字段照旧不带出去", async () => {
+    const shop = makeShop()
+    prepared(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      expect(start(shop, state, { entry: "case.ok" }).ok).toBe(true)
+      const trial = await waitEnd(state)
+      expect(startOp(shop, state, "stop").ok).toBe(false) // 没有 sandbox.json
+      touch(stateFile(shop), "{}")
+      expect(startOp(shop, state, "restart").ok).toBe(true)
+      const op = await waitOpEnd(state)
+      const sent = (o: Rec) => JSON.parse(JSON.stringify(o)) as Rec
+      const t = sent(publicSandboxRun(state, state.cur))
+      const o = sent(publicSandboxRun(state, state.svc))
+      expect(Object.keys(t)).toEqual([
+        "id", "kind", "pid", "startedAt", "endedAt", "alive", "exitCode", "spawnError", "stopped", "timedOut", "stopFailed", "yesUsed",
+        "stage", "stageAborted", "pluginRef", "pluginId", "entry", "timeoutSec", "python", "stages", "overflow", "droppedLines", "total", "canConfirm",
+      ])
+      expect(t.kind).toBe("trial")
+      expect("action" in t).toBe(false)
+      expect(Object.keys(o)).toEqual([
+        "id", "kind", "action", "pid", "startedAt", "endedAt", "alive", "exitCode", "spawnError", "stopped", "timedOut", "stopFailed", "yesUsed",
+        "stage", "stageAborted", "python", "stages", "overflow", "droppedLines", "total", "canConfirm",
+      ])
+      expect(o).toMatchObject({ id: op.id, kind: "service", action: "restart", yesUsed: false, alive: false, canConfirm: false, total: 2, stage: "start" })
+      expect(o.python).toBe(process.execPath) // 「沙箱脚本没起来」的人话里要写解释器路径
+      for (const k of [...Object.keys(t), ...Object.keys(o)]) expect(k.startsWith("_"), k).toBe(false)
+      expect(trial.id).toBe(t.id)
+      expect(publicSandboxRun(state, null)).toBe(null)
+    } finally {
+      await settleOp(state)
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("工坊退出时同步杀树:试运行的和启停的记录各收各的,返回的进程号两份都收齐", async () => {
+    const shopA = makeShop()
+    prepared(shopA)
+    makePlugin(shopA.wsRoot)
+    const shopB = makeShop()
+    prepared(shopB)
+    const stateA = createSandboxState()
+    const stateB = createSandboxState()
+    try {
+      expect(start(shopA, stateA, { entry: "case.hang" }).ok).toBe(true)
+      touch(join(shopB.root, "start-hang"))
+      expect(startOp(shopB, stateB, "start").ok).toBe(true)
+      const trialPid = stateA.cur.pid as number
+      const opPid = stateB.svc.pid as number
+      expect(pidAlive(trialPid)).toBe(true)
+      expect(pidAlive(opPid)).toBe(true)
+      // 只收传进去的那一份:拿 A 的状态调,收的是试运行那棵树;启停那棵不在 A 的状态里,不归它管
+      expect(killSandboxTreeSync(stateA)).toEqual([trialPid])
+      await waitEnd(stateA)
+      expect(await waitDead(trialPid)).toBe(true)
+      expect(pidAlive(opPid), "另一份记录不在传进去的状态里,不该被它收掉").toBe(true)
+      // 正常情况下两份不会同时在跑(互斥拦着)。把两份真实的记录拼到一个状态上,核「两份都收、返回值也收齐」
+      expect(start(shopA, stateA, { entry: "case.hang" }).ok).toBe(true)
+      const trialPid2 = stateA.cur.pid as number
+      const both = { ...stateA, svc: stateB.svc }
+      const pids = killSandboxTreeSync(both) as number[]
+      expect([...pids].sort((x, y) => x - y)).toEqual([trialPid2, opPid].sort((x, y) => x - y))
+      expect(await waitDead(trialPid2)).toBe(true)
+      expect(await waitDead(opPid)).toBe(true)
+      // 同步杀树不等流关(退出门禁里事件循环已经不转了):两份记录要到 close 才算结束。结束后再收就是空数组
+      await waitEnd(stateA)
+      for (let i = 0; i < 80 && stateB.svc.alive; i++) await sleep(25)
+      expect(stateB.svc.alive, "流关了,启停的记录也结束了").toBe(false)
+      expect(killSandboxTreeSync(both), "两份都结束了:空数组").toEqual([])
+      expect(killSandboxTreeSync(createSandboxState())).toEqual([])
+      expect(killSandboxTreeSync(null)).toEqual([])
+    } finally {
+      await settleOp(stateB)
+      await settle(stateA)
     }
   }, 60_000)
 })
@@ -1733,10 +2509,6 @@ describe("runner:摘要的异步版与许可的登记时机(评审意见 8、12)
     const digest = async (dir: string) => { await gate; return digestPluginDir(dir) }
     return { digest, release: () => release() }
   }
-  const waitConfirmable = async (state: Rec) => {
-    for (let i = 0; i < 200 && !publicSandboxRun(state, state.cur).canConfirm; i++) await sleep(10)
-    return publicSandboxRun(state, state.cur) as Rec
-  }
 
   test("异步版和同步版算出来一样;同步版算的时候事件循环停着,异步版算的时候定时器照常跑", async () => {
     const a = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-runner-")))
@@ -1838,7 +2610,7 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     expect((await probeSandboxEnv(process.execPath, join(dir, "sbx"), {} as NodeJS.ProcessEnv)).venvExists).toBe(true)
   })
 
-  test("整行命令:绝对路径、带空格也加引号;装不了依赖时 install 是空串", () => {
+  test("整行命令:绝对路径、带空格也加引号;装不了依赖时 install 是空串;带 --force 的停止只有这一行", () => {
     const shop = makeShop()
     const paths = { python: join(shop.dir, "py dir", "python.exe"), script: shop.forgeScript, root: shop.root }
     const c = sandboxCommandLines(shop.workshopRoot, paths, { pythonHasVenv: false, uvOnPath: false })
@@ -1855,10 +2627,33 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     const dry = join(dirname(shop.forgeScript), "dry_load.py")
     expect(c.dryLoad(join(shop.dir, "my plugin"))).toBe(`${py} -B "${dry}" "${join(shop.dir, "my plugin")}" --root "${shop.root}"`)
     expect(c.dryLoad("")).toBe("")
-    for (const line of [c.doctor, c.pluginRm("demo")]) expect(line.startsWith(`${py} "${shop.forgeScript}" `)).toBe(true)
+    // 带 --force 的停止(面板的停止被 forge 拒绝、要人自己核对端口归属之后跑的那一条):只给整行文字、不做按钮,不带 --json
+    // (总审查意见第 14 条)
+    expect(c.stopForce).toBe(`${py} "${shop.forgeScript}" stop --root "${shop.root}" --force`)
+    for (const line of [c.doctor, c.pluginRm("demo"), c.stopForce]) expect(line.startsWith(`${py} "${shop.forgeScript}" `)).toBe(true)
     const ok = sandboxCommandLines(shop.workshopRoot, paths, { pythonHasVenv: false, uvOnPath: true })
     expect(ok.install).toBe(`${py} "${shop.forgeScript}" install --root "${shop.root}"`)
     expect(ok.prepareExternal).toContain('--repo "<N.E.K.O 源码文件夹>"')
+  })
+
+  test("加引号的两份实现不走散:runner 的 quoteCmdArg(面板上给人复制的整行命令)和共享模块的 sandboxQuoteCmdArg(x, \"win32\")(二期的复现命令)对同一组输入结果相同", () => {
+    // 两边各写一份(共享模块不引任何模块,引不了 runner 的那一个),所以拿一组刁钻的输入钉住:双引号、引号前面的反斜杠、
+    // 结尾的反斜杠、只有反斜杠或引号的、空的、带空格的、带中文的
+    const samples = [
+      "C:\\Program Files\\py\\python.exe", "C:\\dir\\", "C:\\dir\\\\", "C:\\dir\\\\\\", 'a"b', 'a\\""b', 'a\\\\""b', '""', '"', '"""',
+      "\\", "\\\\", "a\\", "", " ", "it's", "带 空格 的 路径", '{"text": "你好"}', "neko-sandbox/run-event@1",
+    ]
+    for (const s of samples) expect(sandboxQuoteCmdArg(s, "win32"), JSON.stringify(s)).toBe(quoteCmdArg(s))
+    // 随机拼一批(只含会出事的几个字符),也一样
+    let seed = 20261207
+    const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+    const pool = ['a', "\\", '"', " ", "你", "/"]
+    for (let i = 0; i < 500; i++) {
+      const s = Array.from({ length: 1 + Math.floor(next() * 8) }, () => pool[Math.floor(next() * pool.length)]).join("")
+      expect(sandboxQuoteCmdArg(s, "win32"), JSON.stringify(s)).toBe(quoteCmdArg(s))
+    }
+    // 加出来的确实是 win32 的规矩:外面一对双引号,里面的双引号前有反斜杠,结尾的反斜杠成对
+    expect(quoteCmdArg('a"b\\')).toBe('"a\\"b\\\\"')
   })
 
   test("整行命令里的随包运行时按平台取:Windows 是 node.exe / bun.exe,Linux 没有扩展名;另一个平台的文件名不算数", () => {

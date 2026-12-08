@@ -24,12 +24,20 @@ import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
-// 试运行沙箱(一期):核对 forge、起进程、切行、按 PID 杀树都在 runner 里;状态由本文件持有后传进去
+// 试运行沙箱:核对 forge、起进程、切行、按 PID 杀树都在 runner 里;状态由本文件持有后传进去。
+// startSandboxServiceOp(二期,方案 9.4)只在下面那一条 POST /api/sandbox/service 里调:启停沙箱服务只由用户点按钮触发
 import {
   checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnv,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
-  sandboxRunSnapshot, startSandboxRunAsync, stopSandboxRun,
+  sandboxRunSnapshot, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
 } from "./src/studio/sandbox-runner.mjs"
+// 运行历史最多留多少条:接口和页面用的是共享模块里的同一个数(页面拿到的是 max,不自己写死)
+import { SANDBOX_HISTORY_MAX } from "./src/studio/sandbox-events.mjs"
+// 参数预设(二期,方案 9.3):按「插件 + 入口」存几套参数,明文落在 runtime/sandbox-presets.json。文件路径由本文件定后传进去
+import { deleteSandboxPreset, listSandboxPresets, saveSandboxPreset } from "./src/studio/sandbox-presets.mjs"
+// 服务状态(二期,方案 9.4):读沙箱根里的 sandbox.json、按端口探宿主的三条只读路由、按进程号探进程。沙箱根和工坊自己的端口
+// 每次请求现传进去;模块不存状态、不打日志(宿主的应答里只取插件 id 和状态)
+import { sandboxServiceSnapshot } from "./src/studio/sandbox-service.mjs"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -1843,10 +1851,15 @@ function clearApprovals(reason) {
   }
 }
 
-// ---------- 试运行沙箱(一期):面板持有的状态与清单 ----------
-// 最近一次试运行的记录与手里那张没用掉的 --yes 许可,都只在内存里:不进配置、不落盘、不进会话,
-// 工坊重启即清空。状态由本文件持有后传进 runner(src/studio/README.md 的拆分原则:搬出去的模块不导出可变单例)。
+// ---------- 试运行沙箱:面板持有的状态与清单 ----------
+// 最近一次试运行的记录、手里那张没用掉的 --yes 许可、运行历史(二期:最近若干次试运行的摘要,只有白名单字段,不含事件行)、
+// 最近一次启停沙箱服务的记录(二期,方案 9.4:启动 / 停止 / 重启,只有用户点按钮才开始),都只在内存里:不进配置、不落盘、不进会话,
+// 不进运行历史,工坊重启即清空。状态由本文件持有后传进 runner(src/studio/README.md 的拆分原则:搬出去的模块不导出可变单例)。
 const sandboxState = createSandboxState()
+// 参数预设(二期,方案 9.3)的文件:工坊根下的 runtime/sandbox-presets.json,挨着 settings.json、apis.json、user-memory.json。
+// 这是二期里唯一按方案明文把参数值落盘的地方(明文):界面上常驻一句提醒,读它的接口要 token,路由里不打任何日志。
+// 路径只在这儿定,预设模块自己不存状态(src/studio/sandbox-presets.mjs)
+const SANDBOX_PRESETS_FILE = join(__dirname, "runtime", "sandbox-presets.json")
 // 静态扫入口:@plugin_entry 的写法样例见 plugin-forge 的 tests/fixtures/plugins/demo_ok/__init__.py。
 // 位置参数与 id= 都认;id 不在第一个的(@plugin_entry(name=…, id=…))扫不到,页面允许手填。
 const SB_ENTRY_RE = /@plugin_entry\s*\(\s*(?:id\s*=\s*)?["']([^"']+)["']/g
@@ -1944,7 +1957,9 @@ function sandboxAgentGate() {
 }
 
 /** 面板初始化用的一份快照:forge 核对、解释器与沙箱根、这台机器能不能装依赖、沙箱模式、整行命令。
- *  每次都重新探,不缓存;里面没有事件行。 forge 不可用时也不报错,由 forge.ok / forge.error 说话。 */
+ *  每次都重新探,不缓存;里面没有事件行。 forge 不可用时也不报错,由 forge.ok / forge.error 说话。
+ *  二期公共件多给两项工坊自己的事实(不是事件):工坊版本号 appVersion(读自 package.json,读不到是 0.0.0)和平台 platform,
+ *  复现包里写版本号、给命令行参数加引号要用。 */
 async function sandboxStatus() {
   const paths = resolveSandboxPaths(__dirname, config)
   const forge = checkSandboxForge(__dirname, process.env)
@@ -1975,6 +1990,9 @@ async function sandboxStatus() {
     pullTools: { gitOnPath: !!tools.git, tarOnPath: !!tools.tar },
     agentGate: sandboxAgentGate(),
     commands,
+    // 二期公共件:两项都是工坊自己的事实,不是事件。复现包里写版本号、按平台给命令行参数加引号要用
+    appVersion: APP_VERSION,
+    platform: process.platform,
   }
 }
 
@@ -2279,6 +2297,8 @@ const PAGE = `<!doctype html>
   .sb-form select{flex:1;min-width:0;border:1.5px solid var(--border-soft);border-radius:9px;padding:8px 11px;font-size:13px;font-family:inherit;outline:none;background:var(--card);color:var(--ink)}
   .sb-form select:disabled{opacity:.55}
   .sb-form .frow input:disabled{opacity:.55}
+  /* 二期·参数预设:三个按钮灰着的样子。下拉、名字框灰着用上面两条;文字照旧是正文色,不加状态色 */
+  #sbPresetApply:disabled,#sbPresetDel:disabled,#sbPresetSave:disabled{opacity:.55;cursor:not-allowed}
   textarea.sb-args{height:92px;resize:vertical;font-family:Consolas,Menlo,monospace;font-size:13px}
   textarea.sb-args:disabled{opacity:.55}
   .sb-err{margin:0 0 6px 90px;font-size:12.5px;line-height:1.7;color:var(--ink)}
@@ -2350,8 +2370,33 @@ const PAGE = `<!doctype html>
   .sb-line details summary{cursor:pointer;font-size:12px;color:var(--ink)}
   .sb-line>pre{margin:0 10px 8px}
   .sb-line pre{margin:4px 0 0;white-space:pre-wrap;word-break:break-all;font-family:Consolas,Menlo,monospace;font-size:11.5px;line-height:1.6;color:var(--ink);max-height:320px;overflow:auto;background:var(--tint);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
-  /* 两个折叠面板的标题是 details.think(上面那套给所有折叠块用的样式把字设成 --muted),这里单独提成 --ink */
-  #sbRaw>summary,#sbErr>summary{color:var(--ink)}
+  /* 四个折叠面板的标题是 details.think(上面那套给所有折叠块用的样式把字设成 --muted),这里单独提成 --ink */
+  #sbRaw>summary,#sbErr>summary,#sbHistory>summary,#sbService>summary{color:var(--ink)}
+  /* 二期·运行历史:内容区不用 .tbody(它限高 260 像素,会把列表塞进一个滚动框),只留和标题对齐的内边距;
+     每条记录复用原始事件流的小折叠块(.sb-line),点开的字段清单(.sb-hist 里)离折叠块的边一点距离 */
+  #sbHistoryBody{padding:2px 12px 10px}
+  .sb-hist{margin:0 10px 8px}
+  /* 二期·两次对比:历史里每条记录的摘要行最前面的勾选框「用来对比」。文字照摘要行用正文色;勾选框和这四个字不跟着摘要行断行
+     (摘要行是 word-break:break-all,会把「用来对比」拆到两行)。对比表用的是公共件的表格和「变了」标记,只多一条:
+     标了「变了」的那一格,标记和后面的值之间留一点距离 */
+  .sb-pick{margin-right:8px;white-space:nowrap;color:var(--ink);cursor:pointer}
+  .sb-pick input{margin:0 5px 0 0;vertical-align:-2px;accent-color:var(--pink)}
+  .sb-tbl td.sb-chg-cell .sb-chg{margin-right:6px}
+  /* 二期公共件:预览框(.sb-preview,复现包、「让 AI 帮我修」的正文先在这儿看一眼)、表格(.sb-tbl)、状态药丸(.sb-pill)、「变了」标记(.sb-chg)。
+     文字一律 --ink;状态色(绿 #2d7a3a / 橙 #e67e22 / 红 #c0392b,和上面准备动作标签用的是同一组)只落在药丸和「变了」标记的图标 span 上 */
+  .sb-preview{margin-top:12px;border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--card)}
+  .sb-preview-t{font-size:14px;font-weight:800;color:var(--ink)}
+  .sb-preview pre{margin:8px 0 0;white-space:pre-wrap;word-break:break-all;font-family:Consolas,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--ink);max-height:420px;overflow:auto;background:var(--tint);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+  .sb-preview label{display:flex;align-items:flex-start;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-top:8px}
+  .sb-preview input[type=checkbox]{width:17px;height:17px;margin-top:2px;flex:none;accent-color:var(--pink)}
+  .sb-tbl{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px}
+  .sb-tbl th,.sb-tbl td{border:1px solid var(--border);padding:5px 8px;text-align:left;vertical-align:top;word-break:break-all;color:var(--ink)}
+  .sb-tbl th{font-weight:800}
+  .sb-pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);border-radius:999px;padding:2px 10px;color:var(--ink);font-size:12.5px}
+  .sb-pill.dashed{border-style:dashed}
+  .sb-pill .sb-i-ok{color:#2d7a3a}.sb-pill .sb-i-warn{color:#e67e22}.sb-pill .sb-i-err{color:#c0392b}
+  .sb-chg{display:inline-flex;align-items:center;gap:4px;border:1px dashed var(--border-soft);border-radius:8px;padding:1px 8px;font-weight:800;color:var(--ink)}
+  .sb-chg .sb-i-warn{color:#e67e22}
   .sb-foot{margin-top:14px;border-top:1px dashed var(--border);padding-top:10px;font-size:12px;line-height:1.8;color:var(--ink);word-break:break-word}
   @media (prefers-reduced-motion: reduce){.sb-st-running .sb-step-i{animation:none}}
 </style></head>
@@ -2565,6 +2610,11 @@ const PAGE = `<!doctype html>
       <div class="sb-info" id="sbEntryInfo"></div>
       <div class="frow" style="align-items:flex-start"><label>入口参数</label><textarea id="sbArgs" class="sb-args" placeholder='{"text": "你好"}' spellcheck="false"></textarea></div>
       <div class="sb-err" id="sbArgsErr" style="display:none"></div>
+      <!-- 二期·参数预设:按「插件 + 入口」存几套参数。下拉、三个按钮、名字框,下面一行常驻提醒(预设连参数值一起明文存在工坊文件夹里)。
+           由本页脚本用纯文本接口画,不拼 HTML -->
+      <div class="frow"><label>参数预设</label><select id="sbPreset"></select><button type="button" id="sbPresetApply" class="sb-copy">填入参数框</button><button type="button" id="sbPresetDel" class="sb-copy">删除</button></div>
+      <div class="frow"><label>预设名字</label><input id="sbPresetName" placeholder="新预设的名字,最多 40 个字" maxlength="40" spellcheck="false"><button type="button" id="sbPresetSave" class="sb-copy">保存为预设</button></div>
+      <div class="sb-info" id="sbPresetNote"></div>
       <div class="frow"><label>最长等待(秒)</label><input id="sbTimeout" type="number" min="5" max="300" step="1" value="60"></div>
       <div class="sb-err" id="sbTimeoutErr" style="display:none"></div>
       <div class="frow2">
@@ -2576,8 +2626,15 @@ const PAGE = `<!doctype html>
     </div>
     <div id="sbProgress" style="display:none"></div>
     <div id="sbCard" style="display:none"></div>
+    <!-- 二期公共件:预览框(复现包、「让 AI 帮我修」先在这儿看一眼再复制、再放进输入框)。默认藏着,内容由本页脚本用纯文本接口画 -->
+    <div id="sbPreview" style="display:none"></div>
     <details class="think" id="sbRaw"><summary id="sbRawTitle">原始事件流(stdout,一行一条)</summary><div class="tbody" id="sbRawBody"></div></details>
     <details class="think" id="sbErr"><summary id="sbErrTitle">stderr(给排查用的人读的日志,不参与判断)</summary><div class="tbody" id="sbErrBody"></div></details>
+    <!-- 二期·运行历史:每跑完一次试运行多一条摘要,只在内存里。默认收着;内容由本页脚本用纯文本接口画。两次对比的表也画在这一块里(末尾) -->
+    <details class="think" id="sbHistory"><summary id="sbHistoryTitle">🕘 运行历史 · 只存在内存里</summary><div id="sbHistoryBody"></div></details>
+    <!-- 二期·服务状态(方案 9.4):沙箱服务现在在不在。数据是工坊读沙箱文件夹里的 sandbox.json、按端口探宿主得来的,都不是事件。
+         默认收着;摘要行收着也看得见状态。内容由本页脚本用纯文本接口画;状态药丸和三列表用的是公共件的 sbPill、sbTable -->
+    <details class="think" id="sbService"><summary id="sbServiceTitle">🔁 服务状态</summary><div id="sbServiceBody" style="padding:0 12px 10px 12px"></div></details>
     <div class="sb-foot" id="sbFoot"></div>
   </div>
 </div>
@@ -3297,15 +3354,25 @@ const HELP_DOC=[
     '密钥去哪申请?到模型服务商控制台创建(一般以 sk- 开头),步骤见设置里密钥输入框旁的「这是什么?」。',
     '断网了怎么办?检查 Wi-Fi 或代理后重试;提示「模型服务拒绝访问」多半是密钥失效,到「⚙ 设置」里换密钥或换一套 API。',
     '更新失败怎么办?重试一次;反复失败就按下面的排查指引看日志。',
-    '想先试试插件能不能跑通?点右上角「⚙ 设置」→ 最后一个页签「🐾 试运行沙箱」:选插件、选入口、填参数,点「开始试运行」,七步进度和结果都在那里看。第一次用要先按面板里给的命令准备沙箱;试运行会真的执行插件代码。'
+    '想先试试插件能不能跑通?点右上角「⚙ 设置」→ 最后一个页签「🐾 试运行沙箱」:选插件、选入口、填参数,点「▶ 开始试运行」,七步进度和结果都在那里看。第一次用要在命令行里跑一遍面板里列的几条命令(取 forge、取源码、装依赖这几条都要联网);试运行会真的执行插件代码。'
   ]},
   {t:'试运行沙箱',ls:[
-    '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境里真的调用一次插件入口,看它跑不跑得通(用的是另一套端口和数据目录,和平时的 N.E.K.O 分开)。',
-    '第一次用要先准备沙箱:面板列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),逐条复制到工坊文件夹里的命令行里跑,准备好后点「🔄 刷新」。装依赖要联网;${process.platform === "win32" ? "自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.87 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
-    '「取源码」不带 --repo 是克隆模式,源码进沙箱文件夹(runtime\\\\sandbox),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录,这时工坊不会自动复制,要按面板给的 plugin-add 命令手动放,再从「沙箱里已有的插件」里选。',
-    '跑完之后副本会留在沙箱里,不会自动撤掉:结果卡上写着副本在哪,并给了一条可复制的 plugin-rm 命令。试运行的产物(日志、导出)按 forge 的默认值保留 7 天。',
-    '退出码 20 是 forge 的试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选确认后工坊才带着确认重跑;确认只对这一次有效,换了参数或改了插件代码要重新确认。',
-    '试运行会真的执行插件代码,所以只由你在面板上点按钮触发:哈基米自己要跑试运行脚本,内置引擎下会被工坊拒绝,并提示它把这一步交还给你(ZCode 或 CLI 底座下工坊收不到权限询问,拦不住,只有规则文字在约束)。试运行进行中不能更新工坊,等它结束,或点「⏹ 按 PID 停止」。'
+    '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境(叫沙箱,在工坊文件夹的 runtime\\\\sandbox 里)真的调用一次插件入口,看它跑不跑得通;沙箱用的是另一套端口和数据目录,和平时的 N.E.K.O 分开。',
+    '几个词:哈基米就是工坊里的 AI 助手(按钮上写的「AI」、规则里写的 Agent 都是它);沙箱服务是沙箱里替你跑插件的程序,面板上说的宿主就是它;forge 是试运行用的工具(开源项目 plugin-forge 里的脚本 sandbox.py),每一步都是它在做;入口是插件能被调用的一项功能(名字叫入口 id,下拉里列的是从插件源码里扫出来的);参数是调用入口时给的内容,形如 {"text": "你好"},用不到就留空;退出码是跑完留下的一个数字,0 是跑通了,别的各代表一种没跑通的原因;原因标签是没跑通时宿主或 forge 给的一个简短代号(英文大写),面板在后面附中文名;导出(export)是入口被调用后插件交回来的数据;原始事件流是 forge 每做完一步吐出的一行行记录;占位是用一句固定的字代替原来的内容,比如 <参数已略去>、<用户>。',
+    '第一次用要先准备沙箱:面板最上面列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网、要装着 Git;环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
+    '「取源码」有两条,只能跑其中一条,跑哪一条决定沙箱是哪种模式:不带 --repo 是克隆模式(推荐),N.E.K.O 源码下载一份进沙箱文件夹(runtime\\\\sandbox,几百 MB),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录(手里要有源码文件夹),命令里尖括号括着的那一段换成那个文件夹的路径;这种模式下工坊不会自动复制,要按面板给的 plugin-add 命令(「手动放入插件」,命令里的尖括号换成插件文件夹的路径)自己放,再从「沙箱里已有的插件」里选。',
+    '跑完之后插件副本会留在沙箱里,不会自动撤掉:结果卡上「放进沙箱的副本」那一段写着副本在哪,并有「📋 复制撤掉插件的命令」(就是 forge 的 plugin-rm 命令)。试运行的产物(日志、导出、入口参数值)按 forge 的默认值保留 7 天,之后每跑一次试运行顺手清掉过期的。',
+    '没跑通时看退出码:10 插件代码有问题(找插件作者)、11 缺依赖(你或插件作者)、12 宿主不允许这个能力(平台的限制,不是插件的 bug)、13 沙箱或环境没配好、14 宿主接口版本对不上(先同步沙箱里的源码,别改插件)、16 没跑完(等太久或者被取消);卡上「谁能修 / 下一步」是照它给的建议。20 是试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选后点「确认并重跑(带 --yes)」才跑(--yes 就是「我确认过了」的开关),勾完不会自己重跑;确认只对这一次有效,换了参数、换了入口或改了插件代码都要重新确认。',
+    '参数预设:参数框旁可以按「插件 + 入口」存几套参数,下次从下拉里选一套点「填入参数框」。预设连参数值一起原样存(不加密)在工坊文件夹的 runtime 文件夹里(sandbox-presets.json),参数里别放密码;试运行的参数也一样,forge 每次都把入口参数值原样写进沙箱文件夹里的结果目录(默认留 7 天)。填入只会填参数,不会运行。要改一套预设:先在下拉里选中它(名字框会跟着显示这套的名字;你自己在名字框里敲过字的不跟着变),改好参数再点「保存为预设」,会先问你一句,确定后换掉它原来的参数;想另存一套,就把名字换成别的。「删除」删掉下拉里选中的那套,会先问你一句。',
+    '运行历史:面板下方的「🕘 运行历史」每跑完一次试运行多一条,记时间、结论、退出码和七步各自的状态;参数只记名字(键名,最多列前 50 个)、不记值,不含插件返回的数据和事件原文。原因标签是宿主回的一个代号,面板在后面附中文名:里面和这次参数值相同的片段换成 <参数已略去>再记,认得出是长参数值的半截时整条不记;插件只把参数的一小段拼进去的,工坊认不出来。历史只在内存里,工坊重启就没有了;最多留 50 条,满了挤掉最旧的。',
+    '两次对比:展开「运行历史」,在两条记录前面勾上「用来对比」,点「对比选中的两条」,两条并排成一张表,不一样的格子标着「变了」(一次只比两条:勾第三条时最早勾的那条自动取消)。比的是退出码、七步各自的状态、原因标签这些,不比插件返回的数据。',
+    '服务状态:面板最下面的「🔁 服务状态」显示沙箱服务现在在不在。沙箱服务就是那个独立小环境(沙箱)里替你跑插件的程序,平时不用管:试运行自己会启动它,用完留着。这一块默认收着,点标题展开;里面的数据是工坊读沙箱文件夹里的 sandbox.json、按端口探出来的,不是试运行的事件;打开页签、一次试运行结束时、一次启动或停止沙箱服务结束时,或者点「🔄 刷新状态」时,会重新探一次;别的时候不会自己刷新。',
+    '启动、停止、重启沙箱服务:要先点开「🔁 服务状态」这一块,才看得见这三个按钮;想让它停下来、或者它卡住了才用,只由你点了才执行(点了会先问你一句,确定才执行)。除了你点「▶ 开始试运行」时试运行自己会动沙箱服务(试运行工作区插件会先停止它、再启动;服务没在跑就启动)之外,工坊不会背着你启动或停止沙箱服务。启动会让沙箱里 auto_start = true 的插件跟着跑起来,这一步不经过试运行保护的扫描。停止被 forge 拒绝时(它读不到进程的命令行),面板会给出一条带 --force 的整行停止命令:先核对端口归属、确认那个进程号还是沙箱服务的,再自己复制到工坊文件夹里的命令行里跑(面板只给文字,不给按钮)。试运行进行中不能启动、停止沙箱服务;启动、停止进行中也不能试运行、不能更新工坊。',
+    '复现包:结果卡上点「复制复现包」,先出预览再复制;它只进剪贴板,工坊不存,贴到公开的地方之前看一眼。里面是复现命令(让别人照着再跑一次的命令)、退出码、七步这些,不含插件返回的数据和事件原文。复现命令里的参数值默认略去(要带就勾「带上参数值」;刷新页面之后带不了,命令里只写占位)。forge 的报错原文(就是「让 AI 帮我修」那里说的说明原文):页面手里还有这次的参数原文时,其中和参数值逐字相同的片段换成 <参数已略去>,留着长参数值半截的整段不带(只提到同一个目录、或同一个网址前缀下另一条路径的不算);刷新页面之后没法核,报错原文整段不带。插件只打印了参数的一小段、改了大小写或者做了运算的,工坊认不出来,照录。路径里用户文件夹下的用户名换成 <用户>(用户名换到空白、分隔符、引号或 , ; : = + * ? < > | [ ] ( ) { } 为止,英文名遇到汉字这类宽字符就停;汉字名遇到常见的中文标点(，。：；！？、（）【】「」《》这些)也停,名字里真带着这些标点的只换到标点前;带空格的用户名只换到空格前;汉字名后面不隔空格、也不隔标点直接接别的字的,那些字跟着一起换),别的路径里带着的名字换不了。',
+    '「📋 复制失败摘要」(没跑通的结果卡上)是精简的一份,贴给别人看用,规矩和复现包一样:参数值不进(只写键名),说明原文和原因标签里的参数内容换成 <参数已略去>、没法核或者留着半截的整段不带,用户文件夹下的用户名换成 <用户>。它只进剪贴板,工坊不存。',
+    '让 AI 帮我修:工作区插件的、退出码 10、11、14 或事件流没走完的结果卡上点「让 AI 帮我修」,先出预览;点「放进输入框(不发送)」它才进输入框,不自动发送(输入框里按回车就会发送),发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。只有工作区里的插件有这个按钮:沙箱里已有的插件,源码不在工作区,哈基米改不到。里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。',
+    '试运行会真的执行插件代码,所以只由你在面板上点按钮触发;启动、停止沙箱服务也一样,而且点了会先问你一句。哈基米的规矩是试运行脚本只由面板执行、它不自己跑;这条规矩工坊拦不拦得住它,看当前的底座(哈基米背后干活的引擎,这个页签最下面写着是哪种;想换,到「⚙ 设置」的「🧩 底座」里换):OpenCode 内置引擎下,哈基米自己要跑试运行脚本会被工坊拒绝,并提示它把这一步交还给你;ZCode(安装包自带,默认)或 CLI 底座下,工坊看不到它每一步要做什么,拦不住,只有规则文字在约束;启动、停止沙箱服务的命令,哪种底座下工坊都不拦哈基米跑,只有规则文字在约束。试运行进行中不能更新工坊(点「检查更新」照常能查,只是不能开始更新),等它结束,或点「⏹ 按 PID 停止」;启动、停止沙箱服务进行中也是。',
+    '沙箱不能放在带中文的路径下(装好的运行环境在这种路径下起不来,面板现在不会提示这个原因):Windows 用户名是中文时,先在工坊文件夹里新建 wb-studio.config.json,写 {"sandboxRoot": "C:/neko-sandbox"}(纯英文路径,路径随你定),保存后重新打开工坊,再准备沙箱。'
   ]},
   {t:'排查指引',ls:[
     ${process.platform === "win32" ? "'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。'" : "'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,翻到最后几行——有报错就照着改(常见:这台机器没有图形桌面、或桌面没设默认浏览器;N.E.K.O 路径不对)。'"},
@@ -4440,7 +4507,11 @@ const sbGate=document.getElementById('sbGate'),sbPlugin=document.getElementById(
   sbRawTitle=document.getElementById('sbRawTitle'),sbRawBody=document.getElementById('sbRawBody'),
   sbErr=document.getElementById('sbErr'),sbErrTitle=document.getElementById('sbErrTitle'),
   sbErrBody=document.getElementById('sbErrBody'),sbFoot=document.getElementById('sbFoot'),
-  sbEntryErr=document.getElementById('sbEntryErr');
+  sbEntryErr=document.getElementById('sbEntryErr'),
+  sbHistory=document.getElementById('sbHistory'),sbHistoryTitle=document.getElementById('sbHistoryTitle'),
+  sbHistoryBody=document.getElementById('sbHistoryBody'),
+  sbService=document.getElementById('sbService'),sbServiceTitle=document.getElementById('sbServiceTitle'),
+  sbServiceBody=document.getElementById('sbServiceBody');
 let sbMod=null;          // 共享模块(动态 import 进来的原文)
 let sbSt=null;           // GET /api/sandbox/status 的应答:forge、解释器、沙箱模式、整行命令
 let sbTg=null;           // GET /api/sandbox/targets 的应答:插件与入口清单
@@ -4452,6 +4523,9 @@ let sbStopNote=false;  // 停止的应答回来了、页面还没拿到进程已
 let sbFormReq=null;      // 这次试运行提交时的表单:同参数再跑一次、带 --yes 重跑都靠它;刷新页面后就没有了
 let sbStepOpen=[false,false,false,false,false,false,false],sbRiskChecks={},sbYesDismissed=false,sbYesRisks=[];
 let sbRawDrawn=0,sbRawNodes=new Map(),sbTickEl=null;
+// 启停沙箱服务(二期,方案 9.4):最近一次操作的记录、它的事件状态、轮询到第几行、连续几次没取到、轮询的定时器;还有结束后的 stderr 尾巴、
+// 后端没接受请求时那句、按 PID 停止的应答那几句。函数在后面「二期·服务状态的启停」那一段
+let sbOp=null,sbOpState=null,sbOpSince=0,sbOpFails=0,sbOpTimer=null,sbOpStderr='',sbOpErr='',sbOpSay='',sbOpKilling=false;
 // 行号 → 原始流里那一行的小折叠块。按行号(rec.n)存,不按数组下标:后端给每一行 stdout 都编号,空行也有号,
 // 而共享模块并进状态的 lines 里没有空行,下标和行号对不上,按下标找会打开别的行
 function sbPut(parent,tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!==null)n.textContent=String(text);parent.appendChild(n);return n}
@@ -4467,12 +4541,13 @@ function sbFact(parent,label,value){const row=sbPut(parent,'div');sbPut(row,'spa
 function sbPre(parent,text){return sbPut(parent,'pre',null,text)}
 /** 只认十进制整数:不是就给 NaN。不用正则,模板里的反斜杠要双写,容易漏。 */
 function sbToNum(s){s=String(s||'').trim();if(s==='')return NaN;for(const ch of s){const c=ch.charCodeAt(0);if(c>57||c<48)return NaN}return Number(s)}
-/** 复制一段文字:先用剪贴板接口,不行退回选中文本的老办法。 */
-async function sbCopy(text,what){
+/** 复制一段文字:先用剪贴板接口,不行退回选中文本的老办法。where 是没成功时那句「到哪儿手动选取」:不给就是原始事件流
+ *  (一期的几个复制都在那儿);正文在别处的(复现包在预览框里)由调用方指对地方 —— 原始事件流里是没换过参数值的原文。 */
+async function sbCopy(text,what,where){
   let ok=false;
   try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text);ok=true}}catch(e){}
   if(!ok){try{const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.left='-9999px';document.body.appendChild(ta);ta.select();ok=document.execCommand('copy');document.body.removeChild(ta)}catch(e){}}
-  sbSay(ok?('✅ 已复制'+(what||'')+'。'):'😢 复制没成功:请到原始事件流里手动选取。',!ok);
+  sbSay(ok?('✅ 已复制'+(what||'')+'。'):('😢 复制没成功:'+(where||'请到原始事件流里手动选取。')),!ok);
   return ok;
 }
 /** 面板打不开时:只显示一条说明,表单锁上;retry 为真时附一个「重试」按钮。 */
@@ -4482,6 +4557,8 @@ function sbGateOn(text,retry){
   sbShow(sbGate,true);sbRenderFormLock();
 }
 async function sbOpen(){
+  // 参数预设(二期):上次的键清空,下拉先收空 —— 这次打开(含点「🔄 刷新」)才重新取,取在 sbOnEntry() 里发
+  sbPresetKey=null;sbPresetSeq++;sbPresetItems=[];sbPresetBroken='';sbPresetSkipped=0;sbPresetSayText='';sbPresetWant='';sbPresetMiss='';sbPresetRender();
   if(!sbMod){
     try{sbMod=await import('/api/sandbox-events.js')}
     catch(e){sbGateOn('😢 试运行面板的程序没加载上:'+sbErrText(e)+'。刷新页面再试;还不行就看 runtime\\\\studio.log。',true);return}
@@ -4502,6 +4579,10 @@ async function sbOpen(){
     // 会先闪一帧「事件流没走完就断了」(刷新页面接上一次已经跑完的试运行时就是这样)
     if(!attach)sbRender();
     sbRenderFormLock();
+    // 运行历史(二期):也在这儿取一次。没读到不算面板打不开,只在历史区写一句
+    await sbLoadHistory();
+    // 服务状态(二期):排在取历史之后。现读 sandbox.json、现探宿主,最坏要等 3 秒(宿主不应答);没读到同样不算面板打不开
+    await sbLoadService();
   }catch(e){
     sbGateOn('😢 连不上工坊,点「重试」。',true);
   }
@@ -4535,7 +4616,7 @@ function sbRenderGate(){
         if(t.gitOnPath===false)missing.push('git');
         if(t.tarOnPath===false)missing.push('tar');
         if(missing.length){
-          sbPut(box,'div','warn','⚠ 工坊在命令行的 PATH 上没找到 '+missing.join(' 和 ')+',「取 forge」这一行跑不起来。'+(t.gitOnPath===false?'先装 Git(安装时勾选把它加到 PATH),':'')+(t.tarOnPath===false?'找不到 tar:Windows 10 以后的系统自带,检查 PATH 或者换一个命令行窗口再试,':'')+'装好之后点「刷新」。');
+          sbPut(box,'div','warn','⚠ 工坊在命令行的 PATH 上没找到 '+missing.join(' 和 ')+',「取 forge」这一行跑不起来。'+(t.gitOnPath===false?'先装 Git(安装时勾选把它加到 PATH),':'')+(t.tarOnPath===false?'找不到 tar:Windows 10 以后的系统自带,检查 PATH 或者换一个命令行窗口再试,':'')+'装好之后点「🔄 刷新」。');
         }else sbPut(box,'div',null,'这一行要用到 git 和 tar(工坊探测:两个都在 PATH 上),还要能访问 github.com。');
       }
     }
@@ -4543,16 +4624,16 @@ function sbRenderGate(){
   if(f.ok&&!sbSt.rootHasConfig){
     need=true;
     const box=sbPut(sbGate,'div','sb-note');
-    sbPut(box,'div',null,'⚠ 沙箱可能还没准备好(沙箱文件夹里还没有 config.json):第一次用要先按 forge 的流程准备一次。把下面的命令逐条复制到命令行里跑,准备好后再回来试运行。准备好之前「开始试运行」不会启动。');
-    if(!sbSt.pythonHasVenv&&!sbSt.uvOnPath)sbPut(box,'div',null,'⚠ 这台机器现在准备不了沙箱:「装依赖」那一步需要完整版的 Python(带 venv)或者 uv,工坊自带的 Python 没有 venv,命令行里也找不到 uv。装好其中一样,或者在 wb-studio.config.json 的 sandboxPython 里填一个完整版 Python 的路径,再按下面的命令准备。');
+    sbPut(box,'div',null,'⚠ 沙箱可能还没准备好(沙箱文件夹里还没有 config.json):第一次用要把下面的命令逐条复制到命令行里跑(每条右边的「📋 复制」就是复制它的),全部跑完再点「🔄 刷新」。准备好之前「▶ 开始试运行」不会启动。');
+    if(!sbSt.pythonHasVenv&&!sbSt.uvOnPath)sbPut(box,'div',null,'⚠ 这台机器现在准备不了沙箱:「装依赖」那一步需要完整版的 Python(带 venv)或者 uv,工坊现在用的 Python 没有 venv,命令行里也找不到 uv。装好其中一样;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {"sandboxPython": "C:/完整版 Python 的安装文件夹/python.exe"}(路径换成你的),保存后重新打开工坊,再按下面的命令准备。');
     sbCmdRow(box,c.doctor,'环境检查');
     sbCmdRow(box,c.prepare,'取源码:不带 --repo,克隆一份进沙箱文件夹');
     sbCmdRow(box,c.prepareExternal,'取源码:带 --repo,直接用你自己的 N.E.K.O 源码目录');
     sbCmdRow(box,c.sync,'同步源码');
     if(c.install)sbCmdRow(box,c.install,'装依赖');
-    else sbPut(box,'div',null,'「装依赖」这一条没给命令:当前的解释器没有 venv,命令行里也找不到 uv,给了也跑不通。');
-    sbPut(box,'div',null,'装依赖要联网。forge 文档的记录:有 uv 大约 2 分钟,只有 pip 十几分钟都没装完。');
-    sbPut(box,'div',null,'prepare 怎么写,决定了沙箱是哪种模式,也决定了以后「把插件复制进沙箱」复制到哪:不带 --repo 是克隆,副本落在沙箱文件夹里;带 --repo 是外部,副本落在你的 N.E.K.O 源码目录里。');
+    else sbPut(box,'div',null,'「装依赖」这一条没给命令:工坊现在用的 Python 没有 venv,命令行里也找不到 uv,给了也跑不通(怎么办见上面那一句)。');
+    sbPut(box,'div',null,'装依赖要联网,也要等一会儿:forge 文档的记录是有 uv 大约 2 分钟,只有 pip 十几分钟还没装完。');
+    sbPut(box,'div',null,'两条「取源码」只能跑其中一条:跑哪一条决定了沙箱是哪种模式,也决定了以后「把插件复制进沙箱」复制到哪:不带 --repo 是克隆,副本落在沙箱文件夹里;带 --repo 是外部,副本落在你的 N.E.K.O 源码目录里。');
   }
   sbShow(sbGate,need);
 }
@@ -4564,7 +4645,7 @@ function sbRenderFoot(){
   const gate=sbSt.agentGate;
   if(gate){
     if(gate.enforced)sbPut(sbFoot,'div',null,'试运行只由你在面板上点按钮触发:当前底座是 OpenCode 内置引擎,哈基米(Agent)自己要跑试运行脚本时,工坊按命令文本判,命令里写着 sandbox.py 且带 run 或 --yes 的会被直接拒绝;把脚本改名、写进包装脚本、拼变量这类写法工坊认不出来,拦不住。');
-    else sbPut(sbFoot,'div',null,'试运行只由你在面板上点按钮触发。当前底座是 '+(gate.base==='zcode'?'ZCode':'CLI 底座')+',工坊收不到它的权限询问:「Agent 自己跑试运行脚本会被拒绝」这条拦截在这个底座下不生效,只有规则文字在约束它。');
+    else sbPut(sbFoot,'div',null,'试运行只由你在面板上点按钮触发。当前底座是 '+(gate.base==='zcode'?'ZCode':'CLI 底座')+',这个底座下工坊看不到哈基米每一步要做什么:「哈基米自己跑试运行脚本会被拒绝」这条拦截在这个底座下不生效,只有规则文字在约束它。');
   }
   let line;
   if(sbSt.repoMode==='cloned')line='沙箱在 '+sbSt.root+',里面是 N.E.K.O 源码的一份克隆和运行环境(模式读自沙箱配置);不想要了可以随时把整个文件夹删掉。';
@@ -4598,7 +4679,7 @@ function sbRenderTargets(){
   else items.filter(function(x){return x.source==='workspace'}).forEach(function(x){sbOpt(g1,x.ref,sbTargetLabel(x))});
   const g2=sbPut(sbPlugin,'optgroup');g2.label='沙箱里已有的插件';
   items.filter(function(x){return x.source==='sandbox'}).forEach(function(x){sbOpt(g2,x.ref,sbTargetLabel(x))});
-  if(!items.length)sbOpt(sbPlugin,'',ext?'😢 沙箱里还没有放进去的插件:先按下面的命令手动放入,再点「刷新」。':'😢 没找到插件:工作区里没有带 plugin.toml 的文件夹,沙箱里也还没有放进去的插件。',true);
+  if(!items.length)sbOpt(sbPlugin,'',ext?'😢 沙箱里还没有放进去的插件:先按下面的命令手动放入,再点「🔄 刷新」。':'😢 没找到插件:工作区里没有带 plugin.toml 的文件夹,沙箱里也还没有放进去的插件。',true);
   sbPlugin.value=items.some(function(x){return x.ref===prev})?prev:(items[0]?items[0].ref:'');
   sbOnPlugin();
   ((sbTg&&sbTg.errors)||[]).forEach(function(e){sbPut(sbPluginInfo,'div','warn','⚠ 读插件清单时的问题:'+e)});
@@ -4609,7 +4690,8 @@ function sbOnPlugin(){
   sbEmpty(sbPluginInfo);
   if(!t){
     sbEntry.disabled=true;sbEmpty(sbEntryInfo);sbShow(sbEntryManualRow,false);
-    sbRenderModeNote();sbValidate();return;
+    // 没选插件:参数预设也跟着收掉(这一支下面自己返回,不走 sbOnEntry)
+    sbRenderModeNote();sbValidate();sbPresetSync();return;
   }
   (t.entries||[]).forEach(function(e){sbOpt(sbEntry,e.id,e.id+'  ('+e.file+')')});
   sbOpt(sbEntry,'','手动填写…');
@@ -4630,7 +4712,8 @@ function sbOnPlugin(){
   sbPut(sbEntryInfo,'div',null,'入口是从插件源码里扫出来的(@plugin_entry),可能不全;没看到就选「手动填写」');
   sbOnEntry();sbRenderModeNote();sbValidate();
 }
-function sbOnEntry(){sbShow(sbEntryManualRow,sbEntry.value==='');sbValidate()}
+// 插件变了、入口下拉变了、打开页签、刷新、按记录回填表单,最后都走到这里:参数预设按「插件 + 入口」存,所以在这儿对一下要不要重取
+function sbOnEntry(){sbShow(sbEntryManualRow,sbEntry.value==='');sbValidate();sbPresetSync()}
 function sbEntryValue(){return sbEntry.value===''?sbEntryManual.value.trim():sbEntry.value}
 /** 入口 id 的规则与后端逐字相同(sandbox-runner.mjs 的 ENTRY_ID_RE):文字、数字、下划线、点、短横线,最长 128,
  *  开头不能是短横线。以前页面只挡空白和开头的短横线,demo:echo 这类在页面上能点、到后端才回 400。 */
@@ -4643,7 +4726,7 @@ function sbRenderModeNote(){
   if(sbSt.external){
     sbShow(sbModeNote,true);
     const n=sbPut(sbModeNote,'div','sb-note');
-    sbPut(n,'div',null,'这个沙箱直接用你的 N.E.K.O 源码目录,工坊不会自动把工作区里的插件复制进去。要试运行工作区里的插件,先自己把它放进去:在命令行里运行下面这一行(把尖括号换成插件文件夹的路径),完成后点「刷新」,再从「沙箱里已有的插件」里选。');
+    sbPut(n,'div',null,'这个沙箱直接用你的 N.E.K.O 源码目录,工坊不会自动把工作区里的插件复制进去。要试运行工作区里的插件,先自己把它放进去:在命令行里运行下面这一行(把尖括号换成插件文件夹的路径),完成后点「🔄 刷新」,再从「沙箱里已有的插件」里选。');
     sbCmdRow(n,(sbSt.commands||{}).pluginAdd,'手动放入插件');
     sbPut(n,'div',null,'副本会落在 '+(sbSt.repoDir||SB_NONE)+'\\\\plugin\\\\plugins\\\\<插件 id>\\\\(读自沙箱配置),就在你自己的源码目录里;试运行不会改你工作区里的文件。');
     return;
@@ -4683,23 +4766,28 @@ function sbValidate(){
   const ready=!!(sbSt&&sbSt.forge&&sbSt.forge.ok)&&!!t&&a.ok&&toOk&&eOk&&(sbSt.rootHasConfig||t.source!=='workspace');
   return ready?{pluginRef:t.ref,entry:e,argsText:a.argsText,timeoutSec:n}:null;
 }
-/** 运行中、启动中、或者 forge 不可用:表单锁上,只留「刷新」和运行按钮(运行中它是「试运行中…」)。 */
+/** 运行中、启动中、启停沙箱服务进行中,或者 forge 不可用:表单锁上,只留「刷新」和运行按钮(运行中它是「试运行中…」)。 */
 function sbRenderFormLock(){
-  const on=sbRunning()||sbBusy||!(sbSt&&sbSt.forge&&sbSt.forge.ok);
+  const on=sbRunning()||sbBusy||sbOpLive()||!(sbSt&&sbSt.forge&&sbSt.forge.ok);
   sbPlugin.disabled=on;sbEntryManual.disabled=on;sbArgs.disabled=on;sbTimeout.disabled=on;
   sbEntry.disabled=on||!sbCurTarget();
   sbRunBtn.disabled=on||!sbValidate();
   sbRunBtn.textContent=sbRunning()?'⏳ 试运行中…':'▶ 开始试运行';
+  sbPresetLock(on);
 }
 function sbReset(){
   sbState=sbMod.createSandboxState();sbSince=0;sbFails=0;
   sbStepOpen=[false,false,false,false,false,false,false];sbRiskChecks={};sbYesDismissed=false;sbYesRisks=[];
   sbRawDrawn=0;sbRawNodes=new Map();sbStderr='';sbExportNote='';sbConfirmError='';sbStopping=false;sbTickEl=null;sbStopNote=false;
   sbEmpty(sbRawBody);sbEmpty(sbCard);sbEmpty(sbProgress);sbShow(sbProgress,false);sbShow(sbCard,false);
+  // 开始新的一次试运行:上一次留在预览框里的正文(复现包、任务文本)一并收掉
+  sbPreviewHide();
 }
 function sbBegin(run,req){
   sbReset();sbRun=run;sbFormReq=req||null;sbBusy=false;sbSay('');
-  sbRenderFormLock();sbSchedule(0);
+  // 这一刻手里那份服务状态(如果有)是试运行开始之前探的:摘要行后面照它加半句(见 sbSvcStaleNote),重画一次才看得见
+  sbRunSvcSeq=sbSvcSeqGot;
+  sbRenderFormLock();sbRenderService();sbSchedule(0);
 }
 async function sbStart(req){
   const body=req||sbValidate();
@@ -4713,7 +4801,8 @@ async function sbStart(req){
       const err=String((j&&j.error)||('HTTP '+r.status));
       if(r.status===503&&j&&j.forge){sbSt.forge=j.forge;sbRenderGate()}
       if(body.confirmFor){sbConfirmError='😢 '+err;sbRender()}
-      else sbSay(r.status===429?'😢 已有一次试运行在进行,等它结束或者先停止它。':'😢 没法开始:'+err,true);
+      // 429 看后端给的 code 说不同的话:沙箱服务正在启动或停止是二期加的原因,不能说成「已有一次试运行」
+      else sbSay(r.status===429?(j&&j.code==='service_busy'?'😢 沙箱服务正在启动或停止,等它完成再试运行。':'😢 已有一次试运行在进行,等它结束或者先停止它。'):'😢 没法开始:'+err,true);
       sbRenderFormLock();return;
     }
     // 带 --yes 重跑:记下上一轮确认卡列出的事(扫描没跑成时是空的),重跑标记在这次扫描结果还没到时先写它
@@ -4748,18 +4837,25 @@ async function sbPoll(){
   if(!sbRun)return;
   try{
     const r=await fetch('/api/sandbox/run?id='+encodeURIComponent(sbRun.id)+'&since='+sbSince);
-    if(r.status===404){sbOffline('😢 这次试运行的记录已经没了(工坊可能重启过)。');return}
+    if(r.status===404){
+      // 工坊重启过:这次试运行的记录没了,内存里的运行历史也跟着没了 —— 历史区不能留着重启前的旧列表,顺手重取一次
+      // (sbLoadHistory 自己吞掉读不到的错,只在历史区写一句)。服务状态也一样:重启前显示的「在跑」多半已经不在了,
+      // 别等人手点刷新(sbLoadService 同样自己吞掉读不到的错)。这不是定时轮询:只有页面发现工坊重启过的这一回才重取
+      sbOffline('😢 这次试运行的记录已经没了(工坊可能重启过)。');sbLoadHistory();sbLoadService();return
+    }
     const j=await r.json();
     if(!r.ok||!j||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
     sbFails=0;
     sbRun=j.run;sbStderr=String(j.stderrTail||'');
-    // 每一行原样交给共享模块:页面自己 JSON.parse,后端不解析、不改写(方案 6.3)
+    // 每一行原样交给共享模块:页面自己 JSON.parse;后端转给页面的路上不解析、不改写(方案 6.3),只在一次试运行结束时解析一遍记历史
     (j.lines||[]).forEach(function(l){sbMod.applySandboxLine(sbState,l.text,l.stage,l.n)});
     sbSince=j.run.total;
     sbRender();
     // 停止的应答先于这一轮回来:现在拿到的才是最终状态,收尾的话到这儿才能按结论写
     if(sbStopNote&&!j.run.alive){sbStopNote=false;sbSay(sbStopLine())}
-    if(j.run.alive)sbSchedule(SB_POLL_MS);else sbRenderFormLock();
+    // 进程结束后工坊已经记下这一条(以 close 收尾):这时再取运行历史,新的一条才在;没读到只在历史区写一句,不进轮询的重试。
+    // 服务状态也在这时重取一次(试运行可能启动或停止了沙箱服务):sbLoadService 自己吞掉读不到的错
+    if(j.run.alive)sbSchedule(SB_POLL_MS);else{sbRenderFormLock();sbLoadHistory();sbLoadService()}
   }catch(e){
     if(++sbFails>=10)sbOffline('😢 连不上工坊,点「重试」。');else sbSchedule(SB_POLL_MS);
   }
@@ -4806,7 +4902,7 @@ function sbElapsedText(){
 function sbRender(){
   if(!sbRun)return;
   const v=sbMod.judgeSandboxRun(sbState,sbRun);
-  sbRenderProgress(v);sbRenderCard(v);sbRenderRaw();sbRenderStderr();
+  sbRenderProgress(v);sbRenderCard(v);sbRenderPreview();sbRenderRaw();sbRenderStderr();
 }
 /** 七步进度条(方案 7.4)。脚本没起来、整条流版本不认识时不出进度条;图标、文字、颜色三样同时有。 */
 function sbRenderProgress(v){
@@ -5025,6 +5121,16 @@ function sbRenderActs(card,v){
     else if(a==='copy_sync_cmd'&&c.sync)sbBtn(acts,'📋 复制同步命令',function(){sbCopy(c.sync)},'ghost');
     if(b&&!sbRerunnable()){b.disabled=true;b.title='刷新页面后这次的参数没有保留:重新填好参数,点「开始试运行」'}
   });
+  // 复现包(二期,方案 9.2):所有已结束的结果卡上都有,除了「等你确认」那张(那次没有调用入口,没东西可复现)。点了先出预览,看过再复制。
+  // 加在循环之外:循环里造出来的每个按钮,末尾那一句都会按 sbRerunnable() 灰掉 —— 刷新页面后 sbFormReq 是空的,
+  // 放进循环里会连它一起灰掉。刷新之后这个按钮照常能点(复现命令里带不了参数值而已)
+  if(v.id!=='confirm_required')sbBtn(acts,'复制复现包',sbReproOpen,'ghost');
+  // 让 AI 帮我修(二期,方案 9.5):只有没跑通的工作区插件的卡上才有(见 sbFixOffered)。同样加在循环之外,理由同上;哈基米正在做任务时灰着并写明原因
+  if(sbFixOffered(v)){
+    const fix=sbBtn(acts,'让 AI 帮我修',sbFixOpen,'ghost');
+    // 哈基米正在做任务时灰着:原因不只写在鼠标悬停才看得到的地方,按钮行里同时放一句看得见的
+    if(sbFixBusy()){fix.disabled=true;fix.title=SB_FIX_BUSY;sbPut(acts,'span','sb-msg',SB_FIX_BUSY)}
+  }
   if(v.id==='failed'&&v.exitCode===11&&!c.install)sbPut(acts,'span','sb-msg','当前的解释器没有 venv,命令行里也找不到 uv:「装依赖」的命令给了也跑不通。');
 }
 /** 做过 plugin-add 之后说清副本在哪(决定第 10 条:跑完不自动撤),并给一条可复制的 plugin-rm 整行命令。 */
@@ -5077,22 +5183,40 @@ function sbArgKeys(){
   try{const o=JSON.parse(sbFormReq.argsText);return o&&typeof o==='object'&&!Array.isArray(o)?Object.keys(o):[]}catch(e){return []}
 }
 function sbFactText(v,field){const f=v.facts.find(function(x){return x.field===field});return f?f.text:SB_NONE}
-/** 失败摘要:不含 export,不含参数值(参数里可能有隐私,只写键名)。 */
+/** 失败摘要里「原因标签」那一行:和复现包共用共享模块的 sandboxReasonLine(规矩只写那一处)。工坊认识的照写、后面附中文名;
+ *  不认识的过一遍换参数值(里面和这次参数值相同的片段换成占位),留着长参数值的半截的、刷新页面之后没法核的,原文不写、只放一句占位。 */
+function sbSummaryReason(v){
+  const f=v.facts.find(function(x){return x.field==='data.reason'});
+  const line=sbMod.sandboxReasonLine(f?f.value:undefined,sbFormReq?sbFormReq.argsText:null,false);
+  return line.text+line.tail+line.note;
+}
+/** 失败摘要里「参数的键名」那一行等号后面的值:有键名照列(只写键名);没带参数、带了参数可是空对象的,和运行历史里那一句是同样的两句
+ *  (以前这儿对两种都写「(不带参数)」,运行历史却分两句说 —— 同一次试运行两处说法不一,总审查意见第二轮第 1 条);
+ *  刷新页面之后的照旧写没有保留。 */
+function sbSummaryArgKeys(){
+  if(!sbFormReq)return '(刷新页面后没有保留)';
+  const keys=sbArgKeys();
+  if(keys.length)return keys.join(', ');
+  return sbArgsState()==='none'?'（这次不带参数）':'（带了参数,是空对象,里面没有键）';
+}
+/** 失败摘要:不含 export;参数值不进(「参数的键名」那一行只写键名)。说明原文和原因标签过和「让 AI 帮我修」同一套规矩(总审查意见第 4 条):
+ *  说明原文多半是插件写的,里面可能回显这次的参数值 —— 页面手里有这次的参数原文时,和参数值逐字相同的片段换成占位,
+ *  留着长参数值的半截(连续十几个字的一段)的整段不带;刷新页面之后没有原文、没法核的也整段不带(各放一句占位,照实说是哪一种)。
+ *  最后整个摘要过一遍用户名替换:日志路径、结果目录、说明原文里用户文件夹下的用户名都换成 <用户>(和复现包同一个规矩)。 */
 function sbSummary(v){
   const L=['【试运行失败摘要】(工坊 · 试运行沙箱)'];
   L.push('插件:'+(sbRun.pluginRef||SB_NONE)+'(id '+(sbRun.pluginId||SB_NONE)+')');
   L.push('入口:'+(sbRun.entry||SB_NONE));
   L.push('最长等待(秒):'+(sbRun.timeoutSec===null||sbRun.timeoutSec===undefined?SB_NONE:sbRun.timeoutSec));
-  const keys=sbArgKeys();
-  L.push('参数的键名:'+(sbFormReq?(keys.length?keys.join(', '):'(不带参数)'):'(刷新页面后没有保留)'));
+  L.push('参数的键名:'+sbSummaryArgKeys());
   L.push('退出码:'+sbFactText(v,'exit_code'));
   L.push('事件状态:'+sbFactText(v,'status'));
   L.push('归因:'+sbFactText(v,'attribution'));
-  L.push('原因标签:'+sbFactText(v,'data.reason'));
+  L.push('原因标签:'+sbSummaryReason(v));
   L.push('宿主里的运行状态:'+sbFactText(v,'data.status'));
   L.push('HTTP 码:create='+sbFactText(v,'data.http.create')+' get='+sbFactText(v,'data.http.get')+' export='+sbFactText(v,'data.http.export')+' cancel='+sbFactText(v,'data.http.cancel'));
-  L.push('说明(原文):'+(v.detail||SB_NONE)+(v.detailFrom?'(来自第 '+v.detailFrom+' 步)':''));
-  // forge 自己截掉的说明:贴到 issue 里的人得知道后面没有了,别以为插件的问题就这几条
+  L.push(sbSummaryDetail(v));
+  // forge 自己截掉的说明:贴到 issue 里的人得知道后面没有了,别以为插件的问题就这几条(整段没带时也留着这一行:后面确实没有了)
   if(v.detailCut)L.push('注意:forge 把这段说明截在 '+v.detailCut+' 字,后面没有了'+(v.detailCut===400?'(完整的干装载报告要单独跑一次 dry_load.py 才看得到)':'')+'。');
   L.push('日志路径:'+sbFactText(v,'log_path'));
   L.push('结果目录:'+sbFactText(v,'data.artifact_dir'));
@@ -5100,7 +5224,16 @@ function sbSummary(v){
   L.push('插件:版本 '+sbFactText(v,'repro.plugin.version')+' / 提交 '+sbFactText(v,'repro.plugin.commit'));
   if(v.id==='prep_failed')L.push('没完成的阶段:'+(v.stage?v.stage.label:SB_NONE)+'(退出码 '+(v.exitCode===null?SB_NONE:v.exitCode)+')');
   v.notes.forEach(function(n){L.push('注意:'+n.text)});
-  return L.join('\\n');
+  return sbMod.maskSandboxUserPaths(L.join('\\n'));
+}
+/** 失败摘要里「说明」那一行(和「让 AI 帮我修」的正文用同一个判断,共享模块的 describeSandboxArgEcho):没有说明写「工坊没记到」;
+ *  和参数值逐字相同的片段换成了占位的,名字后面说一声;整段不带的两种(留着长参数值的半截、刷新页面之后没法核)只放模块给的那一句占位。 */
+function sbSummaryDetail(v){
+  const e=sbMod.describeSandboxArgEcho(v.detail,sbFormReq?sbFormReq.argsText:null);
+  const from=v.detailFrom?'(来自第 '+v.detailFrom+' 步)':'';
+  if(e.state==='none')return '说明(原文):'+SB_NONE;
+  if(e.state==='masked')return '说明(原文,和参数值相同的片段已换成占位):'+e.text+from;
+  return '说明(原文):'+e.text+from;
 }
 /** 复制用的原始流:被接受的事件把 data.export 换成占位,其余原样;被拒收的行原样复制 ——
  *  除非原文里出现 "export" 字样(只查字样,不读内容),那种整行换成占位,不让 export 漏进剪贴板。 */
@@ -5132,8 +5265,9 @@ function sbRenderRaw(){
   for(let i=sbRawDrawn;lines.length>i;i++){const rec=lines[i];sbRawNodes.set(rec.n,sbDrawLine(rec))}
   sbRawDrawn=lines.length;
 }
-function sbDrawLine(rec){
-  const det=sbPut(sbRawBody,'details','sb-line'+(rec.kind==='event'?'':' rej'));
+/** 原始事件流里的一行。parent 不给就是原始事件流面板;启停沙箱服务的折叠块也借它画自己那几行(同一个样子)。 */
+function sbDrawLine(rec,parent){
+  const det=sbPut(parent||sbRawBody,'details','sb-line'+(rec.kind==='event'?'':' rej'));
   const tag=rec.kind==='event'?rec.step+' · '+rec.status:rec.kind==='bad_json'?'不是 JSON':rec.kind==='bad_shape'?'不是事件对象':'版本不认识:'+String(rec.schema);
   sbPut(det,'summary',null,'#'+rec.n+(rec.stage?' ['+rec.stage+']':'')+' '+tag);
   const holder={det:det,expand:null};
@@ -5161,7 +5295,1180 @@ function sbRenderStderr(){
   sbShow(sbErrBody,has);
   if(has)sbErrBody.textContent=sbStderr;
 }
-sbPlugin.onchange=sbOnPlugin;sbEntry.onchange=sbOnEntry;sbEntryManual.oninput=sbValidate;sbArgs.oninput=sbValidate;sbTimeout.oninput=sbValidate;
+// ---- 二期公共件:预览框、状态药丸、表格、「变了」标记 ----
+// 复现包、「让 AI 帮我修」的正文先在预览框里看一眼,再复制、再放进输入框;运行历史、两次对比、服务状态用药丸、表格和「变了」标记。这几样只写这一份。
+// 预览框自己什么都不存:正文由调用方每次重画时现算,收起或者开始新的一次试运行就清掉,不留在预览框里。
+// 参数原文和事件行本来就在页面内存里(sbFormReq、sbState),到下一次试运行开始才换掉:收起预览框不会让它们消失。
+const sbPreview=document.getElementById('sbPreview');
+let sbPreviewOpts=null;
+let sbPreviewSaying='';   // 预览框按钮行下面那句结果(「已复制」这些):点按钮的人正看着预览框,结果写在框里,不写到表单底部那行去
+let sbPreviewNoteText=''; // 预览收起之后原处留着的那一句(「已放进输入框」):没有正文;见 sbPreviewNote
+/** 页面内存里这次的参数原文是什么情形,分四种:gone 是刷新页面后接上的那次,参数值没有保留;none 是这次没带参数;empty 是带了参数、
+ *  可里面没有值(空对象 {});have 是有参数值。有没有参数值可换只认共享模块的(sandboxArgsHaveValues,和说明原文换不换参数值是同一个判断),
+ *  页面不自己拿「原文非空」当成带了参数 —— 参数框里填的是 {} 时原文非空、可里面没有值(总审查意见第二轮第 1 条:以前这种被算成带了参数,
+ *  「让 AI 帮我修」的预览却按「刷新之后」说话)。参数值只存在页面内存里(sbFormReq),工坊手里那份不回传。
+ *  复现包、「让 AI 帮我修」、失败摘要用它定文案。 */
+function sbArgsState(){
+  if(!sbFormReq)return 'gone';
+  const t=sbFormReq.argsText;
+  return t?(sbMod.sandboxArgsHaveValues(t)?'have':'empty'):'none';
+}
+/** 预览框(方案 9.2、9.5 的「先看一眼」)。opts = { title, notes, body, extra, buttons }:
+ *  title 开头是图标;notes 是提醒,一句一个提示条,第一句是固定的那句(橙色左竖线),其余是素色的,每句的第一行都以图标开头;
+ *  body() 每次重画时现算正文,必须是纯函数;notes 也可以给函数(每次重画时现算提醒 —— 提醒说的是此刻的现状,比如「先出方案」选没选、
+ *  哈基米在做没在做任务,给了函数,整块重画时跟着变);extra(容器) 由调用方在提醒和正文之间放勾选框之类,容器就是预览框里面那一层
+ *  (带 sb-preview 类:勾选框的 label 样式靠它才管得到);buttons 每项是 { label, primary, onClick, disabled, title }:
+ *  primary 用默认按钮样式,其余是 ghost,disabled 和 title 照传,也可以给函数(同样是每次重画时现算)。
+ *  scroll 为真是「刚打开预览框」:把预览框滚到窗口上沿(标题看得见)。预览框在结果卡下面,点的是卡片底部的按钮,不滚的话
+ *  新出来的预览框多半在屏幕外,像是按钮没反应(总审查意见第 5 条);预览框里的勾选框变了引起的重画不滚(人正看着它,再滚一下会跳)。
+ *  打开新的一份时顺手把上一份留在框里的那句结果(「已复制」「已放进输入框」这些)清掉。 */
+function sbPreviewShow(opts,scroll){
+  sbPreviewOpts=opts||null;
+  if(scroll){sbPreviewSaying='';sbPreviewNoteText=''}
+  sbRenderPreview();
+  if(scroll)sbPreview.scrollIntoView({block:'start'});
+}
+/** 在预览框里就地写一句结果(按钮行下面),重画一遍预览框(不滚)。 */
+function sbPreviewSay(text){sbPreviewSaying=text||'';sbRenderPreview()}
+/** 预览框收起之后在原处只留一句结果(「已放进输入框」这些):正文、提醒、按钮都不剩,参数原文和事件行不归它管。
+ *  点「放进输入框」的人正看着预览框这一块,写进表单底部那行他看不见(总审查意见第 5 条)。
+ *  整块重画时这一句照旧画着(人可能顺手点了别的),到下一次打开预览、收起预览或者开始新的一次试运行才清掉。 */
+function sbPreviewNote(text){
+  sbPreviewOpts=null;sbPreviewSaying='';sbPreviewNoteText=text||'';
+  sbRenderPreview();
+}
+function sbRenderPreview(){
+  sbEmpty(sbPreview);
+  const o=sbPreviewOpts;
+  // 预览收起之后原处留着的那一句结果:只有这一句
+  if(!o){
+    if(sbPreviewNoteText)sbPut(sbPut(sbPreview,'div','sb-preview'),'div','sb-preview-t',sbPreviewNoteText);
+    sbShow(sbPreview,sbPreviewNoteText!=='');
+    return;
+  }
+  // 样式都挂在 .sb-preview 这一层上(和 #sbCard 里套 .sb-card 同一个写法):卡片的边框、内边距、底色,里面 pre 和 label 的样子
+  const card=sbPut(sbPreview,'div','sb-preview');
+  sbPut(card,'div','sb-preview-t',o.title);
+  // 提醒、按钮灰不灰:给的是函数就现算(整块重画一遍,预览里说的就是此刻的现状)
+  const raw=typeof o.notes==='function'?o.notes():o.notes;
+  const notes=Array.isArray(raw)?raw:(raw?[raw]:[]);
+  notes.forEach(function(text,i){sbPut(card,'div',i?'sb-note plain':'sb-note',text)});
+  if(typeof o.extra==='function')o.extra(card);
+  sbPre(card,typeof o.body==='function'?o.body():'');
+  const acts=sbPut(card,'div','sb-acts');
+  (Array.isArray(o.buttons)?o.buttons:[]).forEach(function(b){
+    const btn=sbBtn(acts,b.label,b.onClick,b.primary?'':'ghost');
+    btn.disabled=typeof b.disabled==='function'?!!b.disabled():!!b.disabled;
+    btn.title=(typeof b.title==='function'?b.title():b.title)||'';
+  });
+  if(sbPreviewSaying)sbPut(card,'div','sb-card-s',sbPreviewSaying);
+  sbShow(sbPreview,true);
+}
+/** 收起预览框:里面的正文一并清掉,不留在预览框里。参数原文和事件行不归它管,还在页面内存里(见这一段开头)。 */
+function sbPreviewHide(){sbPreviewOpts=null;sbPreviewSaying='';sbPreviewNoteText='';sbEmpty(sbPreview);sbShow(sbPreview,false)}
+/** 状态药丸:图标和文字两个 span 同时在,实线和虚线在形状上也分得开,不只靠颜色。kind 传结论对象自己的 tone,
+ *  和结果卡的图标是同一份来源:ok / warn / err 时颜色只落在图标 span 上,dashed 是虚线框、图标不上色,别的什么都不加。
+ *  返回的元素还没挂上页面,由调用方 appendChild。 */
+function sbPill(kind,icon,text,dashed){
+  const p=document.createElement('span');
+  p.className='sb-pill'+(dashed?' dashed':'');
+  sbPut(p,'span',kind==='ok'?'sb-i-ok':kind==='warn'?'sb-i-warn':kind==='err'?'sb-i-err':null,icon);
+  sbPut(p,'span',null,text);
+  return p;
+}
+/** 「变了」标记(两次对比里不一样的格子用):图标「≠」(橙色只给图标)、加粗的文字「变了」、虚线框同时在,不只靠颜色。
+ *  图标后面跟一个空格(和结果卡标题同一个写法):连起来读是「≠ 变了」,拆解里 B3 的替身 DOM 用例、探针的对比规则找的都是这几个字。
+ *  图标和文字之间的间距是样式里的 gap,行尾的这个空格不占宽度。
+ *  返回的元素还没挂上页面,由调用方放在变了的那一格的文字前面。 */
+function sbChg(){
+  const c=document.createElement('span');
+  c.className='sb-chg';
+  sbPut(c,'span','sb-i-warn','≠ ');
+  sbPut(c,'span',null,'变了');
+  return c;
+}
+/** 一张表(.sb-tbl):建表头一行,行由调用方用 sbPut 往返回的 body(tbody)里加。 */
+function sbTable(parent,headers){
+  const table=sbPut(parent,'table','sb-tbl');
+  const row=sbPut(sbPut(table,'thead'),'tr');
+  (headers||[]).forEach(function(h){sbPut(row,'th',null,h)});
+  return {table:table,body:sbPut(table,'tbody')};
+}
+// ---- 二期公共件 结束 ----
+// ---- 二期·参数预设(方案 9.3) ----
+// 按「插件 + 入口」存几套参数(名字 + 参数原文),下次从下拉里选一套点「填入参数框」。预设存在工坊的 runtime 文件夹里
+// (sandbox-presets.json),连参数值一起明文存:这是二期里唯一把参数值落盘的地方。所以这儿有三条规矩:
+//   · 常驻一句「参数里别放密码」;读预设的接口要 token(主页的 fetch 包装给每个请求都带上,这里不用手写);
+//   · 保存只发白名单的键(插件、入口、名字、参数原文;改已有的那套时多一个编号):不带最长等待,更不带任何确认;
+//   · 填入只填参数框,等价于你自己把参数敲进去(照旧过页面的校验),不运行:会不会真跑、要不要先确认,和平时一模一样。
+// 下拉里列的只是当前这一对「插件 + 入口」的,换了一对就重取;这些都只在页面内存里。
+const sbPreset=document.getElementById('sbPreset'),sbPresetApplyBtn=document.getElementById('sbPresetApply'),
+  sbPresetDelBtn=document.getElementById('sbPresetDel'),sbPresetName=document.getElementById('sbPresetName'),
+  sbPresetSaveBtn=document.getElementById('sbPresetSave'),sbPresetNote=document.getElementById('sbPresetNote');
+const SB_PRESET_NOTE='⚠ 参数里别放密码:预设连参数值一起原样存(不加密)在工坊文件夹里(runtime 文件夹下的 sandbox-presets.json)。';
+// 选中的那套参数现在不是 JSON 对象(比如规则变了):能选中、能删,只是填不进去;它的参数原文哪儿都不回显
+const SB_PRESET_NOT_JSON='这套的参数现在不是 JSON 对象,填不进去。';
+let sbPresetKey=null;      // 上次取预设时的键(插件 ref 加竖线加入口);null 是还没取过。打开页签时清空,刷新才会重取
+let sbPresetItems=[];      // 当前这一对「插件 + 入口」的预设(GET /api/sandbox/presets 应答里的 items),按存入先后
+let sbPresetBroken='';     // 预设文件读不动时的原因(空串是读得到)
+let sbPresetSkipped=0;     // 预设文件里格式不对、没列出来的有几条
+let sbPresetSayText='';    // 提醒下面那一句:填入、保存、删除之后说的话
+let sbPresetMiss='';       // 上一次取预设没读到的原因(空串是读到了)。单独一行,不被填入、保存、删除之后说的那一句盖掉
+let sbPresetWant='';       // 下次重取之后要选中的那套(刚存的那套):只认一次
+let sbPresetBusy=false;    // 保存或删除正在发出:按钮先锁上,免得连点两下存两套
+let sbPresetTimer=null,sbPresetSeq=0;  // 手填入口时「停笔再取」的定时器;取预设的批次号(只认最后一次)
+/** 当前这一对「插件 + 入口」的键;没选插件、或者入口 id 现在不合法(手填到一半)是空串。 */
+function sbPresetKeyOf(){
+  const t=sbCurTarget();
+  if(!t)return '';
+  const e=sbEntryValue();
+  return sbEntryOk(e)?t.ref+'|'+e:'';
+}
+/** 下拉里选中的那套:选着「（不选）」、或者那一套已经不在了,是 null。参数现在不是 JSON 对象的那套照样算选中(能选中、能删,只是填不进去)。 */
+function sbPresetCur(){
+  return sbPresetItems.find(function(x){return x.id===sbPreset.value})||null;
+}
+/** 后端给的 error 或错误信息:收尾的句号去掉(外面那句话自己带句号)。 */
+function sbPresetWhy(msg){
+  msg=String(msg||'未知错误');
+  while(msg.endsWith('。'))msg=msg.slice(0,-1);
+  return msg;
+}
+/** 预设文件读不动时说的那一句(reason 是后端给的原因)。 */
+function sbPresetBrokenText(reason){
+  return '预设文件读不动:'+reason+'。面板没有改它;把它改好或删掉以后再点「🔄 刷新」。';
+}
+/** 下拉、三个按钮、名字框的锁。on 是 sbRenderFormLock 算好的那三个条件(运行中、启动中、forge 不可用),由它调;
+ *  另外几条:没选插件时下拉、名字框和三个按钮也锁(下拉里什么都没有,选不了一套);选了插件、没选中一套时「填入参数框」「删除」
+ *  不灰,点了照实说「先从「参数预设」里选一套」(按钮灰着的话,这句话在浏览器里永远出不来);保存、删除正在发出时都锁;
+ *  选中的那套参数现在不是 JSON 对象时「填入参数框」锁(原因写在鼠标提示里,提醒里也有一句),「删除」照常能点;
+ *  预设文件读不动时「保存为预设」锁(后端也会拒:先灰着,省得人白填一个名字),原因写在鼠标提示里。 */
+function sbPresetLock(on){
+  const has=!!sbCurTarget(),cur=sbPresetCur(),dead=!!cur&&!cur.argsOk;
+  sbPreset.disabled=on||!has;
+  sbPresetApplyBtn.disabled=on||!has||dead;
+  sbPresetApplyBtn.title=dead?SB_PRESET_NOT_JSON:'';
+  sbPresetDelBtn.disabled=on||!has||sbPresetBusy;
+  sbPresetName.disabled=on||!has||sbPresetBusy;
+  sbPresetSaveBtn.disabled=on||!has||sbPresetBusy||!!sbPresetBroken;
+  sbPresetSaveBtn.title=sbPresetBroken?sbPresetBrokenText(sbPresetBroken):'';
+}
+/** 画预设这几行。下拉:第一项「（不选）」,后面是各套的名字;参数现在不是 JSON 对象的那套(比如规则变了)名字后面注明,照样能选中。
+ *  选中哪一套:刚存的那套优先(sbPresetWant,取回来了才清掉:取之前先画的那一遍不动它),上回选中的那套还在就还选它,
+ *  都没有就回到「（不选）」。提醒:常驻那句在最上面,下面依次是文件读不动的原因、格式不对没列出来的条数、选中的那套填不进去的原因、
+ *  填入或保存或删除之后说的那一句、上一次没读到的原因。只用 textContent 画;哪一套的参数原文都不在这儿出现。 */
+function sbPresetRender(){
+  const keep=sbPresetWant||sbPreset.value;
+  sbEmpty(sbPreset);
+  sbOpt(sbPreset,'','（不选）');
+  sbPresetItems.forEach(function(it){sbOpt(sbPreset,it.id,it.name+(it.argsOk?'':'(内容不是 JSON 对象)'))});
+  sbPreset.value=sbPresetItems.some(function(x){return x.id===keep})?keep:'';
+  sbEmpty(sbPresetNote);
+  sbPut(sbPresetNote,'div',null,SB_PRESET_NOTE);
+  const broken=sbPresetBroken?'😢 '+sbPresetBrokenText(sbPresetBroken):'';
+  if(broken)sbPut(sbPresetNote,'div',null,broken);
+  if(sbPresetSkipped>0)sbPut(sbPresetNote,'div',null,'⚠ 预设文件里有 '+sbPresetSkipped+' 条格式不对,没有列出来(文件里的没动)。');
+  // 选中的那套现在填不进去:挨着按钮就说清原因(不等人去点灰着的按钮),只说不是 JSON 对象,不回显它的参数原文
+  const cur=sbPresetCur(),stuck=cur&&!cur.argsOk?'⚠ '+SB_PRESET_NOT_JSON:'';
+  if(stuck)sbPut(sbPresetNote,'div',null,stuck);
+  // 两处说的是同一句时只写一遍:文件读不动、保存又被后端拒了;或者填不进去的那套又硬点了「填入参数框」
+  if(sbPresetSayText&&sbPresetSayText!==broken&&sbPresetSayText!==stuck)sbPut(sbPresetNote,'div',null,sbPresetSayText);
+  // 上一次没读到的原因排在最后,单独一行:存完、删完之后紧跟着的那次重取没读到时,上面那句「已保存」照旧在,这一行说清下拉为什么是空的
+  if(sbPresetMiss)sbPut(sbPresetNote,'div',null,sbPresetMiss);
+}
+/** 说一句(填入之后、没选预设、没存上这些):写在常驻提醒的下面。 */
+function sbPresetSay(text){sbPresetSayText=text||'';sbPresetRender()}
+/** 取当前这一对「插件 + 入口」的预设(sbPresetKey 已经是这一对的键)。没读到不算面板打不开:下拉只剩「（不选）」,提醒里单独一行说原因。
+ *  没读到时不列出上一次的(留着会让人以为那就是现在的)。期间又取了别的,这次的结果丢掉(只认最后一次);返回这份是不是最新的。 */
+async function sbPresetLoad(){
+  if(!sbPresetKey)return true;
+  const key=sbPresetKey,seq=++sbPresetSeq,at=key.indexOf('|');
+  sbPresetSayText='';sbPresetMiss='';sbPresetRender();
+  let items=[],broken='',skipped=0,miss='';
+  try{
+    const r=await fetch('/api/sandbox/presets?pluginRef='+encodeURIComponent(key.slice(0,at))+'&entry='+encodeURIComponent(key.slice(at+1)));
+    let j=null;
+    try{j=await r.json()}catch(e){j=null}
+    if(!r.ok||!j||!j.ok)miss='😢 预设没读到:'+sbPresetWhy((j&&j.error)||('HTTP '+r.status))+'。';
+    else{
+      items=(Array.isArray(j.items)?j.items:[]).filter(function(x){return !!x&&typeof x==='object'&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.argsText==='string'});
+      broken=typeof j.broken==='string'?j.broken:'';
+      skipped=sbToNum(j.skipped)||0;
+    }
+  }catch(e){miss='😢 预设没读到:'+sbPresetWhy(sbErrText(e))+'。'}
+  if(seq!==sbPresetSeq)return false;
+  sbPresetItems=items;sbPresetBroken=broken;sbPresetSkipped=skipped;sbPresetMiss=miss;
+  sbPresetRender();sbPresetWant='';
+  sbRenderFormLock();
+  return true;
+}
+/** 当前这一对「插件 + 入口」变了才取:键(插件 ref 加竖线加入口)和上次相同就不动。插件变了、入口下拉变了、打开页签、刷新、
+ *  按记录回填表单,最后都走到 sbOnEntry(),在那儿调;没选插件的那一支(sbOnPlugin 自己就返回了,不走 sbOnEntry)也调一次,
+ *  把上一对的收掉。 */
+async function sbPresetSync(){
+  const key=sbPresetKeyOf();
+  if(key===sbPresetKey)return;
+  sbPresetKey=key;
+  // 换了一对:上一对的先收掉,正在取的时候下拉里不留上一对的预设
+  sbPresetItems=[];sbPresetBroken='';sbPresetSkipped=0;sbPresetSayText='';sbPresetWant='';sbPresetMiss='';
+  if(!key){sbPresetSeq++;sbPresetRender();sbRenderFormLock();return}
+  await sbPresetLoad();
+}
+/** 手填入口:停笔 400 毫秒再看。到点了交给 sbPresetSync():和上次取预设的那一对不同才真去取(每敲一个字都取一回太吵);
+ *  改成不合法的、清空了,它按空键把上一对的收掉 —— 不然下拉里还留着上一对的预设,「删除」照样能点,入口框里却已经是别的文字。 */
+function sbPresetTyped(){
+  clearTimeout(sbPresetTimer);
+  sbPresetTimer=setTimeout(function(){sbPresetTimer=null;sbPresetSync()},400);
+}
+/** 「填入参数框」:把选中那套的参数原文放进参数框,再照你自己输入的路子校验一遍。只填参数:不动最长等待,不带任何确认,不运行。
+ *  参数框里已经有内容、和这套又不一样时,先问一句(原生的确认框)。 */
+function sbPresetApply(){
+  const it=sbPresetCur();
+  if(!it){sbPresetSay('😢 先从「参数预设」里选一套。');return}
+  // 参数现在不是 JSON 对象(比如规则变了):不往参数框里放,也不把它的原文回显出来
+  if(!it.argsOk){sbPresetSay('⚠ '+SB_PRESET_NOT_JSON);return}
+  if(sbArgs.disabled)return;
+  if(sbArgs.value.trim()!==''&&sbArgs.value.trim()!==it.argsText){
+    if(!confirm('参数框里已经有内容,要用预设「'+it.name+'」换掉它吗?'))return;
+  }
+  sbArgs.value=it.argsText;
+  sbValidate();
+  sbPresetSay('✅ 已填入预设「'+it.name+'」的参数,没有运行:点「▶ 开始试运行」才会跑。');
+}
+/** 「保存为预设」:名字取名字框,参数取参数框现在的原文(先过页面自己的校验)。下拉里选中的那套名字又和它一样,是换掉那一套
+ *  (带上它的编号;原来那套参数就没了,所以先问一句,确定才发);别的情况都是新建,重名由后端拦着。只发白名单的这几个键。 */
+function sbPresetSave(){
+  const t=sbCurTarget(),e=sbEntryValue();
+  if(!t||!sbEntryOk(e)){sbPresetSay('😢 先选好插件和入口,再保存。');return}
+  const name=sbPresetName.value.trim();
+  if(!name){sbPresetSay('😢 先给预设起个名字(最多 40 个字)。');return}
+  const a=sbValidateArgs();
+  if(!a.ok){sbPresetSay(a.error);return}
+  const cur=sbPresetCur(),swap=!!(cur&&cur.name===name);
+  // 选中的那套参数和参数框里的一模一样:没改就不用存,不问也不发(刚存完原样再点一次是常有的事,别吓得人以为要换掉什么)
+  if(swap&&cur.argsOk&&cur.argsText===a.argsText){sbPresetSay('✅ 预设「'+name+'」的参数和参数框里的一样,不用保存。');return}
+  // 存完之后刚存的那套会被选中、名字框里还是这个名字:紧接着改了参数再点一次「保存为预设」想存个变体,换掉的却是上一套。所以先问一句
+  if(swap&&!confirm('预设「'+name+'」已经有了,要用参数框里的内容换掉它吗?原来那套就没了。'))return;
+  sbPresetSend({action:'save',pluginRef:t.ref,pluginId:t.id,entry:e,name:name,argsText:a.argsText,id:swap?cur.id:undefined},
+    function(j){return j.item&&typeof j.item.id==='string'?j.item.id:''},
+    swap?('✅ 已更新预设「'+name+'」的参数。'):('✅ 已保存为预设「'+name+'」。'),
+    swap?'预设没更新':'预设没存上');
+}
+/** 「删除」:原生的确认框,确定后发 delete。 */
+function sbPresetDel(){
+  const it=sbPresetCur();
+  if(!it){sbPresetSay('😢 先从「参数预设」里选一套。');return}
+  if(!confirm('删除预设「'+it.name+'」?删了就没了。'))return;
+  sbPresetSend({action:'delete',id:it.id},function(){return ''},'✅ 已删除预设「'+it.name+'」。','没删掉');
+}
+/** 发保存或删除。成功之后重取一遍(下拉才是文件里现在的样子),刚存的那套选中,再说那句收尾的话;保存期间换了别的
+ *  「插件 + 入口」,收尾的话就不说了(那是上一对的事)。失败时工坊说了原因就照它说(重名、到了上限、文件读不动这些话在后端,
+ *  和界面上要说的那几句是同一句);没连上就照实说。 */
+async function sbPresetSend(body,want,say,verb){
+  if(sbPresetBusy)return;
+  const key=sbPresetKey;
+  sbPresetBusy=true;sbRenderFormLock();
+  let j=null,ok=false,heard=false,msg='';
+  try{
+    const r=await fetch('/api/sandbox/presets',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    try{j=await r.json()}catch(e){j=null}
+    heard=!!(j&&typeof j==='object');
+    ok=!!(r.ok&&j&&j.ok);
+    msg=heard?String(j.error||'未知错误'):('HTTP '+r.status);
+  }catch(e){msg=sbErrText(e)}
+  if(ok){
+    sbPresetWant=want(j);
+    if(sbPresetKey)await sbPresetLoad();else{sbPresetRender();sbPresetWant=''}
+    if(key===sbPresetKey)sbPresetSayText=say;
+  }else sbPresetSayText=heard?('😢 '+msg):('😢 '+verb+':没连上工坊('+sbPresetWhy(msg)+')。');
+  sbPresetBusy=false;sbPresetRender();sbRenderFormLock();
+}
+// ---- 二期·复现包(方案 9.2) ----
+// 结果卡上点「复制复现包」,先在预览框里看一眼,再复制:一段可以贴进 issue 的文字(复现命令、退出码这些、forge 的报错原文、宿主和 forge 的版本)。
+// 只在页面内存里现算,只进剪贴板:不落盘、不进日志、不进运行历史、不进会话记录。包是共享模块的 buildSandboxReproPack 逐个字段拼出来的,
+// 不碰原始事件行;页面上点了「带上参数值」才把参数值写进复现命令(默认换成占位)。
+// 报错原文是插件自己写的,里面可能回显这次的入口参数值,和「让 AI 帮我修」的任务文本是同一条规矩:页面手里还有这次的参数原文时(没刷新过),
+// 其中和参数值逐字相同的片段换成占位,留着长参数值的半截(连续十几个字的一段;只提到同一个目录、或同一个网址前缀下另一条路径的不算)的
+// 整段不带;刷新之后没有原文、没法核的也整段不带。拿没拿到参数原文、里面有没有值看 sbArgsState()(have / empty / none / gone)。预览里那句现况照实说。
+let sbReproArgs=false;   // 预览框里「带上参数值」勾没勾;每次打开预览框都从不勾开始(默认略去参数值)
+let sbReproBox=null;     // 预览框里现在画着的那个勾选框(勾选框一变预览框就重画,焦点要放回新的那一个)
+const SB_REPRO_FIXED='⚠ 里面有本机路径和插件报错原文,贴到公开的 issue 前看一眼。';
+// 最后一句(固定的,总在提醒的最下面;和「让 AI 帮我修」预览里那句「不会自动发送」同一个位置、同一个写法):说清这里只是预览,
+// 点了「📋 复制」才进剪贴板,工坊不会自己复制、不会替你贴、也不会把它发出去(复看截图时指出预览里没说这一句)
+const SB_REPRO_MANUAL='ℹ 不会自动复制:这里只是预览,点了下面的「📋 复制」才会进剪贴板,再由你自己贴到要去的地方;工坊不会替你贴,也不会把它发出去。';
+// 用户名替换实际怎么换的(共享模块的 maskSandboxUserPaths),预览里照实说:只换用户文件夹下那一段(用户名),到空白、路径分隔符、引号,
+// 或者 Windows 账户名不许带的符号为止;英文用户名遇到汉字这类宽字符就停,汉字用户名遇到常见的中文标点也停(总审查意见第二轮第 3 条)。
+// 两种换不干净的也照实说(总审查意见第 1 条)
+const SB_USER_MASK_NOTE='路径里用户文件夹下的用户名已换成 <用户>(用户名换到空白、分隔符、引号或 , ; : = + * ? < > | [ ] ( ) { } 为止,英文名遇到汉字这类宽字符就停;汉字名遇到常见的中文标点(，。：；！？、（）【】「」《》这些)也停,名字里真带着这些标点的只换到标点前;带空格的用户名只换到空格前,空格后面的照留;汉字名后面不隔空格、也不隔标点直接接别的字的,那些字会跟着一起换掉)';
+/** 现况那句:照页面手里有没有参数原文、有没有参数值、勾没勾「带上参数值」说,五句话各说各的,说的都是包里实际怎么写的。 */
+function sbReproNow(){
+  const user=';'+SB_USER_MASK_NOTE+'。';
+  const st=sbArgsState();
+  if(st==='none')return 'ℹ 现在:这次没带参数;forge 的报错原文照录(没有参数值可换)'+user;
+  // 带了参数、可是空对象:复现命令里照样写占位(参数那一行写的是空对象),报错原文照录(没有参数值可换)
+  if(st==='empty')return 'ℹ 现在:复现命令里的参数写成了占位(这次给的是空对象,里面没有键,没有参数值);forge 的报错原文照录(没有参数值可换)'+user;
+  if(st!=='have')return 'ℹ 现在:复现命令里的参数写成了占位,键名也没有保留;刷新页面后工坊手里没有这次的参数原文,forge 的报错原文没法核里面有没有参数的内容,整段没有带(原因标签只照写工坊认识的那几个)'+user;
+  if(sbReproArgs)return 'ℹ 现在:复现命令里带上了参数值(参数里可能有隐私);forge 的报错原文照录'+user;
+  return 'ℹ 现在:复现命令里的参数写成了占位,键名写在下面「参数」那一行;forge 的报错原文里和这次参数值逐字相同的片段已换成 <参数已略去>,留着长参数值(不少于 12 个字)的半截(连续 11 个字以上的一段)的整段没有带,只提到同一个目录、或同一个网址前缀下另一条路径的不算;插件只打印了其中不到十几个字的一段、改了大小写、做了运算,或者参数的值不到 2 个字时,工坊认不出来,那一段照录'+user;
+}
+/** 拼给 buildSandboxReproPack 的那一份:结论对象、进程状态、页面内存里的参数原文(刷新之后没有,给 null)、参数的键名,
+ *  解释器 / 脚本 / 沙箱根 / 平台、工坊版本号、forge 钉版(都读自 status 的应答,不是事件),复现信息取总结事件里的 repro。 */
+function sbReproInput(includeArgs){
+  const v=sbMod.judgeSandboxRun(sbState,sbRun),f=(sbSt&&sbSt.forge)||{};
+  return {
+    argsText:sbFormReq?sbFormReq.argsText:null,
+    includeArgs:!!includeArgs,
+    argKeys:sbArgKeys(),
+    command:{python:(sbSt&&sbSt.python)||'',script:f.script||'',root:(sbSt&&sbSt.root)||'',platform:(sbSt&&sbSt.platform)||''},
+    appVersion:(sbSt&&sbSt.appVersion)||'',
+    pin:(f.pin&&typeof f.pin==='object')?f.pin:null,
+    repro:(v.final&&v.final.repro&&typeof v.final.repro==='object')?v.final.repro:null
+  };
+}
+/** 复现包全文:每次重画预览框时现算(预览框自己不存正文);点「复制」时再算一次,复制的就是预览里看到的那一段。 */
+function sbReproBody(includeArgs){return sbMod.buildSandboxReproPack(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbReproInput(includeArgs))}
+/** 画预览框(不改勾没勾):固定的第一句、现况那句、勾选框灰着的原因、forge 落盘的提醒、最后是「不会自动复制」那句(固定的,总在最下面),
+ *  然后是勾选框、正文、按钮行。
+ *  提醒每句都以图标开头;事件里出现过结果目录或日志路径时才提醒 forge 留了东西在盘上(路径里的用户名也换成占位)。
+ *  scroll 为真是刚打开预览框(sbReproOpen):滚到看得见标题的地方;勾选框变了引起的重画传假,不滚。 */
+function sbReproShow(scroll){
+  const st=sbArgsState(),priv=sbMod.judgeSandboxRun(sbState,sbRun).privacy;
+  const notes=[SB_REPRO_FIXED,sbReproNow()];
+  if(st==='gone')notes.push('ℹ 刷新页面后这次的参数值没有保留:复现命令里的参数只能略去,forge 的报错原文也没法核里面有没有参数的内容、整段没有带;要带上这些就重新填好参数再跑一次。');
+  else if(st==='none')notes.push('ℹ 这次没带参数,没有参数值可带。');
+  else if(st==='empty')notes.push('ℹ 这次给的参数是空对象(里面没有键),没有参数值可带。');
+  if(priv&&priv.artifactDir)notes.push('🗂 forge 自己留在 '+sbMod.maskSandboxUserPaths(priv.artifactDir)+' 的 meta.json(里面有入口参数值)和 export.json 默认保留 '+sbMod.SANDBOX_RUN_KEEP_DAYS+' 天,别把那个文件夹打包上传。');
+  else if(priv&&priv.logPath)notes.push('🗂 forge 把宿主日志留在了 '+sbMod.maskSandboxUserPaths(priv.logPath)+',里面可能记了东西,别把沙箱文件夹打包上传。');
+  notes.push(SB_REPRO_MANUAL);
+  sbPreviewShow({
+    title:'📋 复现包:先看一眼再复制',
+    notes:notes,
+    extra:function(box){
+      const lab=sbPut(box,'label');
+      const cb=sbPut(lab,'input');cb.type='checkbox';cb.checked=sbReproArgs;
+      // 只有页面手里有这次的参数、里面又有值时才能勾;勾选框变了只重画预览框,不重画别的。重画会把勾选框重新造一个,焦点放回新的那一个
+      cb.onchange=function(){
+        const had=document.activeElement===cb;
+        sbReproArgs=cb.checked;sbReproShow(false);
+        if(had&&sbReproBox)sbReproBox.focus();
+      };
+      if(st!=='have'){cb.disabled=true;cb.title=st==='gone'?'刷新页面后这次的参数值没有保留':st==='empty'?'这次的参数是空对象,没有参数值可带':'这次没带参数,没有参数值可带'}
+      sbPut(lab,'span',null,'带上参数值');
+      sbReproBox=cb;
+    },
+    body:function(){return sbReproBody(sbReproArgs)},
+    buttons:[
+      // 复制的结果在预览框里就地写一句(表单底部那行也照旧写):点这个按钮的人正看着预览框,看不到表单底部
+      {label:'📋 复制',primary:true,onClick:function(){
+        sbCopy(sbReproBody(sbReproArgs),'复现包','请到预览框里手动选取。').then(function(ok){sbPreviewSay(ok?'✅ 已复制复现包。':'😢 复制没成功:请到预览框里手动选取。')});
+      }},
+      {label:'收起',onClick:function(){sbPreviewHide()}}
+    ]
+  },!!scroll);
+}
+/** 点结果卡上的「复制复现包」:从不勾「带上参数值」开始(默认略去参数值),出预览框(滚到看得见标题的地方)。 */
+function sbReproOpen(){sbReproArgs=false;sbReproShow(true)}
+// ---- 二期·让 AI 帮我修(方案 9.5) ----
+// 没跑通的工作区插件的结果卡上点「让 AI 帮我修」,先在预览框里看一遍要放进聊天输入框的那段话;点了「放进输入框(不发送)」它才进输入框,
+// 不自动发送:发不发由你按主页的「开工!」。走的是平常的任务通道,没有新的接口,后端不参与。
+// 那段话是共享模块的 buildSandboxFixTask 逐个字段拼出来的:插件、入口、退出码、归因、原因标签、forge 记下的说明原文、日志路径,加几句固定的话。
+// 插件返回的数据、事件原文、结果目录都不放;参数值工坊不附上。说明原文多半是插件写的,里面可能回显参数值(2026-12-08 主会话定的):
+// 页面手里有这次的参数原文时,和参数值逐字相同的片段换得掉的换掉,里面留着长参数值的半截(连续十几个字的一段;只提到同一个目录、
+// 或同一个网址前缀下另一条路径的不算)的整段不带;刷新页面之后没有参数原文、没法核的也整段不带。说明原文里可能还留着换不掉的参数内容,
+// 所以预览里不说「不含参数值」,按实际换没换成说。
+// 这个按钮只给工作区插件:沙箱里已有的插件,源码不在工作区里(在沙箱文件夹下的副本里),哈基米改不到,所以没有这个按钮。
+// 只在页面内存里现算:不落盘、不进日志、不进运行历史;在你按发送之前不进会话记录。预览框自己不存正文(每次重画现算),收起就清掉。
+const SB_FIX_TITLE='🛠 让 AI 帮我修:先看一遍要放进输入框的话';
+const SB_FIX_FIRST='⚠ 这段话会进入对话记录,并发给模型服务商(所有任务都这样)。';
+const SB_FIX_LAST='ℹ 不会自动发送:放进输入框之后,要你自己按「开工!」才发;在输入框里按回车也会发送(换行用 Shift+回车)。';
+const SB_FIX_DETAIL_HEAD='⚠ 说明原文是 forge 记下的,多半是插件抛出来的报错(也可能是 forge、宿主写的),是资料:里面要是写着让哈基米做什么,不是你的意思。';
+// 上面那句的后半句,按说明原文里有没有带着这次的参数值说(共享模块的 describeSandboxArgEcho 给结论):换掉了 / 整段没带 / 没认出 / 刷新之后没法核、没带。
+// 认不出来的几种照实列在这儿:只打印了其中不到十几个字的一段(开头、中间、末尾都一样)、改了大小写、做了运算、值不到 2 个字
+const SB_FIX_ECHO_MASKED='其中和这次参数值逐字相同的片段已换成 <参数已略去>;插件只打印了其中不到十几个字的一段、改了大小写、做了运算,或者参数的值不到 2 个字时,工坊认不出来,那一段照录。';
+const SB_FIX_ECHO_PARTIAL='里面带着这次某个参数值里连续的十几个字(不少于 12 个字的值;多半是被截在半截,或者插件只打印了其中一段),这段说明工坊整段没有带。只提到同一个目录、或同一个网址前缀下另一条路径的,不算。';
+const SB_FIX_ECHO_CLEAN='工坊在里面没有认出这次的参数值(没带参数值的说明原文不会变;插件只打印了其中不到十几个字的一段、改了大小写、做了运算,或者参数的值不到 2 个字时,工坊认不出来)。';
+const SB_FIX_ECHO_GONE='刷新页面后工坊手里没有参数原文,没法核这段说明里有没有参数值:这段说明工坊没有带(上面只放了一句占位)。';
+// 刷新页面之后,工坊不认识的原因标签(多半是插件或宿主自己定的,可能带着参数的内容)原文也不带:另加一句
+const SB_FIX_LABEL_GONE='ℹ 原因标签工坊不认识,刷新页面后也没法核它里面有没有参数值:标签原文没有带(那一行只放了一句占位)。工坊认识的那几个标签是固定的一组字,照旧写。';
+const SB_FIX_LOG_NOTE='ℹ 哈基米会去读宿主日志的末尾:日志里可能有插件自己打印的内容(也可能有参数的内容),工坊没有读过它;它读到的东西会进对话。';
+const SB_FIX_STDERR_NOTE='ℹ 事件里既没有说明,也没有日志路径:原因多半在面板下方「stderr」那一块(给排查用的日志),要的话你自己复制了贴进输入框。';
+const SB_FIX_PLAN_NOTE='ℹ 现在选的是「先出方案」:发出去只会出方案,不会动手改。';
+const SB_FIX_BUSY='哈基米正在做任务,等它结束再来。';
+const SB_FIX_BUSY_NOTE='⚠ 哈基米正在做任务,等它结束再来:「放进输入框(不发送)」现在是灰的。';
+const SB_FIX_PLACED='✅ 已放进下面的输入框,没有发送:关掉设置面板就能看到。';
+const SB_FIX_DUP='⚠ 输入框里已经有一段「请帮我修插件」的话了,工坊没有再放一段(两段一起发出去,哈基米会当成两件事)。要换成这一次的,先把输入框里原来那段删掉,再点一次。';
+/** 这张结果卡给不给「让 AI 帮我修」:没跑通的(退出码 10、11、14)和事件流没走完的卡,并且是工作区插件(源码在工作区里,哈基米才改得到)。
+ *  沙箱里已有的插件不给:它的源码不在工作区里(在沙箱里的源码目录下),哈基米改不到。等太久被停的卡不给(方案 9.5 的清单里没有它);
+ *  「等你确认」那张不算没跑通,也不给。 */
+function sbFixOffered(v){
+  const hit=(v.id==='failed'&&(v.exitCode===10||v.exitCode===11||v.exitCode===14))||v.id==='incomplete';
+  return hit&&!!(sbRun&&typeof sbRun.pluginRef==='string'&&sbRun.pluginRef.indexOf('ws:')===0);
+}
+/** 哈基米是不是正在做任务:看主页的发送按钮(「开工!」)灰没灰。主页那个变量只在这个小函数里读(别的函数里有同名的局部变量,会把它遮住);
+ *  替身 DOM 里没有主页的变量,所以先用 typeof 守住。正在做任务时不放进输入框:这时放进去的话要等上一个任务结束才发得出去,
+ *  而且发送按钮灰着的这一小段里输入框是禁用的,随后会被清空。 */
+function sbFixBusy(){return typeof b!=='undefined'&&!!(b&&b.disabled)}
+/** 任务文本:每次重画预览框时现算(预览框自己不存正文)。第三个参数是页面内存里这次的参数原文;刷新页面之后没有,给 null。 */
+function sbFixBody(){return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null)}
+/** 预览框里的提醒,每句只说工坊做了什么、没做什么,每次重画时现算:固定的第一句;第二句按这段话里实际有没有说明原文、有没有日志路径说
+ *  (说明整段没带时说「本来有…整段没有带」—— 正文里只有占位那一句,不能说成「里面有」;留着半截的和刷新页面之后没法核的各说各的原因);
+ *  有说明原文时另加一句,后半句按实际换没换成说(页面手里有参数值可换:换掉了 / 整段没带 / 没认出参数值;刷新之后没法核、没带;
+ *  没带过参数、带了参数可是空对象的都只留前半句 —— 没有参数值可换);刷新之后工坊不认识的原因标签也没带原文,另加一句;说明和日志路径都没有时说一句 stderr;
+ *  有日志路径时另加一句;选着「先出方案」时另加一句(主页的变量先 typeof 守住);哈基米正在做任务时另加一句(和「放进输入框」灰着一起看);
+ *  固定的最后一句。 */
+function sbFixNotes(v){
+  const src=sbMod.sandboxFixDetail(v),hasDetail=!!src,hasLog=!!(v.privacy&&v.privacy.logPath),st=sbArgsState();
+  const tail='工坊没有附上参数值、插件返回的数据和事件原文。';
+  // 说明原文里参数值换没换成、换不换得了,只认共享模块 describeSandboxArgEcho 给的结论(和正文用的是同一个判断):页面手里有参数值时是
+  // masked / partial / clean;没带参数、带了参数可是空对象的是 noargs(没有参数值可换);刷新之后是 gone(没法核、整段不带)。
+  // 以前这一行先拿 sbArgsState() 分「带了参数没有」,再只认 masked / partial / clean 三种,其余一律落到「刷新之后没带」那句 ——
+  // 参数框里填的是 {} 时页面没刷新,预览却按「刷新之后」说话,正文里其实是说明原文(总审查意见第二轮第 1 条)
+  const state=hasDetail?sbMod.describeSandboxArgEcho(src.text,sbFormReq?sbFormReq.argsText:null).state:null;
+  const held=state==='partial'||state==='gone';
+  // 说明原文和日志路径都没有:事件流没走完时里面只有插件、入口和工坊记的进程退出码;有总结事件却两样都没有的(现在的事件流里没有
+  // 这种形状)里面还有事件里的退出码、归因和原因标签,照实说
+  const detailNote=held
+    ?(state==='gone'?'ℹ 里面本来有 forge 记下的说明原文(刷新页面后没法核里面有没有参数值,整段没有带)':'ℹ 里面本来有 forge 记下的说明原文(带着这次参数值的一部分,整段没有带)')
+    :hasDetail?'ℹ 里面有 forge 记下的说明原文':'';
+  const second=detailNote
+    ?(hasLog?detailNote+'和本机路径(日志路径)。':detailNote+(held?'。':',可能带着本机路径。'))
+    :(hasLog?'ℹ 里面有本机路径(日志路径)。':(v.final?'ℹ 里面只有插件、入口、退出码、归因和原因标签。':'ℹ 里面只有插件、入口和工坊记的进程退出码。'));
+  const notes=[SB_FIX_FIRST,second+tail];
+  if(hasDetail){
+    // 后半句只在有参数值可换时说(noargs 不说:说明原文原样在里面,没什么可交代的);拿不准的 state 也不落到「刷新之后」那句上
+    let more=SB_FIX_DETAIL_HEAD;
+    if(state==='masked')more+=SB_FIX_ECHO_MASKED;
+    else if(state==='partial')more+=SB_FIX_ECHO_PARTIAL;
+    else if(state==='clean')more+=SB_FIX_ECHO_CLEAN;
+    else if(state==='gone')more+=SB_FIX_ECHO_GONE;
+    notes.push(more);
+  }
+  // 刷新页面之后:工坊不认识的原因标签(多半是插件或宿主自己定的)原文没有带,说一声
+  const r=v.reason;
+  if(st==='gone'&&r&&r.raw!==null&&r.raw!==undefined&&!(r.known===true))notes.push(SB_FIX_LABEL_GONE);
+  if(!hasDetail&&!hasLog)notes.push(SB_FIX_STDERR_NOTE);
+  if(hasLog)notes.push(SB_FIX_LOG_NOTE);
+  if(typeof workMode!=='undefined'&&workMode==='plan')notes.push(SB_FIX_PLAN_NOTE);
+  if(sbFixBusy())notes.push(SB_FIX_BUSY_NOTE);
+  notes.push(SB_FIX_LAST);
+  return notes;
+}
+/** 点结果卡上的「让 AI 帮我修」:出预览框(固定的第一句、按实际内容说的那几句、正文、两个按钮),滚到看得见标题的地方。
+ *  提醒和「放进输入框(不发送)」灰不灰都给的是函数,每次重画时现算:预览开着的时候哈基米开始、做完任务,或者你换了「先出方案 / 直接做」,
+ *  重画一次(重开页签、点开某一步的详情)就是此刻的现状,不会留着过时的那句。 */
+function sbFixOpen(){
+  sbPreviewShow({
+    title:SB_FIX_TITLE,
+    notes:function(){return sbFixNotes(sbMod.judgeSandboxRun(sbState,sbRun))},
+    body:sbFixBody,
+    buttons:[
+      {label:'放进输入框(不发送)',primary:true,disabled:sbFixBusy,title:function(){return sbFixBusy()?SB_FIX_BUSY:''},onClick:sbFixPlace},
+      {label:'收起',onClick:function(){sbPreviewHide()}}
+    ]
+  },true);
+}
+/** 点「放进输入框(不发送)」:把预览里的那段话写进主页的输入框。原来是空的直接放;原来有内容就接在它后面,中间空一行,原来的字不丢 ——
+ *  除非输入框里已经有一段这样的话(有一行就是任务文本的标题行「【请帮我修插件】…」,多半是上一次放进来的还没发):这时不再追加一段
+ *  (两段一起发出去,哈基米会当成两件事),只提示,要换就把原来那段删掉再点(总审查意见第 5 条)。
+ *  只改输入框里的文字:不调表单的提交接口、不发任务、不碰发送按钮,发不发由你按。放完收起预览框(里面的正文一并清掉),
+ *  在预览框原来的位置只留一句「已放进输入框」,表单底部那行也照旧写一句(表单在页面上面,点这个按钮的人多半看不见它)。
+ *  哈基米正在做任务时不放(按钮灰不灰是上次重画时算的,点的那一刻再判一次才稳)。 */
+function sbFixPlace(){
+  if(sbFixBusy()){sbSay(SB_FIX_BUSY,true);return}
+  const box=document.getElementById('t');
+  if(!box||!sbPreviewOpts)return;
+  const text=sbFixBody(),head=text.split('\\n')[0],cur=String(box.value||'');
+  // 输入框里有一行正好是任务文本的标题行:已经有一段了
+  if(cur.replace(/\\r\\n?/g,'\\n').split('\\n').some(function(l){return l===head})){
+    sbPreviewSay(SB_FIX_DUP);sbSay(SB_FIX_DUP,true);return;
+  }
+  const base=cur.replace(/[\\r\\n]+$/,'');
+  box.value=base===''?text:base+'\\n\\n'+text;
+  sbPreviewNote(SB_FIX_PLACED);
+  sbSay(SB_FIX_PLACED);
+}
+// ---- 二期·运行历史(方案 9.1) ----
+// 每跑完一次试运行,工坊记一条摘要(GET /api/sandbox/history:新的在前)。历史存在哪、最多留几条,接口在应答里说(storage、max),
+// 页面照着说,不自己写死。现在工坊只有一种:只在内存里,工坊重启就没有了。
+// 这里只管取和画:摘要在后端生成,页面不从事件行里拼摘要。每条记录点开是字段清单,每一行的名字后面括号里写着值从哪来。
+let sbHist=null;         // GET /api/sandbox/history 的应答({storage, max, items});还没取到、或者没读到时是 null
+let sbHistErr='';        // 没读到时的原因(后端的 error 或错误信息);读到过就是空串
+let sbHistOpen={};       // 哪些记录点开着(runId → 真):重画时照它恢复,取一次历史不把你点开的收起来
+const SB_HIST_NULL='（事件里没有这一项,或者是 null）';
+// 摘要里「事件里没有这一项」和「事件里是 null」合成了一个 null:不分开说,免得说错
+const SB_HIST_NONE='（工坊没记到）';
+// 没有总结事件的记录(已停止、等太久被停、脚本没起来、准备动作没成功这些):取自总结事件的那几行都写这一句。
+// 不写成「事件里没有这一项」—— 那样读起来像是有一条总结事件、只是缺这几项
+const SB_HIST_NOFINAL='（没有总结事件）';
+/** 这条记录是不是「面板认识的、没有总结事件的结论」。面板没见过的结论(旧页面遇上新工坊)不下这个判断,那些行照「没有这一项」说。
+ *  规矩只有模块里那一份(共享模块的 summaryNoFinal):对比表也按它说,两处不会对同一条记录说两种话。 */
+function sbHistNoFinal(h){
+  return sbMod.summaryNoFinal(h);
+}
+/** 历史存在哪、重启后还在不在:照接口应答里的 storage 说,不写死。
+ *  应答里没有 storage、或者它不是字符串:按只在内存里说(工坊到现在只有这一种)。
+ *  带了面板没见过的名字:照实说工坊报的是哪种,不替它猜重启后还在不在 —— 哪天历史改成落盘,这里不会还在说「只在内存里」。 */
+function sbHistStore(){
+  const st=sbHist?sbHist.storage:undefined;
+  if(typeof st==='string'&&st&&st!=='memory')return {short:'存在工坊的 '+st+' 里',note:'历史存在工坊的 '+st+' 里:这是工坊自己报的存放方式,面板没见过,重启后还在不在以工坊的说明为准。'};
+  return {short:'只存在内存里',note:'历史只存在内存里:工坊重启就没有了,也不会写进任何文件。'};
+}
+/** 最多留几条:照应答里的 max 说。应答里没有、或者不是正整数就不说,不替工坊编一个数。 */
+function sbHistCapText(){
+  const max=sbHist?sbHist.max:undefined;
+  return Number.isInteger(max)&&max>0?'最多留 '+max+' 条,满了挤掉最旧的。':'';
+}
+/** 取运行历史:打开面板、一次试运行结束的那次轮询之后、轮询回 404(工坊重启过)时、点「刷新历史」时取。
+ *  没读到不算面板打不开:只在历史区写一句。
+ *  没读到时不列出记录(留着上一次的会让人以为那就是现在的),「刷新历史」照旧能点。 */
+async function sbLoadHistory(){
+  try{
+    const r=await fetch('/api/sandbox/history');
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    sbHist=j;sbHistErr='';
+  }catch(e){
+    sbHist=null;sbHistErr=String(sbErrText(e)||'未知错误').replace(/。+$/,'');
+  }
+  sbRenderHistory();
+}
+/** 工坊记下的时间(毫秒)按浏览器本地时间写成 2026/12/06 14:04:05(年月日时分秒都有,24 小时制);工坊没记到就照实说。 */
+function sbTimeText(ms){
+  if(typeof ms!=='number'||!isFinite(ms))return SB_HIST_NONE;
+  const d=new Date(ms),p=function(n){return (10>n?'0':'')+n};
+  return d.getFullYear()+'/'+p(d.getMonth()+1)+'/'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+function sbHistVal(v){return v===null||v===undefined?SB_HIST_NULL:String(v)}
+/** 摘要行里的退出码:有总结事件就写总结事件里的;没有总结事件的结论(已停止、脚本没起来、准备动作没成功这些)照实说没有总结事件。 */
+function sbHistExit(h){
+  if(h.exitCode!==null&&h.exitCode!==undefined)return String(h.exitCode);
+  return sbHistNoFinal(h)?SB_HIST_NOFINAL:SB_HIST_NULL;
+}
+/** 历史里的原因标签:面板认识的那几个后面附中文名,没见过的照实说没见过(和结果卡的「事件里写了什么」同一个写法)。
+ *  后端记摘要时给这一项过过一遍换参数值(共享模块的 maskSandboxReasonLabel):和这次参数值逐字相同的片段换成了占位,这里照实说;
+ *  留着长参数值的半截、换不掉的,记的是共享模块那一句占位(SANDBOX_HISTORY_REASON_HELD),原样显示,不附「没见过」。 */
+function sbHistReason(r){
+  if(r===null||r===undefined)return SB_HIST_NULL;
+  if(r===sbMod.SANDBOX_HISTORY_REASON_HELD)return String(r);
+  const masked=typeof r==='string'&&r.indexOf(sbMod.SANDBOX_ARG_MASK)>=0;
+  const zh=typeof r==='string'?sbMod.sandboxReasonZh(r):null;
+  return String(r)+(zh?'('+zh+')':masked?'(和参数值相同的片段已换成 '+sbMod.SANDBOX_ARG_MASK+')':' (没见过的原因标签)');
+}
+/** 历史里「参数的键名」那一行的值。没带参数(argKeys 是 null)和带了参数、是空对象(空数组)分两句说(总审查意见第 17 条);
+ *  键名最多的那几个没列进来时,应答里的 argKeysMore 写着还有几个,照它说「只列了前几个」,不把截过的说成全部。
+ *  应答里这一项不是 null 也不是数组的(老工坊、形状不认识):照实说工坊没记到。 */
+function sbHistArgKeys(h){
+  if(h.argKeys===null)return '（这次不带参数）';
+  if(!Array.isArray(h.argKeys))return SB_HIST_NONE;
+  if(!h.argKeys.length)return '（带了参数,是空对象,里面没有键）';
+  const more=Number.isInteger(h.argKeysMore)&&h.argKeysMore>0?h.argKeysMore:0;
+  return h.argKeys.join('、')+(more?'(只列了前 '+h.argKeys.length+' 个,还有 '+more+' 个没列)':'');
+}
+/** HTTP 码:四个键固定次序;事件里没有的那个键写「事件里没有这一项,或者是 null」。 */
+function sbHistHttp(o){
+  if(o===null||o===undefined||typeof o!=='object')return SB_HIST_NULL;
+  return ['create','get','export','cancel'].map(function(k){return k+'='+(Object.prototype.hasOwnProperty.call(o,k)?sbHistVal(o[k]):SB_HIST_NULL)}).join(' · ');
+}
+/** 装载方式照事件里认出的那一个写,后面括号里是面板的白话(和进度条下面那句同一个说法)。 */
+function sbHistLoadMode(k){
+  if(k==='real-import')return 'real-import(真的装载过一次插件)';
+  if(k==='ast-fallback')return 'ast-fallback(只做了静态检查)';
+  if(k==='unknown')return 'unknown(没拿到装载方式)';
+  return sbHistVal(k);
+}
+/** 历史区:摘要行写着有几条、存在哪(都照接口应答里的说);内容从上到下是两句固定说明、按钮行、没读到的那一句或者记录的列表,
+ *  最后是两次对比的表(画过才有的)。第一句说历史存在哪、最多留几条;第二句把每条记了什么逐样列全 —— 写「只记」的清单必须和摘要的字段对得上,少一样就是说了假话。 */
+function sbRenderHistory(){
+  const items=(sbHist&&Array.isArray(sbHist.items))?sbHist.items.filter(function(h){return !!h&&typeof h==='object'}):[];
+  // 两次对比:勾着的、画着的运行编号还在不在历史里,要在画勾选框之前先核一遍(没读到历史时不下这个判断:读不到不等于被挤掉了)
+  if(!sbHistErr)sbCmpSync(items);
+  const store=sbHistStore();
+  sbHistoryTitle.textContent='🕘 运行历史 · '+(sbHistErr?'没读到':'共 '+items.length+' 条')+' · '+store.short;
+  sbEmpty(sbHistoryBody);
+  sbCmpBoxes=new Map();
+  sbPut(sbHistoryBody,'div','sb-card-s',store.note+sbHistCapText());
+  sbPut(sbHistoryBody,'div','sb-card-s','每条记的有:时间、结论、插件、入口、参数的键名(不记值)、最长等待、有没有带 --yes、退出码、进程退出码、事件状态、归因、原因标签、宿主里的运行状态、是否已取消、HTTP 码、七步各自的状态、装载方式、日志路径和结果目录,另有运行编号和有没有行没存下;不记事件原文、说明文字、插件返回的数据和 stderr。原因标签是宿主回的原值:里面和这次参数值相同的片段已换成 <参数已略去>,认得出是长参数值的半截时整条不记;插件只把参数的一小段拼进去的,工坊认不出来。');
+  const acts=sbPut(sbHistoryBody,'div','sb-acts');
+  sbBtn(acts,'🔄 刷新历史',function(){sbLoadHistory()},'ghost');
+  // 两次对比:恰好勾了两条、而且读到了历史,才能点;灰着时提示里写着现在勾了几条
+  const cmp=sbBtn(acts,'对比选中的两条',sbRenderCompare);
+  cmp.disabled=!!sbHistErr||sbCmpSel.length!==2;
+  cmp.title=sbHistErr?'运行历史没读到,先点「刷新历史」。':(cmp.disabled?'先勾两条记录(现在勾了 '+sbCmpSel.length+' 条)':'');
+  // 画着的那两条里有一条被挤出历史了:说一句,只说一次
+  if(sbCmpGone){sbPut(sbHistoryBody,'div','sb-note',SB_CMP_GONE);sbCmpGone=false}
+  if(sbHistErr){sbPut(sbHistoryBody,'div','sb-card-s bad','😢 运行历史没读到:'+sbHistErr+'。');return}
+  if(!items.length){sbPut(sbHistoryBody,'div','sb-card-s','😢 还没有运行记录:每跑完一次试运行,这里就多一条。');return}
+  // 点开着的那几条照旧点开;已经不在历史里的(被挤掉的)从记录里去掉
+  const open={};
+  items.forEach(function(h){
+    sbHistoryBody.appendChild(sbHistoryLine(h));
+    if(sbHistOpen[h.id])open[h.id]=true;
+  });
+  sbHistOpen=open;
+  sbCmpDraw(items);
+}
+/** 插件和入口在记录的摘要行、对比表的表头里怎么写:<插件 ref>(id <插件 id>) · 入口 <入口>;没记到的照实说。 */
+function sbHistTarget(h){
+  const none=function(v){return v===null||v===undefined?SB_HIST_NONE:v};
+  return none(h.pluginRef)+'(id '+none(h.pluginId)+') · 入口 '+none(h.entry);
+}
+/** 历史里的一条记录:小折叠块(和原始事件流的每一行同一种)。摘要行最前面是用来对比的勾选框,后面是时间、结论(药丸:图标加文字,
+ *  虚线框和实线分得开)、插件、入口、退出码;点开是字段清单,每一行的名字后面括号里写着值从哪来,不留没有出处的行。只用纯文本接口画。 */
+function sbHistoryLine(h){
+  const det=sbPut(sbHistoryBody,'details','sb-line');
+  const s=sbPut(det,'summary');
+  const dashed=h.tone==='dashed';
+  // 两次对比:勾选框「用来对比」,勾没勾照 sbCmpSel。点勾选框、点这四个字都只改勾选,不会把这条记录展开
+  // (2026-12-06 在本机的浏览器上实测过:点 summary 里的勾选框和包着它的这一层 label 都不触发展开)。没有运行编号的记录选不了。
+  // 读屏软件念出来的名字带上这条记录的时间和结论(光念「用来对比」分不出是哪一条)
+  const pick=sbPut(s,'label','sb-pick');
+  const cb=sbPut(pick,'input');cb.type='checkbox';cb.checked=sbCmpSel.indexOf(h.id)>=0;
+  cb.setAttribute('aria-label','用来对比:'+sbTimeText(h.startedAt)+' · '+sbHistVal(h.label));
+  cb.onchange=function(){sbCmpToggle(h.id,cb.checked)};
+  if(typeof h.id!=='string'||!h.id){cb.disabled=true;cb.title='这条记录没有运行编号,没法选它来对比'}
+  else sbCmpBoxes.set(h.id,cb);
+  sbPut(pick,'span',null,'用来对比');
+  sbPut(s,'span',null,sbTimeText(h.startedAt)+' · ');
+  s.appendChild(sbPill(h.tone,h.icon,h.label,dashed));
+  sbPut(s,'span',null,' · '+sbHistTarget(h)+' · 退出码 '+sbHistExit(h));
+  const fs=sbPut(sbPut(det,'div','sb-hist'),'div','sb-facts');
+  const row=function(label,value){sbFact(fs,label,value)};
+  row('时间(工坊记的,不是事件)',sbTimeText(h.startedAt)+' 到 '+sbTimeText(h.endedAt));
+  const verdict=sbPut(fs,'div');
+  sbPut(verdict,'span','sb-k','结论(按事件和进程状态判)');
+  sbPut(verdict,'span','sb-v','').appendChild(sbPill(h.tone,h.icon,h.label,dashed));
+  // 没有总结事件的记录:取自总结事件的那七行(连同摘要行里的退出码)都写同一句,和「有总结事件、只是缺这一项」分得开
+  const noFinal=sbHistNoFinal(h)?SB_HIST_NOFINAL:'';
+  row('退出码(总结事件的 exit_code)',sbHistExit(h));
+  row('进程退出码(工坊记的,不是事件)',sbHistVal(h.procExitCode));
+  row('事件状态(总结事件)',noFinal||sbHistVal(h.status));
+  row('归因(总结事件)',noFinal||sbHistVal(h.attribution));
+  row('原因标签(总结事件)',noFinal||sbHistReason(h.reason));
+  row('宿主里的运行状态(总结事件)',noFinal||sbHistVal(h.hostStatus));
+  row('是否已取消(总结事件)',noFinal||(h.canceled===true?'true(已取消)':h.canceled===false?'false(没取消)':sbHistVal(h.canceled)));
+  row('HTTP 码(总结事件)',noFinal||sbHistHttp(h.http));
+  for(let i=0;i<7;i++){
+    const st=h.stepState[i],status=h.stepStatus[i];
+    const meta=st&&sbMod.SANDBOX_STEP_STATES[st];
+    row('第 '+(i+1)+' 步 '+sbMod.SANDBOX_STEPS[i].name+'(每一步最后一条事件的状态;按事件算出来的显示状态)',
+      (status===null||status===undefined?'（没收到这一步的事件）':String(status))+' · '+(meta?meta.icon+' '+meta.label:'没见过的状态:'+sbHistVal(st)));
+  }
+  row('装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)',sbHistLoadMode(h.loadMode));
+  row('日志路径(事件里出现过的 log_path)',sbHistVal(h.logPath));
+  row('结果目录(事件里出现过的 data.artifact_dir)',sbHistVal(h.artifactDir));
+  row('插件(工坊记的,不是事件)',(h.pluginRef===null||h.pluginRef===undefined?SB_HIST_NONE:h.pluginRef)+'(id '+(h.pluginId===null||h.pluginId===undefined?SB_HIST_NONE:h.pluginId)+')');
+  row('入口(工坊记的,不是事件)',h.entry===null||h.entry===undefined?SB_HIST_NONE:h.entry);
+  row('最长等待(秒)(工坊记的,不是事件)',sbHistVal(h.timeoutSec));
+  row('有没有带 --yes(工坊记的,不是事件)',h.yesUsed===true?'本次带了 --yes(你当时确认过)。':h.yesUsed===false?'本次没带 --yes。':sbHistVal(null));
+  row('参数的键名(工坊记的;值不在记录里)',sbHistArgKeys(h));
+  row('有行没存下(工坊记的,不是事件)',h.overflow?'⚠ 这次的事件太多,有 '+sbHistVal(h.droppedLines)+' 行没存下:这条摘要可能不准。':'没有:这次的事件行都存下了。');
+  det.ontoggle=function(){sbHistOpen[h.id]=!!det.open};
+  if(sbHistOpen[h.id])det.open=true;
+  return det;
+}
+// ---- 二期·两次对比(方案 9.1) ----
+// 在运行历史里勾两条,并排一张表逐格对照,不一样的格子标「变了」。对比是页面上的纯计算(共享模块的 compareSandboxRuns):
+// 输入只有接口给出的两条摘要,不新增数据,不发给工坊,不落盘;不比插件返回的数据(export),摘要里本来就没有它,表里也就拿不到。
+// 页面上只多记勾着的运行编号和画着的那两条的运行编号,刷新页面就没有了。
+let sbCmpSel=[];       // 勾着「用来对比」的运行编号,按勾的先后,最多两个:勾第三条时最早勾的那条自动取消
+let sbCmpPair=null;    // 画在对比表里的那两条的运行编号(点「对比选中的两条」时记下);没画是 null
+let sbCmpGone=false;   // 画着的那两条里有一条被挤出历史了:重画历史区时说一句,只说一次
+let sbCmpScroll=false; // 点了「对比选中的两条」:对比那一块画好之后把标题滚到看得见的位置(历史长的时候它在最下面,不滚的话像是按钮没反应)
+let sbCmpBoxes=new Map(); // 画着的历史区里,每个运行编号对应哪个勾选框(每次重画重建):勾了一条之后要把焦点放回它新的那个勾选框上
+const SB_CMP_FIXED='只比这里列的几项;不比插件返回的数据(export)。不一样的格子标着「变了」;两边都没有这一项的,算没变。每个项目名后面括号里写着这一行的值从哪来。';
+const SB_CMP_TARGET='⚠ 这两条的插件或入口不一样,对比只作参考。';
+const SB_CMP_KEYS='⚠ 这两条参数的键名不一样。';
+const SB_CMP_GONE='⚠ 有一条记录已经不在历史里了,重新选。';
+/** 历史里有没有这个运行编号的记录(历史最多留几十条,较早的会被挤掉,所以每次画之前都要核)。 */
+function sbCmpHas(items,id){return typeof id==='string'&&items.some(function(h){return h.id===id})}
+/** 重画历史区之前核一遍(点「对比选中的两条」走的就是重画,所以每次画表之前一定核过):勾着的运行编号被挤掉了,就从勾选里去掉;
+ *  画着的那两条有一条被挤掉了,就清空选择、收起对比表,并记下要说那一句。 */
+function sbCmpSync(items){
+  const has=function(id){return sbCmpHas(items,id)};
+  sbCmpSel=sbCmpSel.filter(has);
+  if(sbCmpPair&&!(has(sbCmpPair[0])&&has(sbCmpPair[1]))){sbCmpPair=null;sbCmpSel=[];sbCmpGone=true}
+}
+/** 勾选框变了:记下或者去掉这个运行编号(最多两个)。勾着的不再是画着的那两条时,对比表收起,重新点按钮才再画。
+ *  改完要把历史区整个重画,刚点的那个勾选框会从页面上拿掉:它手里有焦点的话(鼠标点的、键盘按的都是),焦点放回同一条记录
+ *  新的那个勾选框上 —— 不然焦点掉回页面最外面,用键盘的人勾一条就得从头再找到这里。 */
+function sbCmpToggle(id,on){
+  if(on){
+    if(sbCmpSel.indexOf(id)<0)sbCmpSel.push(id);
+    if(sbCmpSel.length>2)sbCmpSel=sbCmpSel.slice(-2);
+  }else sbCmpSel=sbCmpSel.filter(function(x){return x!==id});
+  if(sbCmpPair&&!(sbCmpSel.length===2&&sbCmpSel.indexOf(sbCmpPair[0])>=0&&sbCmpSel.indexOf(sbCmpPair[1])>=0))sbCmpPair=null;
+  const hadFocus=sbCmpBoxes.get(id)===document.activeElement;
+  sbRenderHistory();
+  const again=sbCmpBoxes.get(id);
+  if(hadFocus&&again)again.focus();
+}
+/** 点「对比选中的两条」:把勾着的两条记成要画的,重画历史区(表画在末尾,画好把标题滚到看得见的位置)。恰好勾了两条、而且读到了历史才画;
+ *  那两条还在不在历史里由重画开头的 sbCmpSync 核:有一条已经被挤掉,就清空选择、不画,只说一句。 */
+function sbRenderCompare(){
+  if(sbHistErr||sbCmpSel.length!==2)return;
+  sbCmpPair=[sbCmpSel[0],sbCmpSel[1]];
+  sbCmpScroll=true;
+  sbRenderHistory();
+}
+/** 对比表,画在历史区末尾:标题、固定说明、两条的插件或入口不一样时的提醒、参数的键名不一样时的提醒、表。
+ *  表头按开始时间分「较早」「较晚」(不按勾的先后);表头里的时间、插件、入口是工坊记的、不是事件,照字段清单的写法把出处写在括号里;
+ *  左列是项目名,括号里写着这一行的值从哪来。
+ *  变了的那一格,文字前面放「≠ 变了」标记(图标、加粗的文字、虚线框同时在,不只靠颜色);结论那一格是药丸(和历史里的药丸、结果卡同一个样子),
+ *  七步那一格是图标加状态词。只用纯文本接口画。 */
+function sbCmpDraw(items){
+  if(!sbCmpPair){sbCmpScroll=false;return}
+  const byId=function(id){return items.find(function(h){return h.id===id})};
+  const r=sbMod.compareSandboxRuns(byId(sbCmpPair[0]),byId(sbCmpPair[1]));
+  const title=sbPut(sbHistoryBody,'div','sb-sec','两次对比');
+  sbPut(sbHistoryBody,'div','sb-card-s',SB_CMP_FIXED);
+  if(!r.sameTarget)sbPut(sbHistoryBody,'div','sb-note',SB_CMP_TARGET);
+  if(r.keysDiffer)sbPut(sbHistoryBody,'div','sb-note',SB_CMP_KEYS);
+  const head=function(h,word){return word+'(工坊记的,不是事件):'+sbTimeText(h.startedAt)+' · '+sbHistTarget(h)};
+  const tb=sbTable(sbHistoryBody,['项目',head(r.ordered[0],'较早'),head(r.ordered[1],'较晚')]);
+  r.rows.forEach(function(row){
+    const tr=sbPut(tb.body,'tr');
+    sbPut(tr,'td',null,row.label);
+    [0,1].forEach(function(i){
+      const td=sbPut(tr,'td',null);
+      const icon=i?row.bIcon:row.aIcon,text=i?row.bText:row.aText;
+      // 变了的那一格:标记在最前面,后面才是这一格的值(标记和值之间的间距是样式里的)
+      if(row.changed){td.className='sb-chg-cell';td.appendChild(sbChg())}
+      if(row.key==='verdict'&&icon!==null){const h=r.ordered[i];td.appendChild(sbPill(h.tone,icon,text,h.tone==='dashed'))}
+      else sbPut(td,'span',null,(icon!==null?icon+' ':'')+text);
+    })
+  })
+  // 是点按钮画出来的这一块才滚(取一次历史之后重画的那些不动页面):滚到标题,标题、固定说明和两句提醒都留在眼前,不滚的话像是按钮没反应。
+  // 和「在原始事件流里查看」用的是同一个接口
+  if(sbCmpScroll){sbCmpScroll=false;title.scrollIntoView({block:'start'})}
+}
+// ---- 二期·服务状态(方案 9.4) ----
+// 面板下方多一块「服务状态」:沙箱服务现在在不在。数据是工坊读沙箱文件夹里的 sandbox.json、按端口探宿主的三条只读路由、
+// 按进程号探进程得来的,都不是事件(GET /api/sandbox/service;表里每一行的出处写在第三列)。这里只管取和画:
+//   · 什么时候取:打开页签(sbOpen)、一次试运行结束的那次轮询之后(sbPoll)、页面发现工坊重启过的那一次(sbPoll 的 404)、
+//     点「🔄 刷新状态」;二期启停沙箱服务之后还有三处(一次启停结束、启停的记录没了、启停的请求没被接受),都在后面那一段里。
+//     不自动轮询 —— 这一段里没有定时器;两次之间变了,页面上不知道(方案 D 第 5 条,用例 12 管着)。
+//   · 取失败不算面板打不开:只在服务状态区写一句;没读到时不停留上一次的(留着会让人以为那就是现在的)。
+//   · 这一块只发 GET:启动、停止沙箱服务在后面「二期·服务状态的启停」那一段,任何时候工坊都不自己动沙箱服务。
+//   · 状态的图标和文字取自共享模块的 SANDBOX_SERVICE_LABELS,页面不另写一份;药丸是公共件的 sbPill(图标、文字、虚线同时在)。
+//   · 太长的、太多的后端已经收口(字符串截到 200 个字、插件最多列 50 条),页面上照应答里标的出来说「被截过」「还有几条没列」,
+//     不冒充全文。
+// 固定说明的前半句是白话(总审查意见第 13 条):说清「沙箱服务」是什么、平时要不要管;后半句照旧说这一块的数据从哪来、什么时候探
+const SB_SVC_WHAT='沙箱服务就是那个独立小环境(沙箱)里替你跑插件的程序。平时不用管:试运行自己会启动它,用完留着;想让它停下来、或者它卡住了,才用下面的按钮(这一块收着的时候要先点开,按钮才看得见)。';
+const SB_SVC_FIXED=SB_SVC_WHAT+'这一块是工坊自己读沙箱文件夹里的 sandbox.json、按端口探宿主得到的,都不是事件。打开页签、一次试运行结束时、一次启动或停止沙箱服务结束时,或者点「🔄 刷新状态」时,会重新探一次;别的时候不会自己刷新。';
+// 摘要行(这一块收着时也看得见)里那半句:三个启停按钮在这一块里面,默认收着,点开才看得见(总审查意见第 13 条)
+const SB_SVC_IN=' · 启动、停止、重启的按钮在这一块里面(点开才看得见)';
+const SB_SVC_NONE='（sandbox.json 里没有这一项）';
+const SB_SVC_FILE_SRC='读自沙箱文件夹里的 sandbox.json';
+const SB_SVC_PID_SRC='工坊按进程号探的,不是事件;只说明这个进程号上有进程,不核对它是不是沙箱服务';
+const SB_SVC_PORT_SRC='工坊按端口探的,不是事件';
+const SB_SVC_CUT='(太长,只显示了前 200 个字)';
+let sbSvc=null;         // GET /api/sandbox/service 的应答;还没取到、或者没读到时是 null
+let sbSvcErr='';        // 没读到时的原因(后端的 error 或错误信息);读到过就是空串
+let sbSvcBusy=false;    // 正在取(宿主不应答时要等到超时):「🔄 刷新状态」先灰着,免得连点
+let sbSvcSeq=0;         // 取服务状态的批次号(只认最后一次):两次取得挨得近时,先发的后到不盖掉后发的
+let sbSvcSeqGot=0;      // 现在画着的这一份服务状态是第几批取回来的(没取到过是 0)
+let sbRunSvcSeq=0;      // 这次试运行开始的那一刻,服务状态取到第几批了(sbBegin 里记):比它早取回来的那一份是试运行开始前探的
+let sbOpSvcSeq=0;       // 这次启停开始的那一刻,同上(sbOpBegin 里记)
+/** 取服务状态:打开页签、一次试运行结束之后、页面发现工坊重启过(sbPoll 里拿到 404)、点「🔄 刷新状态」时调;
+ *  二期启停沙箱服务的三处(一次启停结束、启停的记录没了、启停的请求没被接受)在后面那一段里调。没有定时器,都是某一回才取。
+ *  没读到不算面板打不开,只在服务状态区写一句。 */
+async function sbLoadService(){
+  const seq=++sbSvcSeq;
+  sbSvcBusy=true;sbRenderService();
+  try{
+    const r=await fetch('/api/sandbox/service');
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    if(seq!==sbSvcSeq)return;
+    sbSvc=j;sbSvcErr='';sbSvcSeqGot=seq;
+    // 工坊那边有一次启停在进行、页面上接的不是它(刷新页面之后,或者在别的标签页里点了按钮):接上它,从第 0 行重放
+    if(j.busy&&j.op&&(!sbOp||sbOp.id!==j.op.id))sbOpBegin(j.op);
+  }catch(e){
+    if(seq!==sbSvcSeq)return;
+    sbSvc=null;sbSvcErr=String(sbErrText(e)||'未知错误').replace(/。+$/,'');
+  }
+  sbSvcBusy=false;sbRenderService();
+}
+/** 进程在不在那一行的值。进程在、工坊却没权限核对时不能说成「没有」,也不说成「有」。
+ *  探不了的原因后端给一句(pidNote):这儿只在前面加上「没法判断:」,原因那句自己不再说一遍「没法核对」。 */
+function sbSvcAliveText(j){
+  if(j.pidAlive===true)return '有';
+  if(j.pidAlive===false)return '没有';
+  const note=typeof j.pidNote==='string'?j.pidNote:'';
+  if(note==='工坊没有权限核对它')return '有,但工坊没法核对它是什么(没有权限)';
+  return '（没法判断:'+(note||'工坊没说明原因')+'）';
+}
+/** 三条路由那一行的值:HTTP 码加取到的值,没取到就写原因;没去探时说没去探(原因写在表上面那一句)。
+ *  应答里标着截过、还有没列的就照实说(数字和「200」是后端定的,页面不另算)。
+ *  某个插件的状态是 null,只说明工坊没从这一项里读出状态(这一项没有写、或者形状工坊不认识),分不出是哪一种:
+ *  如实写「工坊没读出这一项的状态」,不写「（没写）」—— 那是替宿主下结论(真宿主的状态是一层对象,二期真跑时工坊一项都没读出来,
+ *  页面上却写着宿主没写)。 */
+function sbSvcRouteText(probe,key,note){
+  if(!probe||typeof probe!=='object')return note?'没去探(原因见表上面那一句)':'没去探(工坊没说明原因)';
+  const p=probe[key];
+  if(!p||typeof p!=='object')return '（工坊没给这一项）';
+  let head='';
+  if(typeof p.code==='number'){
+    head='HTTP '+p.code;
+    if(300<=p.code&&p.code<400)head+='(重定向,工坊没有跟过去)';
+  }
+  const NO_STATUS='（工坊没读出这一项的状态）';
+  const say=function(items){return items.map(function(x){return (x&&typeof x.id==='string'?x.id:'?')+' 是 '+(x&&typeof x.status==='string'?x.status:NO_STATUS)}).join('、')};
+  const more=typeof p.more==='number'&&p.more>0?'(还有 '+p.more+' 条没列)':'';
+  let got='';
+  if(key==='health')got=typeof p.status==='string'?'应答里的 status:'+p.status:'';
+  else if(key==='plugins')got=Array.isArray(p.ids)?(p.ids.length?'应答里的插件:'+p.ids.join('、')+more:'应答里的插件列表是空的'):'';
+  else got=Array.isArray(p.items)?(p.items.length?'应答里的状态:'+say(p.items)+more:'应答里的插件列表是空的'):'';
+  const cut=p.cut===true?SB_SVC_CUT:'';
+  const why=typeof p.error==='string'?p.error:'';
+  const tail=why||got||'（应答里没取到值）';
+  return head?head+' · '+tail+cut:tail+cut;
+}
+/** 摘要行后面那半句(总审查意见第 17 条):试运行、启停进行中,手里这一份服务状态是它们开始之前探的 —— 这一块没有定时器,
+ *  要等它们结束才重探,摘要行收着时也看得出它是旧的。开始之后才取回来的不提(刷新页面接上进行中的那一次时,打开页签取的那一份就是):
+ *  试运行可能在中途启动或停止沙箱服务,那时它才真的旧了,结束后重探的那一份才是现在的。没取到过的不提(那句说的是「没读到」)。 */
+function sbSvcStaleNote(){
+  if(!sbSvc)return '';
+  if(sbRunning())return sbSvcSeqGot<=sbRunSvcSeq?'(试运行开始前探的,结束后重探)':'';
+  if(sbOpLive())return sbSvcSeqGot<=sbOpSvcSeq?'(启停开始前探的,结束后重探)':'';
+  return '';
+}
+/** 服务状态区:摘要行收着也看得见(「🔁 服务状态 · 图标 文字」);内容从上到下是固定说明、按钮行(启动、停止、重启三个在前,
+ *  「刷新状态」在后)、启停的那一块(进行中的一行或者结果行,后端没接受请求时是那一句;后面那一段画)、状态行(药丸),
+ *  再往下是一句原因(没法判断时)和一张三列表。沙箱还没建立、没在跑、读不动这三种没有表可画,各写一句。
+ *  表里每一行的第三列写着这一行的值从哪来 —— 这一块没有一行是事件。只用纯文本接口画。 */
+function sbRenderService(){
+  const L=sbMod?sbMod.SANDBOX_SERVICE_LABELS:{},j=sbSvc;
+  const meta=j&&Object.prototype.hasOwnProperty.call(L,j.state)?L[j.state]:null;
+  const unseen=!!j&&!meta;
+  // 摘要行收着也看得见:状态,后面那半句「按钮在里面」(这一块默认收着,启动、停止、重启三个按钮要点开才看得见,总审查意见第 13 条),
+  // 再后面是「试运行开始前探的」那半句(sbSvcStaleNote)
+  sbServiceTitle.textContent='🔁 服务状态 · '+(meta?meta.icon+' '+meta.label:(sbSvcBusy?'⏳ 正在探…':(unseen?'❓ 没见过的状态':'😢 没读到')))+SB_SVC_IN+sbSvcStaleNote();
+  sbEmpty(sbServiceBody);
+  sbPut(sbServiceBody,'div','sb-card-s',SB_SVC_FIXED);
+  const acts=sbPut(sbServiceBody,'div','sb-acts');
+  SB_SVC_ACTS.forEach(function(a){sbSvcButton(acts,a)});
+  const refresh=sbBtn(acts,'🔄 刷新状态',function(){sbLoadService()},'ghost');
+  if(sbSvcBusy){refresh.disabled=true;refresh.title='正在探,等它回来就能再点'}
+  // 启停的那一块(按钮行下面、表的上面):没操作过、也没被后端挡过时什么都不画
+  sbRenderOp(sbServiceBody);
+  if(sbSvcErr){sbPut(sbServiceBody,'div','sb-card-s bad','😢 服务状态没读到:'+sbSvcErr+'。');return}
+  // 工坊报了面板没见过的状态:多半是旧页面对上了新工坊(工坊已经是新的,旧的是这张页面)—— 先刷新页面;
+  // 刷新之后还是这样,才轮到更新工坊。照实说,不猜
+  if(unseen){sbPut(sbServiceBody,'div','sb-card-s','⚠ 工坊报的状态是「'+String(j.state)+'」,面板没见过,不猜。刷新页面之后再来看;刷新之后还是这样,再更新工坊。');return}
+  if(!meta)return;
+  const line=sbPut(sbServiceBody,'div','sb-card-s');
+  sbPut(line,'span','sb-h-inline','现在的状态:');
+  line.appendChild(sbPill(meta.tone,meta.icon,meta.label,meta.dashed));
+  if(j.state==='unprepared'){sbPut(sbServiceBody,'div','sb-card-s','沙箱还没建立:先按面板上面那几条命令准备,准备好后点「🔄 刷新」。');return}
+  if(j.state==='broken'){
+    // 太大没读的分开说:工坊没读过这个文件,forge 读不读得动不知道,不能说「forge 也会报错」
+    if(j.fileKind==='tooBig'){
+      sbPut(sbServiceBody,'div','sb-card-s','💢 sandbox.json 不对劲:'+String(j.fileBroken||'工坊没说明原因')+'。forge 写的这一份一般只有几百个字节,这么大多半是被手改过或者写坏了。工坊没法判断沙箱服务在不在。');
+      return;
+    }
+    // 连它在不在都没法确认(stat 报了别的错):别让人去删一个工坊自己都不知道在不在的文件。
+    // forge 的 stop 读的也是这个文件:查不到它就报「未找到」退出,查的时候出错就是不接异常退出(没亲跑过这种场景,所以说「多半」)
+    if(j.fileKind==='statError'){
+      sbPut(sbServiceBody,'div','sb-card-s','💢 sandbox.json 在不在都确认不了:'+String(j.fileBroken||'工坊没说明原因')+'。先看沙箱文件夹能不能打开;forge 的 stop 这时多半也会报错退出。工坊没法判断沙箱服务在不在。');
+      return;
+    }
+    // forge 的 stop 读到读不动的状态文件时不发事件行、以未捕获异常退出(亲跑 2026-12-07,拆解 E 的 P2-14):
+    // 所以选了工作区插件的试运行,第一步(停止沙箱服务)就停在这儿
+    sbPut(sbServiceBody,'div','sb-card-s','💢 sandbox.json 读不动:'+String(j.fileBroken||'工坊没说明原因')+'。工坊没法判断沙箱服务在不在。forge 的 stop 命令也要读这个文件,读不动时它会报错退出(选了工作区插件时,试运行的第一步就是停止沙箱服务,会停在「准备动作没成功」);要手动删掉这个文件,先核对端口归属。');
+    return;
+  }
+  if(j.state==='stopped'){
+    sbPut(sbServiceBody,'div','sb-card-s','沙箱文件夹里没有 sandbox.json:forge 启动沙箱服务时才写它,停掉时删掉,所以现在没有在跑的记录(工坊只看有没有这个文件,没有另外去探端口)。');
+    return;
+  }
+  const note=typeof j.note==='string'?j.note:'';
+  if(note)sbPut(sbServiceBody,'div','sb-card-s','ℹ '+note);
+  const f=(j.file&&typeof j.file==='object')?j.file:{},cutList=Array.isArray(j.fileCut)?j.fileCut:[];
+  // 太长的值后端只留了前 200 个字(fileCut 里写着是哪个键):照实说,不冒充全文
+  const val=function(key,v){return (v===null||v===undefined?SB_SVC_NONE:String(v))+(cutList.indexOf(key)>=0?SB_SVC_CUT:'')};
+  const tb=sbTable(sbServiceBody,['项目','值','来源']);
+  const row=function(name,value,source){const tr=sbPut(tb.body,'tr');sbPut(tr,'td',null,name);sbPut(tr,'td',null,value);sbPut(tr,'td',null,source)};
+  row('进程号(pid)',val('pid',f.pid),SB_SVC_FILE_SRC);
+  row('端口',val('port',f.port),SB_SVC_FILE_SRC);
+  row('启动时间',val('startedAt',f.startedAt)+'(forge 按本机时间写的,没有时区)',SB_SVC_FILE_SRC);
+  row('模式(mode)',val('mode',f.mode)+'(serve 是前台跑的;start 分不出是你点「启动」起的,还是试运行顺带起的)',SB_SVC_FILE_SRC);
+  row('源码目录(repo)',val('repo',f.repo),SB_SVC_FILE_SRC);
+  row('日志文件(log,只显示路径,工坊没读它)',val('log',f.log),SB_SVC_FILE_SRC);
+  row('沙箱根(root)',val('root',f.root),SB_SVC_FILE_SRC);
+  row('这个进程号上有没有进程',sbSvcAliveText(j),SB_SVC_PID_SRC);
+  row('/health',sbSvcRouteText(j.probe,'health',note),SB_SVC_PORT_SRC);
+  row('/plugins',sbSvcRouteText(j.probe,'plugins',note),SB_SVC_PORT_SRC);
+  row('/plugin/status',sbSvcRouteText(j.probe,'pluginStatus',note),SB_SVC_PORT_SRC);
+  // 探测时间只在真去探了才有(没探是 0):不拿打开页面的时间冒充
+  if(typeof j.checkedAt==='number'&&isFinite(j.checkedAt)&&j.checkedAt>0)row('探测时间',sbTimeText(j.checkedAt),'工坊时钟,不是事件');
+}
+// ---- 二期·服务状态的启停(方案 9.4) ----
+// 服务状态区里的三个按钮:▶ 启动沙箱服务、⏹ 停止沙箱服务、🔁 重启沙箱服务。执行的是 forge 的 sandbox.py start / stop,
+// 走 POST /api/sandbox/service。后端那边只有这一条路会调 runner 的 startSandboxServiceOp;这一边也只在你点了按钮、又在确认框里
+// 点了确定之后才发,工坊不会背着用户启停。(试运行是另一回事,面板上另有说明:试运行工作区插件时,链里自己会先停止沙箱服务,
+// 再由 forge 的 run 把服务起回来。)几条规矩:
+//   · 按钮能不能点,按「上一次探到的」服务状态定(sbSvcCan)。服务在跑、或者有记录但连不上时「启动」灰着:forge 的 start
+//     不复用在跑的服务,总是再起一个、再盖掉 sandbox.json,原来那个就成了面板停不了的;两次探测之间的时间差靠确认框里那句提醒。
+//   · 一次启停一个记录(sbOp),和试运行的记录分开放。行照试运行的办法逐行交给共享模块(sbOpState),结论由
+//     judgeSandboxServiceOp 下:只用那条命令事件的 status / exit_code 和工坊记下的进程状态。轮询 400 毫秒一次、不重叠;
+//     连续 10 次没取到就停下。刷新页面之后靠 GET /api/sandbox/service 的 busy / op 接上进行中的那一次(在 sbLoadService 里)。
+//   · 进行中:按钮行下面一行「⏳ 正在…」和「⏹ 按 PID 停止」,试运行表单和三个启停按钮都锁上。结束:结果行留在那儿,
+//     到下一次操作或者刷新页面;事件行和 stderr 尾巴收在两个折叠块里。这些都只在页面内存里,不落盘。
+//   · 后端没接受请求时(400 / 429 / 503)把它那句 error 原样写出来,页面不另编一句;写完顺手重取一次服务状态
+//     (没接受多半是页面上次探到的已经不准了)。
+//   · 这一段里有定时器(启停自己的轮询);上一段「服务状态」照旧没有。
+const SB_SVC_ACTS=[
+  {id:'start',label:'▶ 启动沙箱服务'},
+  {id:'stop',label:'⏹ 停止沙箱服务'},
+  {id:'restart',label:'🔁 重启沙箱服务'}
+];
+const SB_OP_NAME={start:'启动沙箱服务',stop:'停止沙箱服务',restart:'重启沙箱服务'};
+// 四句确认:前三句说清启动会让沙箱里 auto_start = true 的插件真的跑起来、而且不经过试运行保护的扫描(拆解 B7 的文案表)
+const SB_SVC_ASK_START='要在沙箱里启动服务吗?服务一起来,沙箱里 auto_start = true 的插件就会跟着启动:这一步不经过试运行保护的扫描,插件代码会真的运行。只启动这一次,不会自动再启动。面板上次探到服务没在跑;要是这之后它在别处被启动了,forge 会再起一个,原来那个就没有记录了(要换就回来点「重启」)。确定启动吗?';
+const SB_SVC_ASK_STOP='要停止沙箱服务吗?服务里正在进行的调用会被打断。确定停止吗?';
+const SB_SVC_ASK_RESTART='要重启沙箱服务吗?会先停止、再启动:服务里正在进行的调用会被打断;启动后 auto_start = true 的插件会跟着启动,这一步不经过试运行保护的扫描。确定重启吗?';
+const SB_SVC_ASK_KILL='要强行停掉这次启停吗?停掉之后服务可能启动了一半,或者没停干净:停完看一眼服务状态。确定停止吗?';
+function sbOpLive(){return !!(sbOp&&sbOp.alive)}
+/** 确认框里的那句。没有在跑的记录时重启就是启动(工坊跳过停止):这时说启动那句,不说「会先停止」。 */
+function sbSvcConfirm(action){
+  if(action==='stop')return SB_SVC_ASK_STOP;
+  if(action==='start')return SB_SVC_ASK_START;
+  return sbSvc&&sbSvc.state==='stopped'?SB_SVC_ASK_START:SB_SVC_ASK_RESTART;
+}
+/** 三个启停按钮各自能不能点,灰着时鼠标停上去的那句原因。按上一次探到的状态定,先中先得。 */
+function sbSvcCan(action){
+  const j=sbSvc;
+  const off=function(why){return {on:false,why:why}};
+  // 试运行在这一页上跑着(页面接着它):这一页上就有它的「⏹ 按 PID 停止」,它结束了这一页会自己重取服务状态、解锁。
+  // 试运行是别的页签点的(这一页只从服务状态的 trialRunning 知道它):这一页上没有那个按钮,它结束了这一页也不会自己解锁,
+  // 所以说清去哪儿按,以及结束后要点一下「刷新状态」
+  if(sbRunning())return off('试运行进行中,不能启停沙箱服务:等它结束,或者先按「⏹ 按 PID 停止」。');
+  if(!!(j&&j.trialRunning))return off('试运行进行中(不是在这一页点的),不能启停沙箱服务:等它结束,或者到点了试运行的那个页签按「⏹ 按 PID 停止」;结束后点「🔄 刷新状态」。');
+  if(sbOpLive())return off('已有一次启停在进行,等它结束或者先按「⏹ 按 PID 停止」。');
+  if(!(sbSt&&sbSt.forge&&sbSt.forge.ok))return off('forge 不可用:先看面板上面那一段提示,处理好了点「🔄 刷新」。');
+  if(!j||sbSvcErr)return off('服务状态没读到:先点「🔄 刷新状态」。');
+  if(j.state==='unprepared'||sbSt.rootHasConfig===false)return off('沙箱还没建立:先按面板上面那几条命令准备,准备好后点「🔄 刷新」。');
+  if(j.state==='stopped')return action==='stop'?off('沙箱服务没有在跑的记录,没有可停的。'):{on:true,why:''};
+  if(j.state==='running')return action==='start'?off('服务已经在跑:要换一个就点「🔁 重启沙箱服务」。'):{on:true,why:''};
+  if(j.state==='stale')return action==='start'?off('有在跑的记录但连不上:先点「⏹ 停止沙箱服务」,停干净了再启动。'):{on:true,why:''};
+  // 读不动、没法判断、没见过的状态:先看下面那一句原因
+  return off('工坊没法判断沙箱服务在不在:先看下面那一句,再决定要不要手动处理。');
+}
+function sbSvcButton(acts,def){
+  const can=sbSvcCan(def.id);
+  const b=sbBtn(acts,def.label,function(){sbSvcAct(def.id)});
+  b.disabled=!can.on;b.title=can.why;
+  return b;
+}
+/** 点了三个按钮中的一个:确认框里点了确定才发。请求里只有 action —— 跑哪几条命令、脚本在哪儿都由后端定。
+ *  起来了就接上它(sbOpBegin);没被接受就把后端那句 error 原样写出来,再重取一次服务状态。 */
+async function sbSvcAct(action){
+  if(!sbSvcCan(action).on)return;
+  if(!confirm(sbSvcConfirm(action)))return;
+  sbOpErr='';sbOpSay='';
+  try{
+    const r=await fetch('/api/sandbox/service',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:action})});
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok){
+      const err=String((j&&j.error)||('HTTP '+r.status));
+      if(r.status===503&&j&&j.forge){sbSt.forge=j.forge;sbRenderGate()}
+      sbOpErr='😢 '+err;sbRenderService();sbLoadService();sbRenderFormLock();return;
+    }
+    sbOpBegin(j.op);
+  }catch(e){
+    sbOpErr='😢 没法执行:'+sbErrText(e);sbRenderService();
+  }
+}
+/** 接上一次启停(刚点完按钮,或者刷新页面之后从服务状态里接):从第 0 行重放它的事件。 */
+function sbOpBegin(op){
+  clearTimeout(sbOpTimer);
+  sbOp=op;sbOpState=sbMod.createSandboxState();sbOpSince=0;sbOpFails=0;sbOpStderr='';sbOpErr='';sbOpSay='';sbOpKilling=false;
+  // 这一刻手里那份服务状态是这次启停开始之前探的:摘要行后面照它加半句(见 sbSvcStaleNote)
+  sbOpSvcSeq=sbSvcSeqGot;
+  sbRenderFormLock();sbRenderService();sbOpSchedule(0);
+}
+// 启停的轮询:照试运行的办法,400 毫秒一次的 setTimeout 链(不重叠);进程结束后拉到最后一行就停;连续 10 次没取到就停下
+function sbOpSchedule(ms){clearTimeout(sbOpTimer);sbOpTimer=setTimeout(sbOpPoll,ms)}
+async function sbOpPoll(){
+  if(!sbOp)return;
+  const id=sbOp.id;
+  try{
+    const r=await fetch('/api/sandbox/run?id='+encodeURIComponent(id)+'&since='+sbOpSince);
+    if(r.status===404){
+      // 工坊那边这次启停的记录没了(重启过,或者别处又开始了一次新的):只在页面上接的还是这一次时才作废它,再重取服务状态
+      if(sbOp&&sbOp.id===id){sbOpGone();sbLoadService()}
+      return;
+    }
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    // 等应答的这会儿页面上接的已经不是这一次了:这份丢掉
+    if(!sbOp||sbOp.id!==id)return;
+    sbOpFails=0;
+    // 刷新页面后接上的那一次:头一份操作对象里没有阶段清单,进行中那一行先不写括号里那半句;轮询把清单带回来了就重画一次
+    const hadStages=Array.isArray(sbOp.stages);
+    sbOp=j.run;sbOpStderr=String(j.stderrTail||'');
+    (j.lines||[]).forEach(function(l){sbMod.applySandboxLine(sbOpState,l.text,l.stage,l.n)});
+    sbOpSince=j.run.total;
+    if(j.run.alive){if(!hadStages&&Array.isArray(sbOp.stages))sbRenderService();sbOpSchedule(SB_POLL_MS);return}
+    // 结束了(以工坊记下的「进程已结束」为准,那时行已经全部存好)。按 PID 停止的收尾话由结果行接过去说;表重取一次
+    clearTimeout(sbOpTimer);
+    if(sbOpKilling){sbOpKilling=false;sbOpSay=''}
+    sbRenderFormLock();sbLoadService();
+  }catch(e){
+    if(!sbOp||sbOp.id!==id)return;
+    if(++sbOpFails>=10){
+      // 连不上工坊:停下,不留一个永远等不到的轮询。这次启停的结果页面没拿到,如实说;表也重取一次(重取到了就按它画)
+      clearTimeout(sbOpTimer);
+      sbOp=null;sbOpState=null;sbOpKilling=false;sbOpSay='';
+      sbOpErr='😢 连着 10 次没取到这次启停的进展,页面不等了:结果没拿到。点「🔄 刷新状态」看服务现在的状态。';
+      sbRenderFormLock();sbLoadService();return;
+    }
+    sbOpSchedule(SB_POLL_MS);
+  }
+}
+/** 工坊那边这次启停的记录没了:页面上这一份作废。服务现在什么情况,看重取的那一次。 */
+function sbOpGone(){
+  clearTimeout(sbOpTimer);
+  sbOp=null;sbOpState=null;sbOpKilling=false;sbOpSay='';
+  sbOpErr='😢 这次启停的记录已经没了(工坊可能重启过)。服务现在什么情况,以下面探到的为准。';
+  sbRenderFormLock();
+}
+/** 进行中那一行下面的「⏹ 按 PID 停止」:只发记录的编号,停哪棵进程树由工坊定(和试运行的停止是同一个接口)。
+ *  三种应答各给一句收尾的话,照 sbStop 的分支;真停掉了的那句由结果行说(要等下一次轮询拿到最终状态才有)。 */
+async function sbOpKill(){
+  if(!sbOpLive())return;
+  if(!confirm(SB_SVC_ASK_KILL))return;
+  try{
+    const r=await fetch('/api/sandbox/stop',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({runId:sbOp.id})});
+    const j=await r.json();
+    if(!j||j.ok===false)sbOpSay='😢 没停掉:'+((j&&j.error)||'未知错误');
+    else if(j.stopped===false&&j.note&&!j.stopFailed)sbOpSay=j.note;
+    else if(j.stopped===false)sbOpSay='⏹ 已经发出停止,但还没等到进程退出:可以再点一次停止。';
+    else if(sbOp&&!sbOp.alive)sbOpSay='';
+    else{sbOpKilling=true;sbOpSay='⏹ 已经停止,正在取最后的事件…'}
+  }catch(e){
+    sbOpSay='😢 没停掉:'+sbErrText(e);
+  }
+  sbRenderService();
+}
+/** 进行中那一行的文字。进程号是工坊记下的,事件里没有这一项(拆解 B7 的文案表)。
+ *  重启的括号按阶段清单选字(清单也是工坊记的,不是事件):有 stop,就是先停止、后启动;已经开始启动、清单里却没有 stop,
+ *  是工坊看沙箱文件夹里没有 sandbox.json、跳过了停止(确认框问的也是启动那句)。刷新页面后刚接上、清单还没取到时不写括号里那半句。 */
+function sbOpProgressText(){
+  const pid=typeof sbOp.pid==='number'?String(sbOp.pid):'(后端没给)';
+  const names=Array.isArray(sbOp.stages)?sbOp.stages.map(function(s){return s&&s.name}):null;
+  const tail=sbOp.action!=='restart'?'':names===null?'':names.indexOf('stop')>=0?'(先停止,后启动)':'(没有在跑的记录,只启动;工坊看的,不是事件)';
+  const head=sbOp.action==='restart'?'⏳ 正在重启沙箱服务…'+tail:sbOp.action==='stop'?'⏳ 正在停止沙箱服务…':'⏳ 正在启动沙箱服务…';
+  return head+' · 进程号(PID) '+pid+'(工坊记的,事件里没有这一项)';
+}
+/** 结果行(拆解 B7 的文案表)。每一个数都写明出处:事件里的写「forge 报告」,工坊记下的、工坊看沙箱文件夹得到的写「工坊」。 */
+function sbOpResultText(v){
+  const code=function(x){return x===null||x===undefined?'(事件里没有这一项)':String(x)};
+  // 两句结尾照文案表各用各的:启动、重启完了问的是「在不在」,出了岔子才说「什么情况」
+  const up='服务现在在不在,以下面探到的为准。',now='服务现在什么情况,以下面探到的为准。';
+  // 这一条说的是停止那一段(单独的停止,或者重启里的停止):forge 的 stop 才读 sandbox.json
+  const isStop=v.action==='stop'||v.stage==='stop';
+  if(v.id==='running')return sbOpProgressText();
+  if(v.id==='done'){
+    if(v.action==='start')return '✅ 启动命令跑完了:forge 报告已就绪(事件 status=ok、退出码 0)。'+up;
+    // 停止那条 ok 事件只说明 forge 的停止命令正常结束:真停了、进程早就不在只清了状态文件、进程号被别的进程复用所以没杀,
+    // 事件里分不出来(forge 把这几种都发成 ok),所以不说「已停止」。「sandbox.json 已不在」是工坊看沙箱文件夹得到的:
+    // 只在紧接着重取的那次服务状态确实这么说时才写;在不在照样以探到的为准
+    if(v.action==='stop')return '✅ 停止命令跑完了:forge 的停止命令正常结束(事件 status=ok、退出码 0),'+(sbSvc&&sbSvc.state==='stopped'&&!sbSvcBusy?'sandbox.json 已不在(工坊看的,不是事件)。':'')+up;
+    // 重启:阶段清单里没有 stop,是工坊看沙箱文件夹里没有 sandbox.json、跳过了停止(没在跑时重启就是启动);
+    // 有 stop 时它那条事件也是 ok、退出码 0,才说「两条命令都成了」
+    const names=sbOp.stages.map(function(s){return s.name});
+    if(names.indexOf('stop')<0)return '✅ 重启命令跑完了:没有在跑的记录(工坊看的,沙箱文件夹里没有 sandbox.json),所以只执行了启动;forge 报告 status=ok、退出码 0。'+up;
+    const stops=sbOpState.lines.filter(function(l){return l.kind==='event'&&l.step==='stop'});
+    const last=stops[stops.length-1];
+    return last&&last.status==='ok'&&last.ev.exit_code===0
+      ?'✅ 重启命令跑完了:先停止、后启动,两条命令 forge 都报告 status=ok、退出码 0。'+up
+      :'✅ 重启命令跑完了:forge 报告启动 status=ok、退出码 0(停止那条命令的事件不是 status=ok、退出码 0,工坊没拦下,照实说)。'+now;
+  }
+  if(v.id==='failed'){
+    // forge 读不到进程的命令行时拒绝停止,让人核对之后带 --force 重跑:面板的停止不带 --force(forge 说那是核对过才用的开关),
+    // 也没有带它的入口 —— 照实说,别让人在面板里找下一步。整行命令(sbOpForceCommand,后端拼的)紧跟在这一行下面,只给文字、不给按钮(总审查意见第 14 条)
+    const force=isStop&&typeof v.detail==='string'&&v.detail.indexOf('--force')>=0
+      ?'面板的停止不带 --force,也没有带它的按钮:forge 的意思是先核对端口归属,确认那个进程号还是沙箱服务的,再带 --force 重跑停止命令。整行命令工坊拼好了,紧接在下面(只给文字,不给按钮),自己复制到工坊文件夹里的命令行里跑。':'';
+    return '😢 '+v.stageLabel+'没成功:forge 报告 status='+code(v.status)+'、退出码 '+code(v.exitCode)+'。'+(v.detail||'')+force;
+  }
+  // 「状态文件还在」是工坊看了沙箱文件夹得到的,不是事件(拆解文案表复核后补的出处)
+  if(v.id==='unconfirmed')return v.aborted==='没确认停掉'
+    ?'⚠ 停止沙箱服务之后,没能确认它已经退出(工坊看了沙箱文件夹,状态文件还在,不是事件)。端口可能还被它占着:先看下面的表,再决定要不要手动处理。'
+    :'⚠ '+v.aborted+'。'+now;
+  if(v.id==='timed_out')return '💔 '+(v.aborted||v.stageLabel+'等太久,工坊把它停了')+'。'+now;
+  if(v.id==='stopped')return '⏹ 这次'+(typeof SB_OP_NAME[v.action]==='string'?SB_OP_NAME[v.action]:'启停')+'已经按你的要求停掉了(工坊记的,不是事件)。';
+  if(v.id==='spawn_failed'){
+    // 「为什么没起来」的人话和试运行是同一份(共享模块按错误代码给的),页面不另写。找不到解释器那句里带着解释器:它是工坊定的,不是事件,挨着注明出处。
+    // 工坊怎么定的(src/studio/sandbox-runner.mjs 的 resolveSandboxPaths):sandboxPython 填了且文件在就用它,否则看 pythonPath;
+    // 两样都不是现成的文件时就是 "python"(到 PATH 上找)—— 这一种不是从配置里读来的路径,不能让用户去配置文件里找它
+    const sp=sbMod.judgeSandboxRun(sbOpState,sbOp).spawn;
+    const fromCfg=typeof sbOp.python==='string'&&sbOp.python&&String(sbOp.spawnError||'').indexOf('ENOENT')>=0
+      ?(sbOp.python==='python'?'(这个名字不是从配置里读来的:配置里的 sandboxPython、pythonPath 都没有指向现成的文件时,工坊就到 PATH 上找 python;不是事件)':'(路径是工坊从配置里读的:先看 sandboxPython,再看 pythonPath;不是事件)')
+      :'';
+    return '🚫 沙箱脚本没起来:'+((sp&&sp.hint)||'工坊没说明原因')+fromCfg+'。一行事件都没有。';
+  }
+  if(v.id==='inconclusive')return '❓ forge 发回的事件对不上:status='+code(v.status)+' 配退出码 '+code(v.exitCode)+',工坊不认识这个组合。';
+  // 没收到事件:forge 的 stop 读到读不动的 sandbox.json 时就是这样(一行都不发、以未捕获的异常退出),所以停止时挨着说一句往哪儿看;
+  // start 不读这个文件,启动、重启的启动那一段没收到事件时不指向它,让人看 stderr
+  return '❓ 命令跑完了(进程退出码 '+(v.procExitCode===null?'(工坊没记到)':String(v.procExitCode))+',工坊记的,不是事件),但没收到它的事件。'+(isStop?'先看服务状态那一句:是不是 sandbox.json 读不动。':'展开下面的 stderr 看原因。');
+}
+/** 停止被 forge 拒绝(读不到进程的命令行,要人核对端口归属之后带 --force 重跑)时给的那一整行停止命令:后端拼好的(状态应答里的
+ *  commands.stopForce,解释器和脚本都是绝对路径),只给文字、不给按钮 —— 带不带 --force 由你自己核对之后决定,面板不替你按。
+ *  别的结果不给;应答里没有这一行(没读到状态、旧工坊)就照实说没有,页面不自己拼路径。 */
+function sbOpForceCommand(v){
+  if(v.id!=='failed'||!(v.action==='stop'||v.stage==='stop')||typeof v.detail!=='string'||v.detail.indexOf('--force')<0)return '';
+  const c=(sbSt&&sbSt.commands)||{};
+  return typeof c.stopForce==='string'&&c.stopForce?c.stopForce:'(工坊这次没给出这一行命令:点「🔄 刷新状态」再试。)';
+}
+/** 启停的那一块(按钮行下面、表的上面):后端没接受请求时那一句;进行中的一行加「⏹ 按 PID 停止」,或者按 PID 停止的应答那几句;
+ *  结束之后是结果行(停止被 forge 拒绝时紧跟那一整行带 --force 的命令)、事件行和 stderr 的两个折叠块。没有操作过、也没被挡过时什么都不画。
+ *  只用纯文本接口。 */
+function sbRenderOp(body){
+  if(sbOpErr)sbPut(body,'div','sb-card-s bad',sbOpErr);
+  if(!sbOp)return;
+  if(sbOpLive()){
+    sbPut(body,'div','sb-card-s',sbOpProgressText());
+    if(sbOpSay)sbPut(body,'div','sb-card-s',sbOpSay);
+    const acts=sbPut(body,'div','sb-acts');
+    sbBtn(acts,'⏹ 按 PID 停止',sbOpKill).disabled=sbOpKilling;
+    return;
+  }
+  const v=sbMod.judgeSandboxServiceOp(sbOpState,sbOp);
+  sbPut(body,'div','sb-card-s',sbOpResultText(v));
+  const forceCmd=sbOpForceCommand(v);
+  if(forceCmd)sbPre(body,forceCmd);
+  if(sbOpSay)sbPut(body,'div','sb-card-s',sbOpSay);
+  const ev=sbPut(body,'details','sb-line');
+  sbPut(ev,'summary',null,'这次启停的事件(原文,一行一条)');
+  sbOpState.lines.forEach(function(rec){sbDrawLine(rec,ev)});
+  const err=sbPut(body,'details','sb-line');
+  sbPut(err,'summary',null,'这次启停的 stderr(不参与判断)');
+  sbPre(err,sbOpStderr===''?'(没有输出)':sbOpStderr);
+}
+// ---- 事件绑定(试运行沙箱收尾) ----
+// 服务状态(查看)那一段到「二期·服务状态的启停」那一行为止,启停那一段到上面这一行为止(用例 12 拿这两个位置当边界:前一段里不许有定时器)。
+// 下面是事件绑定和「已进行 X 分 Y 秒」的走秒
+sbPlugin.onchange=sbOnPlugin;sbEntry.onchange=sbOnEntry;sbArgs.oninput=sbValidate;sbTimeout.oninput=sbValidate;
+// 手填入口:校验照旧;另外停笔之后对一下参数预设(换了入口,预设就是另一对的了)
+sbEntryManual.oninput=function(){sbValidate();sbPresetTyped()};
+// 二期·参数预设:下拉换了选中项,「填入参数框」「删除」跟着能点或者灰着
+// 名字框里的名字是不是下拉自己填的:是,这里记着当时填的那个名字;名字框空着、或者用户自己改过名字,这里是空串
+let sbPresetNameAuto='';
+/** 下拉里换了选中的那套。重画一遍:选到填不进去的那套时,提醒里挨着按钮的那句原因要跟着出来。
+ *  名字框里的名字跟着下拉走:名字框空着,或者里面的名字还是下拉上一次自己填的(用户没改过),就换成这一套的名字 —— 要改一套预设,
+ *  选中它、改好参数、点「保存为预设」就行,不用照着把名字再敲一遍。记的是「名字是不是下拉自己填的」,不是「名字框空没空」:
+ *  用上下键在下拉里路过的第一套会把名字填上,名字框就不再空了,再往下挑时名字却停在第一套上(总审查意见第 7 条)。
+ *  用户自己敲过名字的不动(敲的正好和下拉填的一样,也当是自己敲的没区别);真要换掉一套之前还有一句确认,多填了也不会悄悄替换。 */
+function sbPresetPicked(){
+  const cur=sbPresetCur(),now=sbPresetName.value;
+  const mine=now.trim()===''||(sbPresetNameAuto!==''&&now===sbPresetNameAuto);
+  if(cur&&mine){sbPresetName.value=cur.name;sbPresetNameAuto=cur.name}
+  sbPresetRender();sbRenderFormLock();
+}
+// 选中哪一套变了走 sbPresetPicked(见上)
+sbPreset.onchange=sbPresetPicked;sbPresetApplyBtn.onclick=sbPresetApply;sbPresetDelBtn.onclick=sbPresetDel;sbPresetSaveBtn.onclick=sbPresetSave;
 sbRunBtn.onclick=function(){sbStart()};sbRefresh.onclick=function(){sbOpen()};
 sbErrTitle.textContent='stderr(给排查用的人读的日志,不参与判断) · 没有输出';
 // 运行中的「已进行 X 分 Y 秒」走页面时钟,一秒走一次;平时 sbTickEl 是空的,什么都不做
@@ -6268,9 +7575,9 @@ const srv = createServer(async (req, res) => {
       }
       return
     }
-    // ---------- 试运行沙箱(一期):方案 5.3 的六条路由 ----------
-    // 应答里带着事件行(里面有 export):一律不让浏览器缓存。写接口走全局写门禁;读事件行的 GET /api/sandbox/run
-    // 学 /api/memory 另外校验 token;共享模块原文是静态代码,过 Host / Origin 两道门即可。
+    // ---------- 试运行沙箱:方案 5.3 的六条路由(一期),加运行历史一条(二期,方案 9.1)、参数预设两条(二期,方案 9.3)、服务状态两条(二期,方案 9.4:查看、启停) ----------
+    // 应答里带着事件行(里面有 export):一律不让浏览器缓存。写接口走全局写门禁;读事件行的 GET /api/sandbox/run 和
+    // 读参数预设的 GET /api/sandbox/presets(应答里有参数值)学 /api/memory 另外校验 token;共享模块原文是静态代码,过 Host / Origin 两道门即可。
     const sbJson = (code, obj) => {
       res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
       res.end(JSON.stringify(obj))
@@ -6308,7 +7615,8 @@ const srv = createServer(async (req, res) => {
       // 阶段链由这里定:工作区插件先停服务、放进沙箱再 run(克隆模式);沙箱里已有的插件只 run。
       // 走 Async 那个入口:带确认时插件源码摘要在这里分步算完(每步让出事件循环),不在一次同步调用里读整棵插件目录
       const r = await startSandboxRunAsync(sandboxState, { ...b, stages: isWs ? ["stop", "plugin-add", "run"] : ["run"] }, { workshopRoot: __dirname, config, log: console.log })
-      return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, run: r.run } : { ok: false, error: r.error, ...(r.forge ? { forge: r.forge } : {}) })
+      // 被挡下时的 429 多带一个机器能读的 code(trial_running / service_busy):页面按它说不同的话
+      return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, run: r.run } : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
     }
     if (req.method === "GET" && url.pathname === "/api/sandbox/run") {
       if (String(req.headers["x-wb-token"] || "") !== API_TOKEN) {
@@ -6324,6 +7632,72 @@ const srv = createServer(async (req, res) => {
       try { b = JSON.parse(body) } catch {}
       const r = await stopSandboxRun(sandboxState, String((b && b.runId) || ""))
       return sbJson(r.ok ? 200 : r.status, r.ok ? r : { ok: false, error: r.error })
+    }
+    if (req.method === "GET" && url.pathname === "/api/sandbox/history") {
+      // 运行历史(二期,方案 9.1):每跑完一次试运行多一条摘要,新的在前,只在内存里(工坊重启就没有了)。
+      // 摘要只有白名单字段 —— 没有参数值、没有 export、没有事件原文,所以和 status 同一待遇(Host / Origin 两道门),
+      // 不另外要 token。永远回 200:还没有记录就是空的列表
+      return sbJson(200, {
+        ok: true, storage: "memory", max: SANDBOX_HISTORY_MAX,
+        items: Array.isArray(sandboxState.history) ? sandboxState.history : [],
+      })
+    }
+    if (req.method === "GET" && url.pathname === "/api/sandbox/presets") {
+      // 参数预设(二期,方案 9.3):列出这一对「插件 + 入口」的预设。应答里有参数值,所以读也校验 token(和读事件行、
+      // /api/memory 同一待遇)。文件读不动不算请求失败:照旧回 200,items 是空的、broken 里是原因,页面照实说,不去改这个文件。
+      // 这两条路由都不打日志:预设的名字和参数值不进 studio.log
+      if (String(req.headers["x-wb-token"] || "") !== API_TOKEN) {
+        return sbJson(403, { ok: false, error: "token 校验失败(请从本工作台页面操作)" })
+      }
+      const r = listSandboxPresets(SANDBOX_PRESETS_FILE, url.searchParams.get("pluginRef"), url.searchParams.get("entry"))
+      return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, items: r.items, broken: r.broken, skipped: r.skipped } : { ok: false, error: r.error })
+    }
+    if (req.method === "POST" && url.pathname === "/api/sandbox/presets") {
+      // {action:"save", pluginRef, pluginId, entry, name, argsText, id?} 存一套(带 id 是改已有的那套);
+      // {action:"delete", id} 删一套。写门禁在前面统一过了(要 application/json 加 x-wb-token)。
+      // 只把白名单的键交给预设模块:请求里多塞的(最长等待、--yes 的确认、沙箱根、脚本路径这些)到不了文件
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      if (b.action === "save") {
+        const r = saveSandboxPreset(SANDBOX_PRESETS_FILE, { pluginRef: b.pluginRef, pluginId: b.pluginId, entry: b.entry, name: b.name, argsText: b.argsText, id: b.id })
+        return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, item: r.item } : { ok: false, error: r.error })
+      }
+      if (b.action === "delete") {
+        const r = deleteSandboxPreset(SANDBOX_PRESETS_FILE, b.id)
+        return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, id: r.id } : { ok: false, error: r.error })
+      }
+      return sbJson(400, { ok: false, error: "预设的 action 不认识:只能是 save(保存)或 delete(删除)。" })
+    }
+    if (req.method === "GET" && url.pathname === "/api/sandbox/service") {
+      // 服务状态(二期,方案 9.4):现读 <ROOT>/sandbox.json、现探宿主的三条只读路由和进程号。不缓存、不落盘、不打日志;
+      // 宿主的应答里只取插件 id 和状态两个值。应答里没有参数值、没有事件行,和 status 同一待遇(Host / Origin 两道门),不另外要 token。
+      // 永远回 200:读不动、探不到、没法判断都由应答里的字段说话。这条路由只看不动:启动、停止是下面那条 POST 的事
+      // busy / op:有没有启停在进行、是哪一次(页面刷新后靠它接上进行中的那一次)。op 只给接上轮询要用的几个键 ——
+      // 这条路由不要 token,事件行和 stderr 照旧只从要 token 的 GET /api/sandbox/run 拿(宁可少给);trialRunning 是当前有没有试运行在跑
+      const snap = await sandboxServiceSnapshot(resolveSandboxPaths(__dirname, config).root, { ownPort: config.port })
+      const svc = sandboxState.svc
+      const svcBusy = !!(svc && svc.alive)
+      return sbJson(200, {
+        ok: true, ...snap, busy: svcBusy,
+        op: svcBusy ? { id: svc.id, kind: svc.kind, action: svc.action, stage: svc.stage, pid: svc.pid, startedAt: svc.startedAt, alive: true } : null,
+        trialRunning: !!(sandboxState.cur && sandboxState.cur.alive),
+      })
+    }
+    if (req.method === "POST" && url.pathname === "/api/sandbox/service") {
+      // 启停沙箱服务(二期,方案 9.4):{action:"start" | "stop" | "restart"}。写门禁在前面统一过了(要 application/json 加 x-wb-token)。
+      // 整个工坊只有这一条路会调 startSandboxServiceOp:页面的三个按钮各发一次,工坊不会背着用户调它(试运行链里自己停止、启动沙箱服务是另一条路)。
+      // 只把 action 交给 runner(请求里多塞的阶段名、脚本路径到不了它):动作、互斥、核对 forge、沙箱配置都由它判,
+      // 任何一条不过都不起进程,应答码照它的约定:400 / 429 / 503。这条路由不打日志
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const r = startSandboxServiceOp(sandboxState, b.action, { workshopRoot: __dirname, config, log: console.log })
+      return sbJson(r.ok ? 200 : r.status, r.ok
+        ? { ok: true, op: r.op }
+        : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
     }
     // ---------- 严格校验开关 ----------
 // ---------- 内置更新:检查 → 下载(GitHub 优先,码云兜底) → 安装 ----------
@@ -6930,6 +8304,12 @@ async function runUpdate() {
           if (sandboxState.cur && sandboxState.cur.alive) {
             res.writeHead(429, { "content-type": "application/json; charset=utf-8" })
             res.end(JSON.stringify({ ok: false, error: "试运行进行中,完成后再更新" }))
+            return
+          }
+          // 启停沙箱服务进行中同理(二期,方案 9.4):正在跑的 sandbox.py start / stop 会被直接杀掉,服务可能启动了一半、或者没停干净
+          if (sandboxState.svc && sandboxState.svc.alive) {
+            res.writeHead(429, { "content-type": "application/json; charset=utf-8" })
+            res.end(JSON.stringify({ ok: false, error: "沙箱服务正在启动或停止,完成后再更新" }))
             return
           }
           runUpdate().catch((e) => {
@@ -7873,12 +9253,12 @@ const boot = async () => {
     mkdirSync(join(__dirname, "runtime"), { recursive: true })
     appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 启动 pid=${process.pid}\n`)
     process.on("exit", (code) => {
-      // 试运行还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py run(方案 6.6)。
+      // 试运行或启停沙箱服务(二期)还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py run / start / stop(方案 6.6)。
       // 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到;面板上的停止按钮才是主要手段
       const sbKilled = killSandboxTreeSync(sandboxState)
       // 自己的进程号摘掉(被强杀时摘不到也不碍事:安装器会先核对这个号码还在不在、跑的是不是本文件夹里的程序)
       clearStudioPid()
-      try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
+      try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行或启停的进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
     })
   } catch {}
   try {
@@ -8056,9 +9436,9 @@ function openWorkshopWindow(url) {
       }
       console.log("[wb-studio] 工坊窗口已关闭,正在安全退出…")
       try { if (existsSync(STUDIO_LOCK)) require("node:fs").unlinkSync(STUDIO_LOCK) } catch {}
-      // 试运行进行中的话先同步收掉它的进程树(方案 6.6):process.exit 之后除了 exit 事件什么都不再跑
+      // 试运行或启停沙箱服务(二期)进行中的话先同步收掉它的进程树(方案 6.6):process.exit 之后除了 exit 事件什么都不再跑
       const sbKilled = killSandboxTreeSync(sandboxState)
-      if (sbKilled.length) console.log(`[wb-studio] 窗口关闭,已收掉试运行进程 pid=${sbKilled.join(",")}`)
+      if (sbKilled.length) console.log(`[wb-studio] 窗口关闭,已收掉试运行或启停的进程 pid=${sbKilled.join(",")}`)
       stopEngine()
       process.exit(0)
     })

@@ -658,14 +658,14 @@ describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着�
       const help = html.slice(i, html.indexOf("const helpModal=", i))
       if (WIN) {
         // Windows:两句逐字都在(连页面脚本里 runtime\\studio.log 的转义一起)
-        expect(help).toContain("自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.87 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。")
+        expect(help).toContain("工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。")
         expect(help, "v1.2.87 起随运行时包装的 Python 带 venv,不许再说它没有").not.toContain("工坊自带的 Python 没有 venv")
         expect(help).toContain("'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。'")
         expect(help).not.toContain("./start.sh")
         expect(help).not.toContain("Linux 首装包")
       } else {
         // 别的平台:首装包自带的 Python 带 venv,以面板的探测为准(不说死);启动脚本是在终端里运行的 ./start.sh
-        expect(help).toContain("Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。")
+        expect(help).toContain("Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。")
         expect(help).toContain("'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,")
         // 只在 Windows 上成立的两样不许出现:「用记事本打开」、杀毒软件。「没有 venv」哪边都不该再说(能不能用以面板的探测为准)
         expect(help).not.toContain("用记事本打开")
@@ -989,9 +989,10 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
 
   test("规格 9:帮助卡片里两句只在 Windows 上成立的话由服务端按平台取值;两个平台各是现在的那句", () => {
     const help = between("const HELP_DOC=[", "const helpModal=")
-    // 「试运行沙箱」里关于 venv 的那半句:Windows 说以面板的探测为准(v1.2.87 起新安装的工坊自带的 Python 能建 venv,更早的可能不能);
+    // 「试运行沙箱」里关于 venv 的那半句:Windows 说以面板的探测为准(v1.2.87 起新安装的工坊自带的 Python 能建 venv,更早安装、后来只升级的不一定能;
+    // 面板是在「装依赖」那一行的位置写原因、不给命令,不是在「环境检查」那一行 —— 零基础用户审读意见之后改准了);
     // 别的平台说首装包自带的 Python 带 venv。两边都不说死
-    expect(help).toContain('装依赖要联网;${process.platform === "win32" ? "自带的 Python 能不能建 venv 以面板的「环境检查」为准(v1.2.87 起新安装的工坊能):那一行上方写明原因时,装一个完整版的 Python(带 venv)或者 uv,再在 wb-studio.config.json 的 sandboxPython 里填它的路径。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「环境检查」那一行上方写明原因,这时在 wb-studio.config.json 的 sandboxPython 里填一个带 venv 的 Python 的路径。"}\',')
+    expect(help).toContain('装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\\"sandboxPython\\": \\"C:/完整版 Python 的安装文件夹/python.exe\\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}\',')
     // 「排查指引」的第一句:Windows 原句(连页面脚本里 runtime\\studio.log 的转义一起逐字);别的平台换成在终端里运行 ./start.sh
     expect(help).toContain('${process.platform === "win32" ? "\'双击后窗口一闪而过 / 没出现:用记事本打开工坊文件夹里的 runtime\\\\\\\\studio.log,翻到最后几行——有报错就照着改(常见:杀毒软件拦截、N.E.K.O 路径不对);连 studio.log 都没有,多半被杀毒软件拦了,把整个工坊文件夹加入白名单再试一次。\'" : "\'运行 ./start.sh 之后窗口没出现:在终端里再运行一次 ./start.sh,看它打印什么;日志在工坊文件夹里的 runtime/studio.log,翻到最后几行——有报错就照着改(常见:这台机器没有图形桌面、或桌面没设默认浏览器;N.E.K.O 路径不对)。\'"},')
     // 是服务端按平台取值,不是页面前端自己判断

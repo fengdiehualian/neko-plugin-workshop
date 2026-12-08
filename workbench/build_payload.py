@@ -65,11 +65,18 @@ REQUIRED = [
     # 拆分出来的运行期模块:git archive 全量打包,这些会自动进包,
     # 但"少了一个模块"不会让打包失败——必须在这里点名,缺了才在出厂检查时红。
     # 每搬一块就往这里追加一条(路径与最小体积)。
+    # 沙箱四个模块的最小体积按写完后的实际大小向下取整到千位字节,再向下留一两成余量(2026-12-07 二期复核后收紧:原来都写 10_000,
+    # 模块打进包时缺了几十 KB 也照样过;2026-12-08 总审查后又留了余量:之前贴着实际大小写,服务状态模块只剩 176 字节余量,
+    # 谁删一两行注释出包检查就红)。以后把模块改小了,要同步把这里的数调小,不然出包检查会红;调的时候照旧留一两成余量,别贴着写。
     ("src/studio/util.mjs", 500),
     ("src/studio/config.mjs", 1_000),
     # 「试运行沙箱」面板的两块:事件解析与判定(也原样下发给页面)、核对 forge 与起进程
-    ("src/studio/sandbox-events.mjs", 10_000),
-    ("src/studio/sandbox-runner.mjs", 10_000),
+    ("src/studio/sandbox-events.mjs", 98_000),
+    ("src/studio/sandbox-runner.mjs", 77_000),
+    # 二期·参数预设(方案 9.3):按「插件 + 入口」读写几套参数;缺了它,主页里点「保存为预设」就是 500
+    ("src/studio/sandbox-presets.mjs", 18_000),
+    # 二期·服务状态(方案 9.4):读沙箱根里的 sandbox.json、按端口探宿主;缺了它,面板下方「服务状态」那一条路由就是 500
+    ("src/studio/sandbox-service.mjs", 20_000),
     ("package.json", 100),
     ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件(这是 Windows 包的口径;Linux 首装包见 build_linux.py)
     ("_zcode/zcode.cjs", 1_000_000),

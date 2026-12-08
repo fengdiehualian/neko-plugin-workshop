@@ -762,6 +762,38 @@ describe("试运行沙箱:sandbox.py 带 run / --yes 不许 Agent 自己跑", ()
       expect(classifyPermission({ patterns: [t], action: "shell" }, false).reply, t).toBe("once")
     }
   })
+  test("启动、停止沙箱服务(二期面板按钮执行的那两条)也不在拦的那一列:照实记下现状,不是想要的行为(拆解 D 第 4 条:不拦、不扩大)", () => {
+    // 面板的帮助文字里写着「启动、停止沙箱服务的命令,哪种底座下工坊都不拦哈基米跑,只有规则文字在约束」。前半句靠这里钉着:
+    // 判定层只认 run 和 --yes,start / stop 落在「照常自动放行」那一边。拦不拦是拆解定过的,这条用例不替它改主意;
+    // 哪天判定层改了,这里会红,提醒把帮助文字和使用说明里那一句一起改
+    for (const t of [
+      "python sandbox.py start --root runtime/sandbox --json",
+      "python sandbox.py stop --root runtime/sandbox --json",
+    ]) {
+      expect(sb(t).sandbox, "现状是不拦:" + t).toBe(false)
+      expect(classifyPermission({ patterns: [t], action: "shell" }, true).reply, t).toBe("once")
+      expect(classifyPermission({ patterns: [t], action: "shell" }, false).reply, t).toBe("once")
+    }
+    // 引擎侧照样先问(规则表里有 sandbox.py 的 ask),不是直接放行
+    for (const t of ["python sandbox.py start --root runtime/sandbox --json", "python sandbox.py stop --root runtime/sandbox --json"]) {
+      expect(resolveBashEffect(t), "引擎不该直接 allow:" + t).toBe("ask")
+    }
+    // 后半句:规则文字写的是这个脚本只由面板的后端执行、Agent 不自己跑它(说的是整份脚本,自然连 start / stop 在内)。
+    // 那一段是提示词模板的最后一段,到收尾的反引号为止。正向的两句必须在这;反向的只防一种改坏 —— 把启动、停止说成 Agent 可以自己跑
+    // (那帮助文字里「同样只有规则文字在约束」就不成立了):按句看,提到启动、停止的那一句里不许出现放行的词(「不自己跑」不算)。
+    // 以后谁把规则写得更清楚(比如写上「启动、停止也去面板点按钮」「你不自己跑它,启动、停止也一样」),不该红
+    const page = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const head = "### 试运行沙箱(工坊硬规则)"
+    const from = page.indexOf(head)
+    expect(from, "规则文字里找不到「试运行沙箱(工坊硬规则)」那一段").toBeGreaterThanOrEqual(0)
+    const to = page.indexOf("`", from + head.length)
+    expect(to, "那一段规则后面找不到收尾的反引号").toBeGreaterThan(from)
+    const rule = page.slice(from, to)
+    expect(rule, "规则文字没说「你不自己跑它」").toContain("你不自己跑它")
+    expect(rule, "规则文字没说这个脚本只由面板的后端执行").toContain("只由工坊「试运行沙箱」面板的后端执行")
+    const permissive = rule.split("。").filter((s) => /start|stop|启动|停止/.test(s) && (/可以|允许|不妨|尽管|也行/.test(s) || s.split("不自己跑").join("").includes("自己跑")))
+    expect(permissive, "规则文字把启动、停止沙箱服务说成了 Agent 可以自己跑(帮助文字里说的是「同样只有规则文字在约束」):\n" + rule).toEqual([])
+  })
   test("运行器自己的 run 不算:npm / pnpm / yarn / bun / node,加上 uv / cargo / docker / go / deno / poetry / pipenv 紧跟的 run 都豁免(评审意见 13)", () => {
     for (const t of [
       "python sandbox.py doctor && npm run build",

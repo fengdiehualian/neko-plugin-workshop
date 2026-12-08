@@ -1,6 +1,6 @@
 // 假的 sandbox.py:给 test/sandbox-runner.test.ts 用,不需要 Python。
 //
-// 只模仿 forge 的命令行形状与事件行的形状(一行一个 JSON),不模仿它的业务 —— runner 不解析事件,
+// 只模仿 forge 的命令行形状与事件行的形状(一行一个 JSON),不模仿它的业务 —— runner 转给页面的路上不解析事件,
 // 这里要的是能稳定造出各种「进程与流」的形态:切在两块中间的多字节字符、exit 早于流关闭、
 // 会自己再起子进程的进程树、到点不退的进程。真的 forge 见 plugin-forge 的
 // skills/neko-plugin-sandbox/scripts/sandbox.py,各处对着的行号写在下面。
@@ -11,6 +11,7 @@
 // 靠的是 bun 把不认识的扩展名也当 JS 跑;单测本来就是用 bun test 跑的。
 //
 //   <bun> sandbox.py stop        --root <ROOT> --json
+//   <bun> sandbox.py start       --root <ROOT> --json
 //   <bun> sandbox.py plugin-add  --root <ROOT> --src <目录> --json
 //   <bun> sandbox.py run <插件> <入口> --root <ROOT> [--args <JSON>] [--timeout <秒>] [--yes] --json
 //
@@ -18,12 +19,18 @@
 //   stop-noconfirm     stop 发 ok、退 0,但不删 sandbox.json(forge 没确认进程退出时就是这样,sandbox.py:1075-1087)
 //   stop-fail          stop 发 fail、退 2
 //   stop-hang          stop 发一条 ok 之后挂着不退
+//   start-fail         start 发 fail、退 2,sandbox.json 照写、不删(forge 等不到 /health 时就是这样,sandbox.py:772-776)
+//   start-hang         start 先挂着不退,到点才发 ok(给时限、互斥、按 PID 停止用)
 //   fail-plugin-add    plugin-add 发 fail、退 2
+// run 的剧本(case.*)里有 reasonecho、reasonpart 两个:总结事件带原因标签,里面拼着第一个参数值(见 CASES.reason)
+// start(二期,服务状态的启停)真的往 <ROOT> 写两样:调用标记 fake-start-called(内容是自己的进程号;测试靠它核
+// 「面板没自己调过 start」)和 sandbox.json(七个键同真脚本,sandbox.py:768-770;进程号写自己的,端口读 <ROOT>/fake-port
+// 里的整数、没有就写 43117)。它不读 <ROOT>/config.json 是不是在:面板自己按它判、先于起进程。
 // 每个会挂着的剧本最多活 25 秒:用例没收住时也不留长期占着资源的进程(方案 10.5)。
 // 不调用 process.exit():它可能截断还没写完的 stdout,一律设 process.exitCode 等进程自己结束。
 
 import { spawn } from "node:child_process"
-import { existsSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -31,6 +38,10 @@ import { fileURLToPath } from "node:url"
 const SELF = fileURLToPath(import.meta.url)
 const LIFE_MS = 25_000
 const FIRST_SIX = ["doctor", "prepare", "install", "dry_load", "guard", "start"]
+const DEFAULT_PORT = 43117 // sandbox.py:47
+const STATE_FILE = "sandbox.json"
+const CALLED_FILE = "fake-start-called" // start 被调过的标记(内容是进程号)
+const PORT_FILE = "fake-port" // 里面是一个整数:假脚本往 sandbox.json 里写的端口
 
 function parse(argv) {
   const a = argv.slice(2)
@@ -41,6 +52,10 @@ function parse(argv) {
     else if (k === "--src") o.src = a[++i]
     else if (k === "--args") o.args = a[++i]
     else if (k === "--timeout") o.timeout = a[++i]
+    // start 的开关:真脚本都收,假脚本只记下名字(事件里的 argv 原样带着,用例据此核「面板没传」),用不上取值
+    else if (k === "--port") o.port = a[++i]
+    else if (k === "--python") o.python = a[++i]
+    else if (k === "--plugin-startup-timeout" || k === "--start-timeout") a[++i]
     else if (!k.startsWith("--")) o.pos.push(k)
   }
   return o
@@ -207,6 +222,26 @@ const CASES = {
     okLine("doctor")
     return 3
   },
+
+  // 总结事件带原因标签(data.reason)。宿主回的 error.code 是插件自己定的,forge 的 classify_run_failure 转成大写后当标签用
+  // (sandbox.py:1392、:1407):reasonecho 把收到的第一个参数值转成大写当标签;reasonpart 只取它中间的 14 个字(半截回显)。
+  // 参数只进 data.reason,不进 detail。给运行历史的「记摘要之前给原因标签过一遍换参数值」用(总审查意见第 18 条)
+  reason: (o, part) => {
+    for (const s of FIRST_SIX) okLine(s)
+    let first = ""
+    try {
+      first = String(Object.values(JSON.parse(o.args || "{}"))[0] ?? "")
+    } catch {
+      first = ""
+    }
+    emit("run", "fail", {
+      attribution: "plugin", exit_code: 10, http_status: 200,
+      data: { reason: part ? first.slice(4, 18) : first.toUpperCase(), ...seen(o) },
+    })
+    return 10
+  },
+  reasonecho: (o) => CASES.reason(o, false),
+  reasonpart: (o) => CASES.reason(o, true),
 }
 
 function cmdStop(o) {
@@ -228,6 +263,39 @@ function cmdStop(o) {
   // 确认退出才会删状态文件(sandbox.py:1076)
   rmSync(join(root, "sandbox.json"), { force: true })
   emit("stop", "ok", { duration_ms: 1, exit_code: 0, data: seen(o) })
+  return 0
+}
+
+/** start(二期,服务状态的启停)。照真脚本的 cmd_start(sandbox.py:748-780)的结局演,但不起宿主:
+ *  先写调用标记,再写 sandbox.json(七个键同真脚本,:768-770;进程号写自己的,端口读 <ROOT>/fake-port、没有就写 43117);
+ *  沙箱根里有 start-fail 就演「等不到 /health」:状态文件照写、发 fail 退 2、状态文件不删(:772-776);
+ *  有 start-hang 就先挂着不退,到点才发 ok。 */
+async function cmdStart(o) {
+  const root = resolve(o.root)
+  writeFileSync(join(root, CALLED_FILE), String(process.pid), "utf8")
+  let port = DEFAULT_PORT
+  try {
+    port = Number.parseInt(readFileSync(join(root, PORT_FILE), "utf8").trim(), 10)
+    if (!Number.isInteger(port)) port = DEFAULT_PORT
+  } catch {
+    port = DEFAULT_PORT
+  }
+  const logFile = join(root, "logs", `server-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Date.now()}.log`)
+  writeFileSync(join(root, STATE_FILE), JSON.stringify({
+    pid: process.pid,
+    port,
+    root,
+    repo: join(root, "repo"),
+    log: logFile,
+    mode: "start",
+    started_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+  }, null, 2), "utf8")
+  if (marker(root, "start-fail")) {
+    emit("start", "fail", { exit_code: 2, detail: `${o.timeout || 300}s 内 /health 未就绪，见 ${logFile}`, data: seen(o) })
+    return 2
+  }
+  if (marker(root, "start-hang")) await sleep(LIFE_MS)
+  emit("start", "ok", { duration_ms: 1, exit_code: 0, data: seen(o) })
   return 0
 }
 
@@ -262,6 +330,7 @@ async function main() {
   }
   if (o.cmd === "sticky-holder") return sleep(4_000).then(() => 0) // 攥着继承来的 stdout 活 4 秒
   if (o.cmd === "stop") return cmdStop(o)
+  if (o.cmd === "start") return cmdStart(o)
   if (o.cmd === "plugin-add") return cmdPluginAdd(o)
   if (o.cmd === "run") {
     // 入口 id 形如 case.ok:前缀之后是剧本名

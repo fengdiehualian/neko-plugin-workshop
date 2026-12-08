@@ -4,9 +4,10 @@
 //   const sandbox = createSandboxState()        // 调用方放模块级,一个工坊实例一个
 //   await startSandboxRunAsync(sandbox, input, ctx)  // 开始一次试运行,工坊的路由用这个(带确认时先把插件源码摘要算完)
 //   startSandboxRun(sandbox, input, ctx)        // 同步的那一个:核对、校验、起第一个阶段都在这一次调用里,给同步调用方和测试用
-//   sandboxRunSnapshot(sandbox, runId, since)   // 轮询用:进程状态 + 第 since 行之后的事件行
-//   await stopSandboxRun(sandbox, runId)        // 按 PID 停止本次试运行(杀整棵树)
+//   sandboxRunSnapshot(sandbox, runId, since)   // 轮询用:进程状态 + 第 since 行之后的事件行(试运行和启停的记录都认)
+//   await stopSandboxRun(sandbox, runId)        // 按 PID 停止本次试运行或这次启停(杀整棵树)
 //   killSandboxTreeSync(sandbox)                // 工坊退出时在 process.on("exit") 里调,只做同步的事
+//   startSandboxServiceOp(sandbox, action, ctx) // 启动 / 停止 / 重启沙箱服务(二期,方案 9.4):只由用户在面板上点按钮触发,同步返回
 //
 // input = { pluginRef: "ws:<工作区目录名>" | "sb:<插件 id>", entry, argsText?, timeoutSec?, confirmFor?, stages }
 // ctx   = { workshopRoot, config, env?, timeouts?, log?, digest?, pluginDigest? }
@@ -25,8 +26,14 @@
 //      bun 下起不来之后 child.exitCode 一直是 null,所以「这个阶段结束了没有」要自己记,不能拿 exitCode === null 当还活着。
 //   5. 杀掉进程不等于流关了:不在进程树里的进程(比如中间一层已经退出之后留下的 detached 孙进程)要是攥着 stdout,
 //      close 要等它退出才到。所以杀完之后是「等 close、最多 5 秒,等不到记 stopFailed」,不能直接当成已停止。
-//   6. 事件行里有 export:只存在内存里的当前记录中,不解析、不改写、不落盘。这个模块不调用 console.*,
-//      log 钩子只会收到阶段名、pid、退出码、耗时这类元信息,不会收到事件行、stderr 或命令行参数。
+//   6. 事件行里有 export:只存在内存里的当前记录中,转给页面的路上不解析、不改写;一次试运行结束时解析一遍、
+//      只提取白名单字段做一条摘要(运行历史,见 finishRun),行本身不落盘。这个模块不调用 console.*,
+//      log 钩子只会收到阶段名、pid、退出码、耗时、runId 这类元信息,不会收到事件行、stderr 或命令行参数。
+//   7. 启停沙箱服务(二期,方案 9.4 的「操作」:启动、停止、重启)和试运行走同一套起进程、切行、杀树,记录分开放
+//      (state.svc,不顶掉 state.cur 里上一次试运行的事件行)。启停只有用户在面板上点了按钮才会开始(工坊的路由只在那一个
+//      POST 里调 startSandboxServiceOp),这个模块里没有任何自己发起启停的路径。启停的记录同样只在内存里:不落盘、不进日志、
+//      不进运行历史(历史只记试运行),命令的事件行和 stderr 只经内存交给页面。启停和试运行同一时刻只许一个在跑,两个方向都拦
+//      (startSandboxRun 和 startSandboxServiceOp 各看一眼对方的记录)。
 //
 // 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组)。杀树是「先沿 /proc/<pid>/stat 的 PPid 把后代
 // 收集齐,再一起发信号」:阶段进程那一组整组发,自己换过组的后代(setsid / setpgid 出去的)按组或逐个发 ——
@@ -42,9 +49,12 @@ import { promises as fsp } from "node:fs"
 import { createRequire } from "node:module"
 import { constants as osConstants } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+// 共享模块的 createSandboxState 是「一次试运行的事件状态」;本模块自己也导出一个同名函数(调用方持有的那份状态),
+// 所以引进来时换个名字
 import {
-  SANDBOX_EVENT_SCHEMA, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS, SANDBOX_RUN_STAGE_LIMIT_MIN,
-  createSandboxLineSplitter,
+  SANDBOX_EVENT_SCHEMA, SANDBOX_HISTORY_MAX, SANDBOX_HISTORY_REASON_HELD, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS,
+  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, applySandboxLine, createSandboxLineSplitter,
+  createSandboxState as createSandboxEventState, extractSandboxRunSummary, judgeSandboxRun, maskSandboxReasonLabel, pushSandboxHistory,
 } from "./sandbox-events.mjs"
 
 // forge 的脚本与钉版清单在哪。语料根的口径与 workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 一致,
@@ -69,6 +79,9 @@ const DEFAULT_LIMITS = {
   stopMs: STAGE_LIMIT_MS.stop,
   pluginAddMs: STAGE_LIMIT_MS["plugin-add"],
   runMs: STAGE_LIMIT_MS.run,
+  // 单独启动沙箱服务(启停):forge 等就绪默认 300 秒(sandbox.py:3048 的 --timeout),留 30 秒给解释器启动和收尾。
+  // 到点之前让 forge 自己报「未就绪」退 2,比被工坊杀掉说得清
+  startMs: 330_000,
   stopWaitMs: 5_000,        // 杀树之后等 close,最多这么久;还没结束就记 stopFailed
   yesGrantMs: 15 * 60_000,  // 一次性 --yes 许可的有效期
 }
@@ -78,9 +91,10 @@ const MAX_CHARS = 2_000_000
 /** stderr 只留最后这么多字(与引擎输出尾巴同量,wb-studio.mjs 的 eat())。 */
 const STDERR_TAIL_CHARS = 4000
 
-const PLUGIN_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/ // 与 forge 的 plugin-add 同规则(sandbox.py:430)
-const WS_DIR_RE = /^[A-Za-z0-9_.\-]{1,64}$/
-const ENTRY_ID_RE = /^[\p{L}\p{N}_.\-]{1,128}$/u
+// 这三条也导出给参数预设用(sandbox-presets.mjs):预设按「插件 + 入口」存,形状的规则和试运行是同一个,不另抄一份
+export const PLUGIN_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/ // 与 forge 的 plugin-add 同规则(sandbox.py:430)
+export const WS_DIR_RE = /^[A-Za-z0-9_.\-]{1,64}$/
+export const ENTRY_ID_RE = /^[\p{L}\p{N}_.\-]{1,128}$/u
 
 /** 信号名 → 信号号(如 SIGTERM: 15)。取不到就当一张空表。 */
 const SIGNAL_NUMBERS = (osConstants && osConstants.signals) || {}
@@ -230,12 +244,12 @@ function readEventVersion(text) {
  *  fetch_corpus.cjs:399-409);树哈希对得上时它退 0,多出来的文件原样留着。所以对不上要先删文件夹,多出来的文件要自己删。
  *  每句以 😢 开头(方案 6.1 的文案):面板把这句话原样放进提示条,图标和文字要同时在,状态不只靠竖线的颜色。 */
 const FORGE_TEXT = {
-  missing: () => "😢 还没取到 forge:在工坊文件夹里打开命令行,运行下面这一行,完成后再点「刷新」。",
+  missing: () => "😢 还没取到 forge:打开命令行,运行下面这一行,完成后再点「🔄 刷新」。",
   too_old: () => "😢 工坊钉住的 forge 版本里没有「试运行」功能:需要把钉版升到带这个功能的提交。请把这句话转给维护工坊的人。",
   newer: (f) => `😢 forge 比这个面板新(版本串:${f.eventVersion}):请更新工坊,不用动 forge。`,
   mismatch: (f) =>
     `😢 forge 文件夹里的源码和钉版对不上(可能被改过):工坊不会运行它。重新取一次不会覆盖已有的文件,` +
-    `要先把 ${f.srcDir} 这个文件夹整个删掉,再运行下面这一行,完成后再点「刷新」。`,
+    `要先把 ${f.srcDir} 这个文件夹整个删掉,再运行下面这一行,完成后再点「🔄 刷新」。`,
   // 钉版清单和语料锁冲突时,带不带 --check 都是退 2、什么都不改(pull_pinned.cjs:109、:129):重新取一次解决不了。
   // 括号里是核对脚本自己的第一句(给维护的人看),去掉它加的「FAIL 」标签
   conflict: (f) =>
@@ -244,7 +258,7 @@ const FORGE_TEXT = {
   error: (f) => `😢 没法核对 forge:工坊不会运行它。${f.note}`,
   extra_files: (f) =>
     "😢 forge 文件夹里有核对不到的文件(可能是缓存,也可能是别的程序放进来的):工坊不会运行它。" +
-    `多出来的是:${f.extraFiles.join("、")}。重新取一次 forge 不会删掉它们:确认不是你放的之后,删掉它们再点「刷新」。`,
+    `多出来的是:${f.extraFiles.join("、")}。重新取一次 forge 不会删掉它们:确认不是你放的之后,删掉它们再点「🔄 刷新」。`,
 }
 
 /**
@@ -720,6 +734,10 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
     prepareExternal: `${py} ${sc} prepare --root ${root} --repo "<N.E.K.O 源码文件夹>"`,
     sync: `${py} ${sc} sync --root ${root}`,
     install: canInstall ? `${py} ${sc} install --root ${root}` : "",
+    // 停止沙箱服务、带 --force(二期,总审查意见第 14 条):forge 读不到进程的命令行时拒绝停止,要人核对端口归属之后带 --force 重跑
+    // (sandbox.py:1066-1070)。面板自己发的停止不带 --force(stageArgv),这一行只给文字:停止被 forge 拒绝时页面把它写出来,
+    // 由你自己到命令行里跑(不给按钮,面板不替你按)。和别的整行命令一样不带 --json:人读的输出
+    stopForce: `${py} ${sc} stop --root ${root} --force`,
     // 撤掉放进沙箱的插件(sandbox.py:3031-3035)。只复制、不执行;id 不合法就不给命令
     pluginRm: (id) => (PLUGIN_ID_RE.test(String(id)) ? `${py} ${sc} plugin-rm --root ${root} --id "${id}"` : ""),
     // 单独跑一次干装载(forge 的第 0 步,F/SKILL.md:103):第 4 步的说明被 forge 截在 400 字时(sandbox.py:1839),靠它看完整报告。
@@ -740,9 +758,13 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
 
 /** 调用方持有的状态:cur 是最近一次试运行的记录(开始新的一次就整体替换),grant 是手里那张没用掉的 --yes 许可。
  *  用来换过 --yes 的那些 runId 记在 usedGrants 里(只留最近几个):同一个确认再来一次时,好说清是「已经用过了」,
- *  而不是「换了参数或超时」。三样都只在内存里:不进配置、不落盘,工坊重启即清空。 */
+ *  而不是「换了参数或超时」。history 是运行历史(二期,方案 9.1):每跑完一次多一条摘要,新的在前,
+ *  最多留 SANDBOX_HISTORY_MAX 条,只收白名单字段(共享模块的 extractSandboxRunSummary)—— 没有事件行、export、
+ *  detail、stderr、参数值。svc 是最近一次启停沙箱服务的记录(二期,方案 9.4:启动 / 停止 / 重启;下一次启停开始就整体替换),
+ *  和 cur 分开放,不顶掉上一次试运行的事件行;启停不进运行历史。
+ *  几样都只在内存里:不进配置、不落盘,工坊重启即清空。 */
 export function createSandboxState() {
-  return { cur: null, grant: null, usedGrants: [] }
+  return { cur: null, grant: null, usedGrants: [], history: [], svc: null }
 }
 
 const CONFIRM_EXPIRED = "确认已失效(换了插件、入口或参数,或者超过 15 分钟):请先不带确认再跑一次。"
@@ -813,8 +835,11 @@ export function startSandboxRun(state, input, ctx) {
     return reject(400, "只有工作区里的插件才要放进沙箱;沙箱里已有的插件直接试运行。")
   }
 
-  // 2. 同一时刻只允许一次试运行(方案 6.7):forge 的状态文件、端口挑选、产物清理都不是为并发设计的
-  if (state.cur && state.cur.alive) return reject(429, "已有一次试运行在进行,等它结束或者先停止它")
+  // 2. 同一时刻只允许一次试运行(方案 6.7):forge 的状态文件、端口挑选、产物清理都不是为并发设计的。
+  //    有启停在跑时同样不起(二期,两个方向都拦):启停和试运行链里的「先停服务」会同时动同一个 sandbox.json 和同一个端口。
+  //    429 多带一个机器能读的 code:页面按它说不同的话(这两种原因各有一句)
+  if (state.cur && state.cur.alive) return reject(429, "已有一次试运行在进行,等它结束或者先停止它", { code: "trial_running" })
+  if (state.svc && state.svc.alive) return reject(429, "沙箱服务正在启动或停止,等它完成再试运行", { code: "service_busy" })
 
   // 3. forge 核对:三道都过、版本正好,才往下走
   const forge = checkSandboxForge(ctx.workshopRoot, env, limits)
@@ -841,6 +866,9 @@ export function startSandboxRun(state, input, ctx) {
   }
   const run = {
     id: `sb_${randomBytes(9).toString("base64url")}`,
+    // 这份记录是哪一种:trial 是试运行,service 是启停沙箱服务(startSandboxServiceOp 建的)。按 id 找记录的两条路共用,
+    // 页面按它分清轮询应答里的 run 是哪一种
+    kind: "trial",
     pluginRef: req.pluginRef, pluginId: target.id, entry: req.entry, timeoutSec: timeout.timeoutSec, yesUsed,
     // 不带确认的那次由 startDigest 在后台填;带确认的那次就是上面核对过的那一个
     argsHash, pluginDigest,
@@ -883,6 +911,85 @@ export async function startSandboxRunAsync(state, input, ctx) {
   return startSandboxRun(state, input, { ...ctx, pluginDigest })
 }
 
+/** 给人看的「动作原值」:字符串原样,别的按 JSON 写;最多 40 个字。这句话会原样显示在页面上,不把一个超长的值回显出来。 */
+function showAction(action) {
+  let text
+  try {
+    text = typeof action === "string" ? action : String(JSON.stringify(action))
+  } catch {
+    text = String(action)
+  }
+  return text.length > 40 ? text.slice(0, 40) + "…" : text
+}
+
+/**
+ * 启动 / 停止 / 重启沙箱服务(二期,方案 9.4 的「操作」)。只有用户在面板上点按钮才会走到这儿:工坊的路由在那一个 POST 里调它,
+ * 这个模块里没有别的调用方,也没有任何自己发起的路径。
+ * 同步返回:{ ok: true, op } 或 { ok: false, status, error, code?, forge? },形状同 startSandboxRun 的返回。
+ * op 是给页面的操作对象(publicSandboxRun 的那个形状,kind 是 "service",多一个 action),页面拿 op.id 去轮询
+ * GET /api/sandbox/run?id=<opId>&since=N(和试运行同一个接口)。
+ * 按这个顺序判,任何一条不过都不起进程:
+ *   400  动作不是 start / stop / restart(「不认识这个动作:<原值>」)。阶段队列只从共享模块的 SANDBOX_SERVICE_ACTIONS 取,不收客户端给的阶段名
+ *   429  有试运行在跑(code: trial_running);有启停在跑(code: service_busy)
+ *   503  forge 核对没过(三道,和试运行同一个调用;带 forge)
+ *   400  沙箱配置(<ROOT>/config.json)读不动;启动、重启时沙箱还没准备过;停止时没有 sandbox.json(没有可停的)。
+ *        这几条 forge 都会以退出码 2 收场、一行事件都读不出来,所以工坊自己先判,在起进程之前拦下
+ * 执行的是 forge 的 sandbox.py start --json 和 stop --json,一条命令一行事件;不传 --port、--python、--timeout、
+ * --plugin-startup-timeout、--no-isolate-home、--force(理由见 stageArgv)。重启是先 stop、再 start:沙箱根里没有 sandbox.json
+ * 时跳过停止(和试运行链同一个规矩,见 startNextStage),所以服务没在跑时重启就是启动。
+ * 记录放在 state.svc:和 state.cur(最近一次试运行)分开放,不顶掉上一次试运行的事件行;下一次启停开始就整体替换。
+ * 不动手里那张 --yes 许可:它绑的是插件、入口、参数和插件源码摘要,和沙箱服务在不在无关(启停不登记许可,也不作废它)。
+ */
+export function startSandboxServiceOp(state, action, ctx) {
+  if (!state || typeof state !== "object") throw new TypeError("startSandboxServiceOp:state 要由调用方持有并传入(createSandboxState())")
+  if (!ctx || !ctx.workshopRoot) throw new TypeError("startSandboxServiceOp:ctx.workshopRoot(工坊根目录)必填")
+  const config = ctx.config || {}
+  const env = ctx.env || process.env
+  const limits = { ...DEFAULT_LIMITS, ...(ctx.timeouts || {}) }
+  const reject = (status, error, extra) => ({ ok: false, status, error, ...(extra || {}) })
+
+  // 1. 动作:只认那三个(键是对象自己的,不从原型上摸)
+  const queue = typeof action === "string" && Object.prototype.hasOwnProperty.call(SANDBOX_SERVICE_ACTIONS, action)
+    ? SANDBOX_SERVICE_ACTIONS[action] : null
+  if (!queue) return reject(400, `不认识这个动作:${showAction(action)}`)
+  const wantStart = queue.includes("start")
+
+  // 2. 同一时刻只许一个在跑(两个方向都拦):启停和试运行链里的「先停服务」会同时动同一个 sandbox.json 和同一个端口
+  if (state.cur && state.cur.alive) return reject(429, "试运行进行中,完成后再启停沙箱服务", { code: "trial_running" })
+  if (state.svc && state.svc.alive) return reject(429, "已有一次启停在进行,等它结束或者先停止它", { code: "service_busy" })
+
+  // 3. forge 核对:三道都过、版本正好,才往下走
+  const forge = checkSandboxForge(ctx.workshopRoot, env, limits)
+  if (!forge.ok) return reject(503, forge.error, { forge })
+
+  // 4. 沙箱配置与状态文件:都在起进程之前判。「沙箱还没准备好」那句和试运行路由里是同一句
+  const paths = resolveSandboxPaths(ctx.workshopRoot, config)
+  const sb = readSandboxConfig(paths.root)
+  if (sb.broken) return reject(400, `读不到沙箱配置:${sb.broken}`)
+  if (wantStart && !sb.exists) return reject(400, "沙箱还没准备好,先按面板里的命令准备再运行。")
+  if (!wantStart && !existsSync(join(paths.root, "sandbox.json"))) return reject(400, "沙箱服务没有在跑的记录,没有可停的。")
+
+  // 5. 建记录、起第一个阶段。形状同试运行的记录,少试运行才有的那几样(插件、入口、参数、最长等待、源码摘要)
+  const op = {
+    id: `sb_${randomBytes(9).toString("base64url")}`,
+    kind: "service",
+    action,
+    yesUsed: false,
+    pid: null, startedAt: Date.now(), endedAt: null, alive: true,
+    exitCode: null, spawnError: "", stopped: false, timedOut: false, stopFailed: "",
+    stage: "", stageAborted: "", stages: [],
+    overflow: false, droppedLines: 0, lines: [], stderrTail: "",
+    // 以下都是内部字段,publicSandboxRun() 不会带出去
+    _state: state, _queue: [...queue], _cur: null, _chars: 0, _chunks: 0,
+    _python: paths.python, _script: forge.script, _root: paths.root, _env: sandboxChildEnv(env), _limits: limits,
+    _log: typeof ctx.log === "function" ? ctx.log : null,
+  }
+  state.svc = op
+  log(op, `启停开始 动作=${action}`)
+  startNextStage(op)
+  return { ok: true, op: publicSandboxRun(state, op) }
+}
+
 /** 不带 --yes 的那一次:插件源码摘要和进程同时在后台算,算完记到这次试运行上。
  *  退 20 的那一刻还没算完的,许可等它算完再登记(finishRun / settleGrant);算不出来(空串)的不登记 ——
  *  宁可让用户再跑一次,也不发一张没核过代码的许可。 */
@@ -914,9 +1021,12 @@ function registerGrant(run) {
 /** 每个阶段的命令行(数组形式,不经 shell)。
  *  --json 放在子命令后面;空参数不传 --args。
  *  不传 --port、--python、--start-timeout、--plugin-startup-timeout、--no-isolate-home、--keep、--keep-days:
- *  --python 是「宿主用哪个解释器」,传了会盖掉沙箱自己的 .venv;--keep-days 保持 forge 默认的 7 天。 */
+ *  --python 是「宿主用哪个解释器」,传了会盖掉沙箱自己的 .venv;--keep-days 保持 forge 默认的 7 天。
+ *  start(单独启动沙箱服务,启停用)同理只带 --root 和 --json;stop 不带 --force —— 那是 forge 说「确认进程号仍属于沙箱服务之后
+ *  再用」的开关(sandbox.py:1066-1070),面板不替你按。 */
 function stageArgv(run, name) {
   if (name === "stop") return [run._script, "stop", "--root", run._root, "--json"]
+  if (name === "start") return [run._script, "start", "--root", run._root, "--json"]
   if (name === "plugin-add") return [run._script, "plugin-add", "--root", run._root, "--src", run._src, "--json"]
   const argv = [run._script, "run", run.pluginId, run.entry, "--root", run._root, "--json"]
   if (run._argsText) argv.push("--args", run._argsText)
@@ -928,7 +1038,9 @@ function stageArgv(run, name) {
 function startNextStage(run) {
   if (!run._queue.length) return finishRun(run)
   const name = run._queue.shift()
-  // 没有状态文件 = 没有沙箱服务在跑的记录:这一步不用做,也不记进 stages(第一次试运行、或服务早就停了)
+  // 没有状态文件 = 没有沙箱服务在跑的记录:这一步不用做,也不记进 stages(第一次试运行、或服务早就停了)。
+  // 重启(启停)走的是同一句:服务没在跑时跳过停止、直接启动。「停止」那一个动作到不了这儿 —— 没有状态文件时
+  // startSandboxServiceOp 在起进程之前就回了 400
   if (name === "stop" && !existsSync(join(run._root, "sandbox.json"))) return startNextStage(run)
   const st = { name, startedAt: Date.now(), endedAt: null, exitCode: null }
   run.stages.push(st)
@@ -976,7 +1088,8 @@ function onStdout(run, cur, chunk) {
   for (const line of cur.splitter.push(text)) pushLine(run, cur.st.name, line)
 }
 
-/** 每一行原样存:后端不解析、不改写、不补字段,JSON.parse 是页面的事。
+/** 每一行原样存:转给页面的路上后端不解析、不改写、不补字段,JSON.parse 是页面的事;一次试运行结束时,
+ *  后端为了记运行历史会把这些行解析一遍,只提取白名单字段(见 finishRun)。
  *  超过上限就不再存,只记数。代价是排在后面的总结事件可能存不下来,结论会退化成「事件流没走完」,所以 overflow 要带给页面。 */
 function pushLine(run, stage, text) {
   if (run.overflow) {
@@ -1046,19 +1159,106 @@ function closeStage(run, cur, code, spawnError) {
       return finishRun(run)
     }
   }
+  // 启停的记录(启动、停止、重启)也走上面这一段:重启时停止没成功就到此为止、不起启动。单独启动不核对状态文件 ——
+  // 命令结束就完了(等不到就绪时 forge 自己停掉进程、退 2,那条事件是 fail),服务现在在不在由面板的探测说
   return startNextStage(run)
 }
 
 function finishRun(run) {
   const last = run.stages[run.stages.length - 1]
-  // forge 用退出码 20 说「试运行保护要求先确认」:从退出码登记一张一次性许可,不解析事件流(方案 6.9)
-  if (!run.yesUsed && !run.stopped && !run.timedOut && !run.spawnError && last && last.name === "run" && last.exitCode === 20) {
+  // forge 用退出码 20 说「试运行保护要求先确认」:从退出码登记一张一次性许可,不解析事件流(方案 6.9)。
+  // 启停的记录走不到这儿(它最后一个阶段不会是 run),kind 上再拦一道
+  if (run.kind === "trial" && !run.yesUsed && !run.stopped && !run.timedOut && !run.spawnError && last && last.name === "run" && last.exitCode === 20) {
     // 摘要是和进程同时在后台算的:进程退得比摘要快时就先记一笔,摘要到了再登记(settleGrant)
     if (run._digest) run._grantPending = true
     else registerGrant(run)
   }
   run.alive = false
   run.endedAt = Date.now()
+  // 运行历史只记试运行:启停不是试运行,不进历史
+  if (run.kind === "trial") recordHistory(run)
+}
+
+/** 一次试运行结束,记一条运行历史(二期,方案 9.1)。必须在 alive 置假、endedAt 记下之后调:结论要按「进程已结束」算。
+ *  做法:建一个新的事件状态,把这次存下的行逐行并进去,再下结论、提取摘要 —— 页面在同一份数据上下的是同一个结论。
+ *  历史不依赖页面开着:关掉页面、刷新页面、接着跑下一次,记录都在。
+ *  结论对象和那个临时的事件状态(里面带着事件原文)用完即丢,不挂在任何长期存在的变量上;推进历史的只有那条摘要。
+ *  摘要里取自事件的只有白名单字段;其中原因标签(data.reason)单独过一遍换参数值(maskSandboxReasonLabel,共享模块的;复现包和
+ *  「让 AI 帮我修」的任务文本里是同一件事):forge 把宿主回的 error.code 转成大写后当标签用,插件自己定得了一部分,里面可能带着
+ *  参数的内容,而运行历史只留键名、不留值。后端这时手里有参数原文(记在这次运行上的那个内部字段),换完参数原文不进摘要;
+ *  标签里留着长参数值的半截、换不掉的,整条原文不记,只记那一句占位。换下来的原文和参数原文都不写日志。
+ *  「参数的键名」:这次没带参数时记 null,带了参数时记键名(空数组是带了参数、是空对象)—— 页面把这两种分两句说。
+ *  记历史是给 state.history 赋一个新数组(pushSandboxHistory 的返回),不在原来的数组上头插。
+ *  整段包在 try / catch 里:finishRun() 跑在子进程 close 的事件处理器里,这里抛错会把整个工坊进程带下去。
+ *  提取失败就算了 —— 这一次不进历史,只写一句不带内容的日志;前面的许可登记、alive、endedAt 已经做完,不受影响。 */
+function recordHistory(run) {
+  const state = run._state
+  try {
+    const st = createSandboxEventState()
+    for (const line of run.lines) applySandboxLine(st, line.text, line.stage, line.n)
+    const proc = publicSandboxRun(state, run)
+    const argsText = typeof run._argsText === "string" ? run._argsText : ""
+    const summary = extractSandboxRunSummary(judgeSandboxRun(st, proc), proc, argsText ? sandboxArgKeys(argsText) : null)
+    const label = maskSandboxReasonLabel(summary.reason, argsText)
+    summary.reason = label.held ? SANDBOX_HISTORY_REASON_HELD : label.text
+    state.history = pushSandboxHistory(state.history, summary, SANDBOX_HISTORY_MAX)
+    log(run, `已记入运行历史 ${run.id}`)
+  } catch (e) {
+    // 只写错误的类型:错误信息里可能带着解析对象的片段,不写
+    const kind = e && typeof e.name === "string" && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "Error"
+    log(run, `提取运行摘要失败:${kind}`)
+  }
+}
+
+/** 运行历史里记的「参数的键名」:参数原文最外层的键,按书写顺序。只留键名,值永远不留(值里可能有隐私)。
+ *  原文不是 JSON 对象就当没有,给空数组(按理到不了这儿:开始试运行时 normalizeSandboxArgs 已经校验过)。
+ *  先后按原文里出现的先后,不直接用 Object.keys:JSON 解析会把纯数字的键(像 "2")提到最前、按数值排,别的键才按书写顺序 ——
+ *  遇到这种参数,历史里键名的先后就和用户写的不一样了。
+ *  做法:JSON.parse 认一遍,键名只认它给出的;再扫一遍原文记下最外层键名出现的先后(topLevelKeyOrder)。两边的个数对不上
+ *  (扫到一半认不出)就退回 Object.keys 的顺序 —— 名字还是那些,只是先后不保证。 */
+export function sandboxArgKeys(argsText) {
+  let parsed
+  try { parsed = JSON.parse(typeof argsText === "string" ? argsText : "") } catch { return [] }
+  if (!isPlainObject(parsed)) return []
+  const keys = Object.keys(parsed)
+  const order = topLevelKeyOrder(argsText)
+  if (!order) return keys
+  const have = new Set(keys)
+  const out = []
+  for (const k of order) if (have.has(k) && !out.includes(k)) out.push(k)
+  return out.length === keys.length ? out : keys
+}
+
+/** 扫一份已经解析成功的 JSON 对象原文,按出现的先后记最外层的键名:text 是那份原文(一个 JSON 对象)。
+ *  只认紧跟冒号的字符串,而且只认最外层一层的:里层对象、数组里的键不算,值里的字符串不算(值的后面只能是逗号或右括号)。
+ *  字符串按 JSON 的规矩找到结尾(反斜杠跳两个字符),键名按 JSON.parse 解出来的记(原文里用转义写的,记成解出来的那个字)。
+ *  认不出(字符串没找到结尾、键名解不出来)返回 null,调用方退回 Object.keys 的顺序。 */
+function topLevelKeyOrder(text) {
+  const keys = []
+  try {
+    let depth = 0
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (ch === '"') {
+        let j = i + 1
+        while (j < text.length) {
+          if (text[j] === '"') break
+          j += text[j] === "\\" ? 2 : 1
+        }
+        if (j >= text.length) return null
+        if (depth === 1) {
+          let k = j + 1
+          while (k < text.length && /\s/.test(text[k])) k++
+          if (text[k] === ":") keys.push(String(JSON.parse(text.slice(i, j + 1))))
+        }
+        i = j
+      } else if (ch === "{" || ch === "[") depth++
+      else if (ch === "}" || ch === "]") depth--
+    }
+  } catch {
+    return null
+  }
+  return keys
 }
 
 /** 到点了:走杀树流程,记 timedOut(不记 stopped),链到此为止。 */
@@ -1225,18 +1425,31 @@ function isLive(cur) {
   return !!c && !cur.done && typeof c.pid === "number" && c.exitCode === null && c.signalCode === null
 }
 
+/** 按 id 找记录:先在最近一次试运行里找,找不到再在最近一次启停里找。轮询和按 PID 停止两条路共用。 */
+function recordById(state, id) {
+  const cur = state ? state.cur : null
+  if (cur && cur.id === id) return cur
+  const svc = state ? state.svc : null
+  return svc && svc.id === id ? svc : null
+}
+
+/** 按 id 找不到记录时那句 404。实例里只做过启停、没跑过试运行时,说启停的那句;其余照旧说试运行的那句(调用方多半在停一次试运行)。 */
+function recordGoneError(state) {
+  return state && !state.cur && state.svc ? "这次启停的记录已经没了" : "这次试运行的记录已经没了"
+}
+
 /**
- * 按 PID 停止本次试运行。只认 runId,不接收客户端给的 pid。
+ * 按 PID 停止本次试运行,或者这次启停。只认 id(runId),不接收客户端给的 pid。
  * 应答:{ ok: true, stopped: true, pid } / { ok: true, stopped: false, note: "已经结束了" } /
  *       { ok: true, stopped: false, pid, stopFailed }(杀了但没等到结束)/ { ok: false, status: 404, error }。
- * stopped 为真只表示进程是被这次停止结束的:之前有没有发出总结事件这里不看(模块不解析事件流),页面按事件下结论,
+ * stopped 为真只表示进程是被这次停止结束的:之前有没有发出总结事件这里不看(按停止这条路不看事件流),页面按事件下结论,
  * 所以收尾的那句话不能替页面说「没有结果」。
  */
 export function stopSandboxRun(state, runId) {
   return new Promise((resolve) => {
-    const run = state ? state.cur : null
-    if (!run || run.id !== runId) {
-      resolve({ ok: false, status: 404, error: "这次试运行的记录已经没了" })
+    const run = recordById(state, runId)
+    if (!run) {
+      resolve({ ok: false, status: 404, error: recordGoneError(state) })
       return
     }
     const cur = run._cur
@@ -1274,30 +1487,37 @@ export function stopSandboxRun(state, runId) {
  * 非 Windows 不走 killTree 那条「SIGTERM → 3 秒后 SIGKILL」:退出门禁跑的时候定时器不会再触发,
  * 那个 3 秒的宽限等于永远等不到,所以直接给整棵树 SIGKILL —— 同样先沿 /proc 把后代收集齐(另起会话的孙进程
  * 按组发信号到不了,得点名),读 /proc 是同步的,退出门禁里做得完。
- * 返回这次请它收掉的 pid(没有在跑的阶段就是空数组),给调用方写日志用。
+ * 返回这次请它收掉的 pid(没有在跑的阶段就是空数组),给调用方写日志用:最近一次试运行的和最近一次启停的都算,
+ * 两份记录各收各的(正常情况下同一时刻只有一份在跑,两份都活着只出现在「杀了但没等到流关」这类没收干净的现场)。
  * 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到,页面上的停止按钮才是主要手段。
  */
 export function killSandboxTreeSync(state) {
-  const run = state ? state.cur : null
-  if (!run || !run.alive) return []
-  const cur = run._cur
-  if (!isLive(cur)) return []
-  const pid = cur.child.pid
-  if (process.platform === "win32") killTree(cur.child)
-  else {
-    const tree = procTree([pid])
-    if (tree && tree.size) signalTree(pid, tree, "SIGKILL")
-    else signalGroup(cur.child, "SIGKILL")
+  const pids = []
+  for (const run of [state ? state.cur : null, state ? state.svc : null]) {
+    if (!run || !run.alive) continue
+    const cur = run._cur
+    if (!isLive(cur)) continue
+    const pid = cur.child.pid
+    if (process.platform === "win32") killTree(cur.child)
+    else {
+      const tree = procTree([pid])
+      if (tree && tree.size) signalTree(pid, tree, "SIGKILL")
+      else signalGroup(cur.child, "SIGKILL")
+    }
+    pids.push(pid)
   }
-  return [pid]
+  return pids
 }
 
-/** 给页面的进程状态(轮询应答里的 run 对象)。内部字段一律不带出去。 */
+/** 给页面的进程状态(轮询应答里的 run 对象;启停的操作对象也是它)。内部字段一律不带出去。 */
 export function publicSandboxRun(state, run) {
   if (!run) return null
   const g = state.grant
   return {
     id: run.id,
+    // 这份记录是哪一种:trial 试运行,service 启停沙箱服务(后者多一个 action: start / stop / restart)
+    kind: run.kind,
+    action: run.action,
     pid: run.pid,
     startedAt: run.startedAt,
     endedAt: run.endedAt,
@@ -1325,10 +1545,11 @@ export function publicSandboxRun(state, run) {
   }
 }
 
-/** 轮询用:run 不是当前这次时回 404(记录只留最近一次,开始新的一次旧的就没了)。since 是「第几行之后」。 */
+/** 轮询用:试运行和启停的记录都认(先在最近一次试运行里找,再在最近一次启停里找)。id 不是当前留着的记录时回 404
+ *  (试运行的记录只留最近一次,启停的也是:开始新的一次,旧的就没了)。since 是「第 since 行之后」。 */
 export function sandboxRunSnapshot(state, runId, since = 0) {
-  const run = state ? state.cur : null
-  if (!run || run.id !== runId) return { ok: false, status: 404, error: "这次试运行的记录已经没了" }
+  const run = recordById(state, runId)
+  if (!run) return { ok: false, status: 404, error: recordGoneError(state) }
   const from = Number.isInteger(since) && since > 0 ? since : 0
   return { ok: true, run: publicSandboxRun(state, run), lines: run.lines.slice(from), stderrTail: run.stderrTail }
 }
