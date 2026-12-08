@@ -7876,7 +7876,9 @@ async function checkUpdate() {
       new Promise((_, rej) => setTimeout(() => rej(new Error("检查超时(网络无响应)")), 18000)),
     ])
     updateState.checkedAt = Date.now()
-    if (!list.length) throw new Error("GitHub 与码云都没取到版本信息(检查网络或加速器)")
+    // v1.2.88 及以前的说法只提网络:从 v1.2.89 起安装包超过码云单个附件的上限,码云发布页不再提供 Setup.exe,
+    // 只能访问码云的用户同样会走到这里,所以要连同原因一起说
+    if (!list.length) throw new Error("GitHub 与码云都没取到版本信息:v1.2.89 起安装包只在 GitHub 发布(码云放不下),请检查能不能打开 GitHub,或加速器")
     const top = list.map((s) => s.version).sort((a, b) => cmpVersion(b, a))[0]
     // 信任根:只认「说的是本次目标版本」的清单(issue #3)。
     // 低版本的合法清单绝不能拿来给高版本背书 —— 那正是「劫持一端谎报高版本 + 附一张旧真签名」的骗法。

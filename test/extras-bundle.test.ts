@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -52,7 +53,12 @@ function resolvePython(): { path: string; why: string } {
 const PY = resolvePython()
 const pyTest = !PY.path && process.env.WB_TEST_ALLOW_SKIP === "1" ? test.skip : test
 const PY_ARGS = ["-I", "-B"]              // -B 不写字节码:不在仓库的 workbench/__pycache__ 里留 .pyc
-const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" }
+// 每段 Python 里的临时目录都建在这一个文件夹里,整个文件跑完一起删。以前各段各建各的、没人删,系统临时目录里
+// 每跑一次就多出一百多个 neko_extras_t_ 文件夹(每个上千个小文件)。tempfile 先看 TMPDIR,再看 TEMP、TMP,三个都指过去
+const PY_TMP = PY.path ? mkdtempSync(join(tmpdir(), "neko_extras_")) : ""
+const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1",
+  ...(PY_TMP ? { TMPDIR: PY_TMP, TEMP: PY_TMP, TMP: PY_TMP } : {}) }
+afterAll(() => { if (PY_TMP) rmSync(PY_TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
 
 const PRELUDE = String.raw`
 import sys, os, json, hashlib, tempfile, shutil, io, lzma, tarfile, subprocess

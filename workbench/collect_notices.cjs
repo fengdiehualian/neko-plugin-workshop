@@ -368,6 +368,11 @@ lines.push("| `_tools/git/` | Git for Windows 的官方便携版 MinGit(版本 "
   + ",官方 zip `" + (exGit && exGit.archive ? String(exGit.archive) : "?") + "` 原样,不重打包,sha256 " + exShort(exGit && exGit.sha256) + ");**GPL-2.0**(带 Git for Windows 的例外条款)。"
   + "它自带的第三方组件(curl、OpenSSL、zlib 等)各按其许可 | `_tools/git/LICENSE.txt`(根目录);各组件的许可全文在 `_tools/git/` 下的 `share/licenses/` 目录里 |")
 lines.push("")
+lines.push("运行时包 `NEKO-runtimes-win-x64.zip` 从 v1.2.87 起用的是同一份组装产物(v1.2.89 没有重新组装,里面的文件逐字节不变),")
+lines.push("所以它附带的 `WINDOWS-RUNTIMES-NOTICES.md` 还是 v1.2.87 生成的那一份,开头有两句是 v1.2.89 之前的做法:「安装包在新机器上首次安装时,会从发布页取回 `NEKO-runtimes-win-x64.zip`」")
+lines.push("和「`_engine`(OpenCode 引擎)不在包里:安装包从来不带它」。以本节为准:v1.2.89 起安装包里就带着运行时包和 OpenCode 引擎。")
+lines.push("生成器 `workbench/build_win_runtimes.py` 里的说法已经改过,下一次重新组装运行时包时这两句会跟着更新。")
+lines.push("")
 let vendored = null
 lines.push("## 4. 仓库里的第三方文本与副本(逐条实测)")
 lines.push("")

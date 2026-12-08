@@ -328,6 +328,11 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 | `market-corpus/` | 第三方插件源码快照(129 个目录,在 `corpus.tar.xz` 里),许可逐目录不同:见第 0 至 2 节 | 各目录自带的 LICENSE / COPYING / NOTICE |
 | `_tools/git/` | Git for Windows 的官方便携版 MinGit(版本 `2.56.1.2`,官方 zip `MinGit-2.56.1.2-64-bit.zip` 原样,不重打包,sha256 `e9a9cad9be79…`);**GPL-2.0**(带 Git for Windows 的例外条款)。它自带的第三方组件(curl、OpenSSL、zlib 等)各按其许可 | `_tools/git/LICENSE.txt`(根目录);各组件的许可全文在 `_tools/git/` 下的 `share/licenses/` 目录里 |
 
+运行时包 `NEKO-runtimes-win-x64.zip` 从 v1.2.87 起用的是同一份组装产物(v1.2.89 没有重新组装,里面的文件逐字节不变),
+所以它附带的 `WINDOWS-RUNTIMES-NOTICES.md` 还是 v1.2.87 生成的那一份,开头有两句是 v1.2.89 之前的做法:「安装包在新机器上首次安装时,会从发布页取回 `NEKO-runtimes-win-x64.zip`」
+和「`_engine`(OpenCode 引擎)不在包里:安装包从来不带它」。以本节为准:v1.2.89 起安装包里就带着运行时包和 OpenCode 引擎。
+生成器 `workbench/build_win_runtimes.py` 里的说法已经改过,下一次重新组装运行时包时这两句会跟着更新。
+
 ## 4. 仓库里的第三方文本与副本(逐条实测)
 
 ### deep-dive(neko-plugin-dev 深度专题):钉版 + 按需拉取,仓库不存正文

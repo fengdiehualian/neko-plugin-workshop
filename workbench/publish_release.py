@@ -28,7 +28,7 @@ NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 # 码云单个附件的上限:安装包超过它就不往码云传(那一端只有发行版、签名清单和单独发布的运行时包)
 GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
 # 安装包上传 GitHub 的超时(秒)。Python 把它当成整次发送的总预算,不是「多久没动静」:v1.2.89 起安装包从 40 MB 变成
-# 200 MB 上下,按 2026-12-06 实测的节点速度(不到 150 KB/s)要传二三十分钟,原来一律 900 秒会在半路报 write operation timed out
+# 230 MB 上下,按 2026-12-06 实测的节点速度(不到 150 KB/s)要传二三十分钟,原来一律 900 秒会在半路报 write operation timed out
 EXE_UPLOAD_TIMEOUT = 7200
 
 

@@ -104,7 +104,7 @@ python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build
 ```
 
 v1.2.89 起(用户 2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」)`Setup.exe` 里带着全部五样:载荷、运行时包、OpenCode 引擎、市场语料、
-便携版 git,**新机器首装不用联网**,安装包因此有 200 MB 上下(v1.2.88 是 40 MB)。安装器的规矩是「已有的不覆盖、缺的才从包里补」:程序本体每次覆盖;
+便携版 git,**新机器首装不用联网**,安装包因此有 230 MB 上下(v1.2.88 是 40 MB)。安装器的规矩是「已有的不覆盖、缺的才从包里补」:程序本体每次覆盖;
 运行时只在缺失时解入;引擎只在缺失或明显不完整(不到 100 MB)时解入;语料只在 `market-corpus` 不存在时解入;便携版 git 只有包里的换了才重放
 (安装器把它的 sha256 记在 `_tools\git\.neko-bundled`)。老用户更新时已有的运行时、引擎、语料原样保留。
 
@@ -114,8 +114,9 @@ v1.2.89 起运行时包直接打进了 `Setup.exe`。运行时包 `NEKO-runtimes
 所以发布页上两个文件仍然一起发。运行时包的名字不能撞上更新客户端挑资产的正则,原因写在 `workbench/win_bundle.json` 的 `bundle` 段里,
 `test/win-runtimes.test.ts` 钉着这些口径。
 
-代价也要说清:安装包超过码云单个附件 100 MB 的上限,码云发布页放不下 `Setup.exe`(那边照旧放运行时包、清单和校验文件);工坊的内置更新下的是整包,
-以后每次更新都下 200 MB 上下。引擎与语料两个 `.tar.xz` 由 `workbench/unpack_xz.py` 用运行时里的 Python 解(Windows 自带的 tar 解不了 xz),
+代价也要说清:安装包超过码云单个附件 100 MB 的上限,码云发布页放不下 `Setup.exe`(那边照旧放运行时包、签名清单和 Linux 包的校验值文件);
+只能访问码云的用户从这一版起在工坊里查不到自动更新(v1.2.88 及以前的客户端会报「没取到版本信息」,v1.2.89 起的那句话连同原因一起说),
+要更新得从 GitHub 发布页拿 `Setup.exe`。工坊的内置更新下的是整包,以后每次更新都下 230 MB 上下。引擎与语料两个 `.tar.xz` 由 `workbench/unpack_xz.py` 用运行时里的 Python 解(Windows 自带的 tar 解不了 xz),
 所以安装顺序是先装运行时。语料 129 个目录的许可情况逐个列在 `THIRD_PARTY_NOTICES.md`(其中 84 个没有可识别的许可证文件),分发它是用户在知悉后定的。
 
 (旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。

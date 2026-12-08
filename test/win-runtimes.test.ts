@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isOtherPlatformAsset, pickReleaseAsset } from "../wb-agent-lib.mjs"
@@ -57,7 +58,11 @@ function resolvePython(): { path: string; why: string } {
 const PY = resolvePython()
 const pyTest = !PY.path && process.env.WB_TEST_ALLOW_SKIP === "1" ? test.skip : test
 const PY_ARGS = ["-I", "-B"]              // -B 不写字节码:不在仓库的 workbench/__pycache__ 里留 .pyc
-const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" }
+// 每段 Python 里的临时目录都建在这一个文件夹里,整个文件跑完一起删(写法与理由见 test/extras-bundle.test.ts)
+const PY_TMP = PY.path ? mkdtempSync(join(tmpdir(), "neko_winrt_")) : ""
+const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1",
+  ...(PY_TMP ? { TMPDIR: PY_TMP, TEMP: PY_TMP, TMP: PY_TMP } : {}) }
+afterAll(() => { if (PY_TMP) rmSync(PY_TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
 
 // 前置:导入两个脚本、搭一棵最小的「合格」运行时包目录与配套的登记假件。文件都很小,
 // 两条体积门槛在测试里调小(真实值见脚本)。
