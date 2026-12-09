@@ -7970,8 +7970,8 @@ async function downloadOne(url, dest, solo = true) {
         lastAt = now
         lastBytes = updateState.received
       }
-    if (!out.write(Buffer.from(value))) await new Promise((r) => out.once("drain", r))
-  }
+      if (!out.write(Buffer.from(value))) await new Promise((r) => out.once("drain", r))
+    }
   } finally {
     // reader.cancel() 返回 Promise:流已因 abort/停滞出错时会以 rejection 收场,
     // try/catch 接不住异步拒绝(实测 abort 取消后 bun 会报 unhandled rejection),必须 .catch
@@ -8190,6 +8190,9 @@ function scheduleApply(filePath, kind) {
   const { spawn } = require("node:child_process")
   const child = spawn("cmd.exe", ["/c", helper], { detached: true, stdio: "ignore", cwd: __dirname, windowsHide: true })
   child.unref()
+  // 安装链没起来时(极端情况:PATH 里找不到 cmd.exe)记一行。不接这个 error 事件的话它是个没人处理的异常,
+  // 工坊会带着未捕获异常退出;接住以后走下面正常的退出流程,下次启动由 resumePendingUpdate 续装
+  child.on("error", (e) => console.warn("[wb-studio] 安装链没有启动:", (e && e.message) || e))
   updateState.phase = kind === "zip" ? "extracting" : "applying"
   console.log("[wb-studio] 更新包已就绪,退出后由安装器接管:", filePath)
   // 给前端留出最后一次状态轮询的时间,再退出(bun.exe 解锁后安装器/解压才能覆盖文件)
