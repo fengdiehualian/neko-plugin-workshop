@@ -14,9 +14,23 @@ permissions:
 
 jobs:
   gates:
-    name: 单测 + 静态门禁
-    runs-on: ubuntu-latest
+    name: 单测 + 静态门禁(${{ matrix.os }})
+    # issue #29:产品是 Windows 专用,CRLF、路径分隔符这类问题在 ubuntu 上看不到。
+    # 两个 runner 跑同一组步骤;Windows 上唯一多出来的是检出前把换行转换关掉(见下面那一步)。
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
+      # issue #29:windows runner 的系统 git 默认 core.autocrlf=true,会把 LF 检出成 CRLF。
+      # 语料锁(corpus.lock.json)和若干逐字节断言是按 LF 算的,仓库 .gitattributes 只对
+      # market-corpus / workbench/licenses / market-examples 钉了 -text。
+      # 只在检出前改全局配置,不动仓库里的文件;ubuntu 上本来就不转换。
+      - name: 检出前关掉换行转换(仅 Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: 安装 bun(单测与 TSX 语法校验都要用)

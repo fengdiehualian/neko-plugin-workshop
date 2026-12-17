@@ -89,7 +89,8 @@ bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 | 语法门禁 | `python tools/syntax_check.py` | py/json/toml/mjs/sh/yml 语法 + TSX 批量转译 |
 | 页面体检 | `node tools/check-page.mjs --mutate` | 真 Chrome 真点击(用例数以命令输出为准;未配置时的首配页另有一组):更新弹窗进度与 SHA256 校验标记、外发写确认卡能否点拒绝、专家团会诊卡片、引导页「探测可用模型」按钮、403 token 失效自愈 reload… |
 
-前三道在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点);
+前三道在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点;
+issue #29 起 ubuntu 与 Windows 两个 runner 各跑一遍,Windows 那份在检出前先关掉 git 的换行转换);
 页面体检要起本地实例,发版前手跑。安全相关的端到端复验(引擎随机密码、确认队列、更新包校验)
 用 `node tools/verify-security.cjs`,对**隔离实例**跑,绝不碰用户真实安装实例。
 历史上的临时排查脚本(截图、CDP、市场语料抓取等)统一放在 `tools/probes/`,不进 CI、不被 `bun test` 收集。
