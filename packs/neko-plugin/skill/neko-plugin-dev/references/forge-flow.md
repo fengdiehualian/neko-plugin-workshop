@@ -1,7 +1,7 @@
 # plugin-forge 接入线 · 流程（forge-flow）
 
-> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 main 上的 `4bdf1ce1`，版本 2.9.0；
-> 试运行的 `run` 子命令在 v2.9.0 标签之后才加，所以没钉标签）。
+> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 main 上的 `769e6e6`，版本 2.9.0；
+> 试运行的 `run` 子命令在 v2.9.0 标签之后才加，所以没钉标签；2026-12-08 上游仓库已归档，main 停在这个提交）。
 > 本文件是**接入线**，只写「什么时候用、怎么走、去哪查」，铁律与条文一律不抄。
 >
 > **`<FORGE>` 的定义**：`node workbench/pull_forge.cjs` 打印的 `corpus_root`。
@@ -32,6 +32,8 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 | 运行时验证 | F | 同上 §Workflow F；落地命令见 `forge-contract-gate.md` 末尾 |
 | 文档交付 | G | 同上 §Workflow G |
 | 宿主破坏性变更体检 | H | 同上 §Workflow H |
+| 压力测试（定向压测计划 + AI 渗透 agent 安全压测） | I | 同上 §Workflow I；手册 `src/skills/plugin-forge/references/stress-testing.md` |
+| 收尾（打包 / 拆沙箱 / 清垃圾 / 整理工作空间） | J | 同上 §Workflow J；手册 `src/skills/plugin-forge/references/wrap-up.md` |
 
 ### 三个不能省的前置
 
@@ -47,6 +49,8 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 |---|---|
 | 整套铁律与团队编制 | `src/skills/plugin-forge/SKILL.md` |
 | 每个工作流的步骤与验收 | `src/skills/plugin-forge/references/workflows.md` |
+| 压力测试计划、测试面、工具目录、AI 渗透 agent 规程 | `src/skills/plugin-forge/references/stress-testing.md` |
+| 收尾：打包 / 拆沙箱 / 清垃圾 / 整理工作空间的规矩与清单 | `src/skills/plugin-forge/references/wrap-up.md` |
 | 角色分工与召集时机 | `forge-roles.md` |
 | 契约门禁怎么过 | `forge-contract-gate.md` |
 | 平台事实与读文档顺序 | `forge-reading-map.md` |
@@ -62,6 +66,8 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 - 小改动也要给得出验证命令（`references/task-size-routing.md`）。
 - 跑 `dry_load` 时必须看「模式：」那一行：`real-import` 才算真装载，
   `ast-fallback` 或 `blocked` 不许汇报成「通过」。
+- 可运行交付物还要跑过 **Workflow I**（压力测试；或用户书面豁免）并做过 **Workflow J**（收尾）：
+  沙箱无残留、交付包已核内容并记 sha256、删除清单与保留清单齐全（见正典 `workflows.md` 末尾的交付前检查）。
 
 ## 安装版说明
 

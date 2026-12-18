@@ -16,11 +16,11 @@
           入口符号真在顶层、入口函数是 async、包内相对导入指向的文件真在、
           清单形状合法。降级模式**证明不了能 import**，输出会明写这点。
 
-判据出处（都读过上原文，钉在 N.E.K.O main e14f6196395a346ff422e0eb852c5eae3befc1cf）
-  - `[plugin].entry` 形状 `^[a-zA-Z0-9_.]+:[a-zA-Z0-9_]+$`（plugin/config/schema.py:214）
+判据出处（都读过上原文，钉在 N.E.K.O main 3653f53a13a41334f56b73afc8cf5b477923dad4）
+  - `[plugin].entry` 形状 `^[a-zA-Z0-9_.]+:[a-zA-Z0-9_]+$`（plugin/config/schema.py:240）
   - `type` 只允许 plugin（默认）/ adapter，其他历史类型已移除（profile-neko §2）
-  - `[plugin.host]` 已移除，写了直接报错（plugin/config/schema.py:18、233-235）
-  - 没写 `[plugin_runtime] auto_start` 时按 false 处理（plugin/core/registry.py:1293）
+  - `[plugin.host]` 已移除，写了直接报错（plugin/config/schema.py:18、287）
+  - 没写 `[plugin_runtime] auto_start` 时按 false 处理（plugin/core/registry.py:1529）
   - 插件目录名必须等于 `[plugin].id`，否则扫描不到（沙箱 SKILL.md 失败判定表）
 
 退出码：0 通过（含降级通过，会明写降级）；1 发现问题；2 用法或环境错误。
@@ -174,17 +174,17 @@ def check_manifest(pkg_dir):
         mod = entry.split(":", 1)[0]
         head = mod.split(".")[0]
         if head not in ("plugin", "plugins"):
-            # 实测（2026-11-17，上游 host.py:649 两种模式各跑一遍）：裸模块名装不进。
+            # 实测（2026-12-06，上游 host.py:786 两种模式各跑一遍）：裸模块名装不进。
             # source_only=False 给 ModuleNotFoundError，source_only=True 给
             # ValueError「Source-only plugin module must match its source directory」。
             # schema 的正则放得下这种写法，宿主不放行：形状对不等于装得进。
             problems.append(
                 "[plugin] entry「%s」上游装不进：模块路径要以 plugin.plugins.<目录名> 或 "
                 "plugins.<目录名> 开头。裸模块名（如 main）在两种装载模式下都失败"
-                "（plugin/core/host.py:649、664；2026-11-17 对当前上游实测）" % entry)
+                "（plugin/core/host.py:786（source_only=True 的校验在 802）；2026-12-06 对当前上游实测）" % entry)
     if auto is None:
         problems.append("没写 [plugin_runtime] auto_start：上游按 false 处理"
-                        "（plugin/core/registry.py:1293），插件会被注册但不会 autostart")
+                        "（plugin/core/registry.py:1529），插件会被注册但不会 autostart")
     return problems, info
 
 
@@ -314,7 +314,7 @@ def real_load(pkg_dir, repo_root, py, info):
     返回 (kind, problems, 输出尾巴)，kind 三取一：
       "ok"   真装载跑了，成败看 problems
       "env"  宿主侧取不到 _import_plugin_module，交回调用方降级并写原因
-    判据不自己模拟：上游 plugin/core/host.py:649 的 `_import_plugin_module` 里有
+    判据不自己模拟：上游 plugin/core/host.py:786 的 `_import_plugin_module` 里有
     模块树清理、`plugins.<id>` 命名规则与 cwd 兜底。自己 importlib 一遍会放行一些
     宿主其实装不进的插件，那正是这条检查要防的假绿。
     """
@@ -654,7 +654,7 @@ def _self_test():
         io.open(os.path.join(core, "host.py"), "w", encoding="utf-8", newline=chr(10)).write(
             "import importlib.util, os, sys\n\n\n"
             "def _import_plugin_module(module_path, config_path, logger, *, source_only=False):\n"
-            "    # 与上游同签名、同规矩（host.py:649、656-683、557-582）：\n"
+            "    # 与上游同签名、同规矩（host.py:786 起的 _import_plugin_module）：\n"
             "    # 包写法要拆掉 plugin. 前缀，plugins. 后第一段必须等于插件目录名，\n"
             "    # 对得上就从插件目录的 __init__.py 载入。裸模块名在这种规矩下必然失败。\n"
             "    parts = [x for x in str(module_path).split('.') if x]\n"

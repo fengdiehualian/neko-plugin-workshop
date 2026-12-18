@@ -1,6 +1,6 @@
 // 试运行沙箱:事件流的解析与判定。页面与服务端共用,零依赖。
 //
-// 契约全部来自 plugin-forge(main 4bdf1ce1)的 skills/neko-plugin-sandbox,文档和代码对不上时以代码为准:
+// 契约全部来自 plugin-forge(main 769e6e6)的 skills/neko-plugin-sandbox,文档和代码对不上时以代码为准:
 //   · 一行的形状、键的写出顺序、哪些键会省略:sandbox.py:1217-1240(_EventLog.emit)
 //   · 七步各自发什么、失败时怎么补一条 run:sandbox.py:1731-1948(cmd_run)
 //   · stop / plugin-add 带 --json 时的一行:sandbox.py:2950-2979(_run_with_events)

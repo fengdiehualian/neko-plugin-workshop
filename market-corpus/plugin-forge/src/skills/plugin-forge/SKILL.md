@@ -7,7 +7,7 @@ description: |
   publish a plugin or extension for ANY host platform, asks about manifest / entry /
   lifecycle / SDK capability limits, wants an ecosystem or market gap analysis for a
   plugin platform, or says 插件制造专家团 / plugin-forge / 写个插件 / 做个扩展.
-  契约先行（方案未过审议不许写码）+ 先搜后建（rbb 门禁）+ TDD + 极简工程 + 安全门禁 + 运行时验证。
+  契约先行（方案未过审议不许写码）+ 先搜后建（rbb 门禁）+ TDD + 极简工程 + 安全门禁 + 运行时验证 + 压力测试。
   交付前闸门快照（反缓干、反伪阻断，强制口径见 §6；references/delivery-self-check.md 为可选参考）。
   文档工程师内置双风格门禁（ASD-STE100 + humanizer，中英同等），外部内容入库先审计。
   兼管宿主破坏性变更影响审计（RFC/changelog/升级：插件机队体检与上游回帖礼仪）。
@@ -77,6 +77,8 @@ metadata:
 | 沉淀 / 审计 skill | D |
 | 生态 / 市场缺口分析 | E |
 | 交付前真实冒烟 | F |
+| 压力测试（定向压测计划 + AI 渗透 agent 安全压测） | I（见 `references/stress-testing.md`） |
+| 收尾 / 打包 / 拆沙箱 / 清垃圾 / 整理工作空间 | J（见 `references/wrap-up.md`） |
 | 文档 / 报告交付 | G |
 | 宿主破坏性变更影响审计（插件机队还活着吗 / 要不要回上游） | H |
 | 快速问答 | 直接答，不开流程 |
@@ -90,7 +92,9 @@ metadata:
 | 我要… | 看这里 |
 |---|---|
 | 完整团队宪法 | `references/constitution.md` |
-| 工作流 A–H 阶段表 + 验收清单 | `references/workflows.md` |
+| 工作流 A–I 阶段表 + 验收清单（Workflow J 见下一行） | `references/workflows.md` |
+| 压力测试计划、测试面、工具目录、AI 渗透 agent 规程 | `references/stress-testing.md` |
+| 收尾：打包 / 拆沙箱 / 清垃圾 / 整理工作空间的规矩与清单 | `references/wrap-up.md` |
 | 写作风格门禁（反 slop，中英） | `references/style-anti-slop.md` |
 | N.E.K.O 扩展调研笔记 | `references/neko/`（冲突时以 profile-neko 为准） |
 | 给新平台写 profile | `references/profile-template.md` |

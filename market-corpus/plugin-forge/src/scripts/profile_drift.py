@@ -54,9 +54,11 @@ NL = chr(10)
 # 前缀白名单。2026-11-17 补 utils / brain：profile 早就在引
 # utils/config_manager/storage_roots.py:367-373 这类锚点，白名单不含 utils 时探针直接看不见它，
 # 于是「71 条全对」这句话漏掉了真在用的锚点。
+# 2026-12-06 补 nekopower：上游把 nekoclaw 整体改名为 nekopower（config/nekoclaw_settings.py
+# 也变成 config/nekopower_settings.py），旧前缀只剩 404。
 # 不要加 scripts/：那是我们自己的仓的路径，上游没有对应文件，加进去会让探针把
 # 本文提到的 `scripts/profile_drift.py` 当成上游锚点，报出一条假 404。
-PATH_RE = re.compile(r"(?<![\w/.\-])((?:plugin|app|config|docs|nekoclaw|memory|launcher_core|"
+PATH_RE = re.compile(r"(?<![\w/.\-])((?:plugin|app|config|docs|nekoclaw|nekopower|memory|launcher_core|"
                      r"main_logic|\.agent|utils|brain)/[\w./\-]*\.(?:py|md|toml|json|js|ts))")
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
 # 认这六种形状：NNN 行、NNN-NNN 行（区间也要，旧版因为 lookbehind 挡了连字符，

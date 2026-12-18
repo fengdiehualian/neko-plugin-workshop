@@ -6,7 +6,7 @@
     即由它自己扫描 plugin/plugins/ 并 autostart）。autostart 由该参数决定，
     与 NEKO_PLUGIN_HOSTED_BY_AGENT 无关（该变量在 http_app.py 已无读取点）
   - 端口：环境变量 NEKO_USER_PLUGIN_SERVER_PORT，默认取 config.USER_PLUGIN_SERVER_PORT
-    （config/network.py:193 = 48916）；standalone 入口被占用时仍会自行向后找并回写
+    （config/network.py:211 = 48916）；standalone 入口被占用时仍会自行向后找并回写
   - 健康检查：GET /health -> {"status": "ok", "time": <iso>}
   - 插件源目录：plugin/plugins/<plugin_id>/，含 plugin.toml（[plugin] id / version）
   - autostart 还需 [plugin_runtime] auto_start = true（省略默认 false），
@@ -42,7 +42,7 @@ REPO_URL = "https://github.com/Project-N-E-K-O/N.E.K.O.git"
 GIT_HTTP_OPTS = (["-c", "http.sslBackend=schannel",
                   "-c", "http.schannelCheckRevoke=false"]
                  if os.name == "nt" else [])
-# 刻意不等于上游默认端口（config/network.py:193 USER_PLUGIN_SERVER_PORT=48916）：
+# 刻意不等于上游默认端口（config/network.py:211 USER_PLUGIN_SERVER_PORT=48916）：
 # 沙箱要和用户正在跑的 N.E.K.O 并存，撞默认端口只会白等 /health。
 DEFAULT_PORT = 43117
 # 上游 plugin/settings.py:768-769 对 NEKO_PLUGIN_STARTUP_TIMEOUT > 300 直接 raise ValueError，

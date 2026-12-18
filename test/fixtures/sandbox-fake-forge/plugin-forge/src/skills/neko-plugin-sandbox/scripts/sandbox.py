@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """工坊测试用的假 sandbox.py —— 「试运行沙箱」面板端到端测试的替身（一期建，二期加了 start）。
 
-真脚本是 plugin-forge 的 skills/neko-plugin-sandbox/scripts/sandbox.py（main，4bdf1ce1），
+真脚本是 plugin-forge 的 skills/neko-plugin-sandbox/scripts/sandbox.py（main，769e6e6），
 下文写的「sandbox.py:行号」都指它。这里只实现面板会调的四个子命令：stop、plugin-add、run、start。
 开关与真脚本一致：--json（写在子命令前后都行）、--root、--args、--timeout、--yes、--src；
 run 的其余开关（--port、--python、--keep-days 等）照真脚本收下：--port 进 start 事件的 detail，

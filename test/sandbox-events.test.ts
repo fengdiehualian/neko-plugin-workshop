@@ -41,7 +41,7 @@ import {
 // 试运行沙箱:事件流解析与判定的单测。
 //
 // 夹具在 fixtures/sandbox-streams/,一个场景一个 .ndjson,编号对应假事件流矩阵(S00 ~ S50)。
-// 每一行都是按 plugin-forge sandbox.py(main 4bdf1ce1)的代码推出来的;标了「真样本」的 S10b、S50 除外 —— 那两个是
+// 每一行都是按 plugin-forge sandbox.py(main 769e6e6)的代码推出来的;标了「真样本」的 S10b、S50 除外 —— 那两个是
 // 真跑记录的逐字改写(只换了路径、run_id 和入口的返回)。最后一个 describe
 // 专门守这件事(键的写出顺序、哪些键省略、ts 只有秒级、与 json.dumps 的输出逐字节相同)。
 // 做法照页面:切行器切行 → 逐行 applySandboxLine → judgeSandboxRun,断言结论、七步状态、各类计数。

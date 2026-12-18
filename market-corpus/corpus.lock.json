@@ -73,13 +73,13 @@
       "source": "HorizonCloudy/plugin-forge",
       "kind": "forge",
       "ref": "main",
-      "commit": "4bdf1ce1ac4b28854a40f6e3304236c02139a382",
+      "commit": "769e6e6aeefbae794b98e8e0d7c04690bcdd2725",
       "version": "2.9.0",
       "version_source": "plugin.json",
       "archive_format": "tar",
-      "archive_sha256": "7f33b33229dbe0f10d9d2e3f29843628ff01fbc96a1c48f173ea0d6d77787ef4",
-      "computedHash": "7679b1304ffbff7a76091cb1aff187c7811414e40b6bd7e012bf2c96dbabebcc",
-      "files": 83,
+      "archive_sha256": "0f1203bef97abdbc12c20d47bf48e7cdc170c380b5d83dbeaff2b32289616c60",
+      "computedHash": "5a877432a39de772042c3def1b19f5a366b7105d8008f9f19935f2d211b786d2",
+      "files": 85,
       "anchors": [
         {
           "id": "plugin-manifest",
@@ -112,7 +112,7 @@
           ]
         }
       ],
-      "updated_at": "2026-12-05T10:05:33.927Z",
+      "updated_at": "2026-12-18T15:13:11.562Z",
       "transport": "git"
     },
     "neko-plugin-skill": {

@@ -31,22 +31,29 @@ description: 基于 N.E.K.O 官方仓库搭建隔离的插件运行时沙箱：�
 | 项 | 事实 | 出处 |
 |---|---|---|
 | 运行时入口 | `plugin/user_plugin_server.py` | 文件头 docstring：「Main entry point for the HTTP server」(L1-5) |
-| standalone 语义 | `build_plugin_server_app(manage_lifecycle=True)` —— 由它自己扫描并 autostart | `plugin/user_plugin_server.py:81` 传 `manage_lifecycle=True`；该参数**默认是 `False`**（`plugin/server/http_app.py:280` 的 `manage_lifecycle` 形参），只有 standalone 入口传 `True` |
+| standalone 语义 | `build_plugin_server_app(manage_lifecycle=True)` —— 由它自己扫描并 autostart | `plugin/user_plugin_server.py:81` 传 `manage_lifecycle=True`；该参数**默认是 `False`**（`plugin/server/http_app.py:324` 的 `manage_lifecycle` 形参），只有 standalone 入口传 `True` |
 | autostart 的实际开关 | `if manage_lifecycle: await lifecycle_startup()` —— **不看环境变量** | `plugin/server/http_app.py`（startup 段的 `if manage_lifecycle:`） |
-| 端口 | `NEKO_USER_PLUGIN_SERVER_PORT`；上游默认 `USER_PLUGIN_SERVER_PORT=48916`；standalone 入口被占用时自己向后找（50 次）并回写该变量 | `config/network.py:193` 的 `USER_PLUGIN_SERVER_PORT`；`plugin/user_plugin_server.py:173` 读 `NEKO_USER_PLUGIN_SERVER_PORT`、`:180` 调 `_find_available_port`、`:184` 回写该变量 |
-| 健康检查 | `GET /health` → `{"status": "ok", "time": <iso>}` | `plugin/server/routes/health.py:20` 起 `health()`，返回体在 :22 |
+| 端口 | `NEKO_USER_PLUGIN_SERVER_PORT`；上游默认 `USER_PLUGIN_SERVER_PORT=48916`；standalone 入口被占用时自己向后找（50 次）并回写该变量 | `config/network.py:211` 的 `USER_PLUGIN_SERVER_PORT`；`plugin/user_plugin_server.py:173` 读 `NEKO_USER_PLUGIN_SERVER_PORT`、`:180` 调 `_find_available_port`、`:184` 回写该变量 |
+| 健康检查 | `GET /health` → `{"status": "ok", "time": <iso>}` | `plugin/server/routes/health.py:21` 起 `health()`，返回体在 :22 |
 | 插件源目录 | `plugin/plugins/<plugin_id>/`，含 `plugin.toml` 的 `[plugin] id` / `version`；内置根 = 仓库 `plugin/plugins` | `docs/plugins/cli.md`；`plugin/settings.py:69-71` 的 `get_builtin_plugin_config_root` |
 | 嵌入选址标志 | **已不再是开关**：`NEKO_PLUGIN_HOSTED_BY_AGENT` 只剩 agent_server 在写，`http_app.py` 无读取点；autostart 由上面那个参数决定 | `app/agent_server/api_runtime.py`（`NEKO_PLUGIN_HOSTED_BY_AGENT` 赋值处）；`http_app.py`（`manage_lifecycle` 上方注释明说早先读它会在 import 时冻结） |
-| **autostart 的额外前置** | 除上面参数外，还要同时满足：清单 `[plugin_runtime] auto_start = true`（**省略即 false**）、`runtime_enabled` 非 `False`、`runtime_load_state != "failed"`、`runtime_source_missing != True`、且 id 不在 `plugin_autostart_pending.json` 待审批集合里 | `plugin/core/registry.py:1293` 的 `auto_start_val` 默认 False（`parse_bool_config` 在 :1296）；`plugin/server/application/plugins/registry_service.py:1254` 的 `_get_autostart_plugin_ids_sync`（候选排序返回在 :1276） |
+| **autostart 的额外前置** | 除上面参数外，还要同时满足：清单 `[plugin_runtime] auto_start = true`（**省略即 false**）、`runtime_enabled` 非 `False`、`runtime_load_state != "failed"`、`runtime_source_missing != True`、且 id 不在 `plugin_autostart_pending.json` 待审批集合里 | `plugin/core/registry.py:1529` 的 `auto_start_val` 默认 False（`parse_bool_config` 在 :1532）；`plugin/server/application/plugins/registry_service.py:1344` 的 `_get_autostart_plugin_ids_sync`（候选排序 `_build_ordered_plugin_ids_sync` 返回在 :1366） |
 | Windows 事件循环 | 强制 `WindowsSelectorEventLoopPolicy`（在起 event loop 之前） | `plugin/user_plugin_server.py:59` 起的 `_configure_windows_event_loop_policy` |
-| CLI 能力 | `init / setup-repo / create-repo / sync / check / lint / precheck / build / install / analyze / publish`（**没有 run / validate / release / deps**） | `plugin/neko_plugin_cli/cli.py:105-113` + 各 `*_cmd.register` |
-| **验证用路由** | `GET /plugins`（列表）、`GET /plugin/status`（逐插件状态，验 autostart 用这条）、`GET /plugin/messages`；`GET /runs`（集合）405，集合只有 POST；单个 run 有 `GET /runs/{run_id}`（需先有 run_id，不当探活用） | `plugin/server/routes/plugins.py:35` 的 `plugin_status`、`:42` 的 `list_plugins`；`plugin/server/routes/messages.py:22` 的 `get_plugin_messages`；`plugin/server/routes/runs.py:35` 的 `runs_create` 是 POST、`:44` 的 `runs_get` |
-| **用户数据根** | Windows 上取 **`LOCALAPPDATA`**（不是 `HOME`/`USERPROFILE`） | `utils/config_manager/storage_roots.py: _get_standard_data_directory_candidates`（def 367，函数体到 381） |
+| CLI 能力 | `init / setup-repo / create-repo / sync / check / lint / precheck / build / install / analyze / publish`（**没有 run / validate / release / deps**） | `plugin/neko_plugin_cli/cli.py:104-112` + 各 `*_cmd.register` |
+| **验证用路由** | `GET /plugins`（列表）、`GET /plugin/status`（逐插件状态，验 autostart 用这条）、`GET /plugin/messages`；`GET /runs`（集合）405，集合只有 POST；单个 run 有 `GET /runs/{run_id}`（需先有 run_id，不当探活用） | `plugin_status()`:39、`list_plugins()`:46；`plugin/server/routes/messages.py:23` 的 `get_plugin_messages`；`plugin/server/routes/runs.py` 的 `runs_create`:36 是 POST、`runs_get`:45 |
+| **用户数据根** | Windows 上取 **`LOCALAPPDATA`**（不是 `HOME`/`USERPROFILE`） | `utils/config_manager/storage_roots.py: _get_standard_data_directory_candidates`（def 403，函数体到 416） |
 | **用户插件执行根** | `PLUGIN_CONFIG_ROOT` 可显式覆盖（上游已标 legacy，新代码用 `PLUGIN_CONFIG_ROOTS` / `USER_PLUGIN_CONFIG_ROOT`；env 仍生效）；否则 `<数据根>/N.E.K.O/.neko-plugin-installations/plugins` | `plugin/settings.py:get_user_plugin_exec_root`（L102-118） |
-| **插件启动超时** | `NEKO_PLUGIN_STARTUP_TIMEOUT`，默认 **10.0s**，且 **>300s 直接 raise ValueError** | `plugin/settings.py:315` 的 `PLUGIN_STARTUP_TIMEOUT` 默认 10.0、`:769` 处 >300 直接 raise |
+| **插件启动超时** | `NEKO_PLUGIN_STARTUP_TIMEOUT`，默认 **10.0s**，且 **>300s 直接 raise ValueError** | `plugin/settings.py:315` 的 `PLUGIN_STARTUP_TIMEOUT` 默认 10.0、`:785` 处 >300 直接 raise |
 | **`/runs` 的鉴权** | 三条变更路由挂 `PluginPageMutationGuardedRoute`。**无 `Origin` 的本机调用不要 token**；带 `Origin` 才要（`GET /security/csrf-token`），带错一律 403 `csrf_validation_failed` | `plugin/server/routes/runs.py:26` 的 `mutation_router`；`plugin/server/infrastructure/mutation_auth.py` 的 `require_plugin_page_mutation_access` 与 `_local_request` |
 | **一次 run 的三步** | `POST /runs`（体 `plugin_id`/`entry_id`/`args`）→ 立刻返回 `queued`；`GET /runs/{id}` 轮询到终态；`GET /runs/{id}/export?limit=` 取 `items`，入口的返回在 `label=trigger_response` 的 json item 里 | `runs_create`/`runs_get`/`runs_export` 同在 `plugin/server/routes/runs.py`；字段见 `plugin/_types/models.py` 的 `RunCreateRequest`/`RunCreateResponse`、`plugin/runs/manager.py` 的 `RunRecord` |
 | **终态与取消** | `succeeded`/`failed`/`canceled`/`timeout` 是终态；`cancel_requested` **不是**。取消走 `POST /runs/{id}/cancel`，体 `{"reason":...}` 可省 | `plugin/_types/models.py` 的 `RunStatus`；`runs_cancel` |
+
+**复核记录 2026-12-06（commit `3653f53a1`）**：N.E.K.O 上游把渠道 nekoclaw 改名为 nekopower（`config/nekoclaw_settings.py` → `config/nekopower_settings.py`），插件面整体前移。本表按当前 main 重核：
+`http_app.py` 的 `manage_lifecycle` 形参 280→324；`plugin/settings.py` 的超时 raise 769→785；`health()` 20→21；
+`get_plugin_messages` 22→23；`runs_create`/`runs_get` 35/44→36/45；CLI 命令表 105-113→104-112；
+`PluginBuilder` 509→136（实例化在 638/658）；`storage_roots` 函数 367→403（体到 416）；
+`registry.py` 的 `auto_start_val` 1293→1529、`parse_bool_config` 1296→1532；
+`registry_service` 的 `_get_autostart_plugin_ids_sync` 1254→1344（排序返回 1366）。`profile_drift.py --strict` 在 `3653f53a1` 上 143 条锚点全绿。
 
 **复核记录 2026-11-17（commit `db81c1be0`，同日在 `e14f61963` 上复核对齐）**：本表上游锚点按当前 main 改行号 ——
 `plugin/server/http_app.py` 的 `manage_lifecycle` 默认值旧记 268，现 280；`plugin/settings.py` 的超时 raise 旧记 788-791，现 766-769。
@@ -65,7 +72,7 @@ description: 基于 N.E.K.O 官方仓库搭建隔离的插件运行时沙箱：�
 ## 第 0 步：干装载（dry_load.py）
 
 它回答「这个插件装载得起来吗」。有宿主环境时，它调上游自己的导入函数
-`plugin/core/host.py:649` 的 `_import_plugin_module` 真装载一次；环境不全时降级为 AST 级检查，
+`plugin/core/host.py:786` 的 `_import_plugin_module` 真装载一次；环境不全时降级为 AST 级检查，
 并在输出里明写「降级模式证明不了能不能真的 import」与降级原因。
 
 ```bash
@@ -83,12 +90,12 @@ python $D --self-test                                                  # 自检�
 | 核什么 | 依据（本机 neko_host @ b20a9f8 核对，上游钉 e14f61963） |
 |---|---|
 | 目录名等于 `[plugin].id` | 宿主按目录名扫描，不一致进不了 `/plugins` |
-| `entry` 形状 `module:Symbol` | `plugin/config/schema.py:214` 的 pattern |
-| 入口模块必须以 `plugin.plugins.<目录名>` 或 `plugins.<目录名>` 开头 | 2026-11-17 对上游 plugin/core/host.py:649 的 `_import_plugin_module` 实测：裸模块名（`main:Class`）在 `source_only` 两种取值下都装不进——False 给 `ModuleNotFoundError`，True 给 `ValueError`「Source-only plugin module must match its source directory」。本机 23 个安装态插件与 11 个内置件也都只用包写法 |
-| `PluginBuilder` 用 `source_only=True` 构建，所以 `plugin.plugins.<目录名>` 是出厂写法；`plugins.<目录名>` 这种归一化前缀两种模式都进得来 | plugin/neko_plugin_cli/core/build.py:509 的 `PluginBuilder`（同形另一条在 :528） |
+| `entry` 形状 `module:Symbol` | `plugin/config/schema.py:240` 的 pattern |
+| 入口模块必须以 `plugin.plugins.<目录名>` 或 `plugins.<目录名>` 开头 | 2026-12-06 对上游 plugin/core/host.py:786 的 `_import_plugin_module` 复核：裸模块名（`main:Class`）在 `source_only` 两种取值下都装不进——False 给 `ModuleNotFoundError`，True 给 `ValueError`「Source-only plugin module must match its source directory」。本机 23 个安装态插件与 11 个内置件也都只用包写法 |
+| `PluginBuilder` 用 `source_only=True` 构建，所以 `plugin.plugins.<目录名>` 是出厂写法；`plugins.<目录名>` 这种归一化前缀两种模式都进得来 | plugin/neko_plugin_cli/core/build.py:136 的 `PluginBuilder`（实例化在 :638 与 :658） |
 | 包名与目录名的等价是**单向**的：目录可 kebab、包必须 snake | `plugin/core/entry_points.py:47-62`（main `e14f61963`）。反过来不成立，真对不上照旧报错；dry_load 用同一个规矩判（`plugin_package_matches_directory`） |
 | 类入口带 `@neko_plugin`，入口方法是协程 | 内置件 11 个类全带该装饰（实测计数） |
-| 没写 `[plugin_runtime] auto_start` 要报 | `plugin/core/registry.py:1293` 的 `auto_start_val = False` 就是按 false 处理 |
+| 没写 `[plugin_runtime] auto_start` 要报 | `plugin/core/registry.py:1529` 的 `auto_start_val = False` 就是按 false 处理 |
 | 写了 `[plugin.host]` 要报 | 上游已移除该节，import 期直接报错 |
 | 真装载子进程环境要隔离 | `LOCALAPPDATA`/`TEMP`/`HOME` 指到临时根，凭据形状变量删掉 |
 
@@ -216,7 +223,7 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
 2. **外部 checkout 不写 `.venv`** → 用 `--repo` 挂载别人的源码时，环境建在 `<ROOT>/.venv`。
 3. **端口独占** → 先探测空闲再传给服务端，避免和用户正在跑的 N.E.K.O 撞端口（脚本默认 43117，
    刻意避开上游的 48916）。这也正好是上游后来推荐的做法：仲裁放在拉起方、把结果通过
-   `NEKO_USER_PLUGIN_SERVER_PORT` 发布给子进程（`config/network.py:199` 起的 `resolve_user_plugin_base` docstring 讲清了
+   `NEKO_USER_PLUGIN_SERVER_PORT` 发布给子进程（`config/network.py:217` 起的 `resolve_user_plugin_base` docstring 讲清了
    为什么该这样）；standalone 入口的自增只是兜底。
 4. **目录独立** → 日志、状态全落在 `<ROOT>`。
 5. **显式 standalone** → `user_plugin_server.py` 硬编码 `manage_lifecycle=True`，autostart 一定走。
@@ -252,8 +259,8 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
 | 2 | uv 报 SSL 证书失败 | 本机代理换了根证书，uv 默认用打包根证书 | `UV_SYSTEM_CERTS=1`（旧名 `UV_NATIVE_TLS=1`）+ `UV_LINK_MODE=copy`（C: → E: 跨盘硬链接会失败） |
 | 3 | `/health` 明明 200，`status` 却报 `WinError 10061 连接被拒` | `urllib` 吃了 `HTTP_PROXY=127.0.0.1:xxxx`，把本机回环也代理转发 | 探活用 `ProxyHandler({})` 显式绕过代理 |
 | 4 | 服务刚 `/health` 200 就消失，日志无任何退出记录 | 父进程带着 job object 时（受管后台任务那种），子进程随 job 一起被清。父进程只是普通命令时不会 | 要常驻就用 `serve` 交给受管后台任务。`start` 的 `DETACHED_PROCESS` 只挡得住普通父进程退出，挡不住 job object。两侧都实测过（2026-11-17）：`start` 起的服务在父命令退出后仍活着，`stop` 4.9 秒确认真的停；`serve` 的受管任务被终止时整棵树一起消失，状态文件留下，下一次 `stop` 走 `gone` 分支只清状态 |
-| 5 | 插件被判 `failed`（如 `web_search`），日志写明 `startup timed out after 10.0s` | 上游默认 `NEKO_PLUGIN_STARTUP_TIMEOUT=10`，冷 venv 首次 import 重依赖远超 | 脚本默认传 **60s**（`--plugin-startup-timeout` 可调）；**别超过 300s**，上游 `plugin/settings.py:769` 会直接 raise |
-| 6 | 服务起来了、`/plugins` 里**有**这个插件、`/plugin/status` 显示它不是 running | 上游 `plugin/core/registry.py:1293`「没写 `plugin_runtime.auto_start` 时默认关闭」。仓库里 11 个内置插件全部显式写了 `auto_start`，只有 `web_search` 是 `true`（`plugin/plugins/web_search/plugin.toml:23`），其余 10 个是 `false` | 在插件 `plugin.toml` 写 `[plugin_runtime] auto_start = true`；`plugin-add` 现在会直接报告这一项 |
+| 5 | 插件被判 `failed`（如 `web_search`），日志写明 `startup timed out after 10.0s` | 上游默认 `NEKO_PLUGIN_STARTUP_TIMEOUT=10`，冷 venv 首次 import 重依赖远超 | 脚本默认传 **60s**（`--plugin-startup-timeout` 可调）；**别超过 300s**，上游 `plugin/settings.py:785` 会直接 raise |
+| 6 | 服务起来了、`/plugins` 里**有**这个插件、`/plugin/status` 显示它不是 running | 上游 `plugin/core/registry.py:1529`「没写 `plugin_runtime.auto_start` 时默认关闭」。仓库里 11 个内置插件全部显式写了 `auto_start`，只有 `web_search` 是 `true`（`plugin/plugins/web_search/plugin.toml:23`），其余 10 个是 `false` | 在插件 `plugin.toml` 写 `[plugin_runtime] auto_start = true`；`plugin-add` 现在会直接报告这一项 |
 | 8 | 装了 `DEMO_PLUGIN` 之后，`demo_plugin` 的工作内容没了，两条命令都退 0 | NTFS 不区分大小写：`dest.exists()` 判成「同一个目录要重装」，`rmtree` 删掉的是另一个插件；`plugin-rm` 打错大小写也照样删，报「已删除」 | `plugin-add`/`plugin-rm` 先按目录里的真名解析（`resolve_plugin_entry`），只差大小写就拒绝并说明；平台行为用探测得到，不靠 `os.name` 猜（工单 W01） |
 | 9 | `plugin-add` 撞上 junction 直接 traceback；`plugin-rm` 对一个删不掉的条目报「不存在」 | junction 不是软链：`Path.is_symlink()` 回 False，可 `shutil.rmtree` 按 `os.path.islink` 拒绝执行；悬空 junction 的 `exists()` 也是 False，就被当成不存在 | 形态判断加 `is_reparse_point`（读 `lstat` 的 `FILE_ATTRIBUTE_REPARSE_POINT`），摘链接统一走 `remove_link`（先 `unlink`，目录型链接退到 `rmdir`）（工单 W02） |
 | 7 | 列表里有、`auto_start` 也写了，还是不启动 | 该 id 落在 `plugin_autostart_pending.json` 的待审批集合里（新装/导入的插件默认待审批，要用户在面板里开独立开关） | 沙箱是全新数据根，一般没有该文件；若复用了旧 `<ROOT>`，删掉 `state/LocalAppData/N.E.K.O/` 下那个 json 再启 |

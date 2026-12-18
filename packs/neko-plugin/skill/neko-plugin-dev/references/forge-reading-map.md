@@ -9,7 +9,7 @@
 2. 按平台读 profile：
    - N.E.K.O → `src/skills/plugin-forge/references/profile-neko.md`（**先跑它文首的陈旧门禁**）
    - 其他平台 → `src/skills/plugin-forge/references/profile-template.md` 的调研模板
-3. 按任务读工作流：`references/workflows.md`（A–H）。
+3. 按任务读工作流：`references/workflows.md`（A–I），收尾 Workflow J 另见 `references/wrap-up.md`，压力测试手册见 `references/stress-testing.md`。
 4. 只在需要时读细节：`sdk-reference` / `entries` / `decorators` / `hosted-ui` 等。
 
 ## N.E.K.O 的硬事实（先记这几条，别再猜）
@@ -26,7 +26,7 @@
 | 进程模型 | 插件在独立进程，靠 ZMQ IPC 与宿主通信；插件内不做长阻塞同步 IO | `src/skills/plugin-forge/references/profile-neko.md` |
 | 已移除 API | `type=script/extension`、`plugin._types.result`、`plugin.sdk.extension`、`self.memory`、push_message v1 字段等 | 同上「黑名单」段 |
 
-> 这些结论都钉在 main 上的 `4bdf1ce1`（版本 2.9.0；试运行的 `run` 子命令在 v2.9.0 标签之后）。上游改了之后要重抓语料；本文件不承担「永远正确」，
+> 这些结论都钉在 main 上的 `769e6e6`（版本 2.9.0；试运行的 `run` 子命令在 v2.9.0 标签之后；2026-12-08 上游仓库已归档）。上游改了之后要重抓语料；本文件不承担「永远正确」，
 > 只承担「告诉你去哪核」。
 
 ## 要拉哪些文件（依赖关系）
@@ -52,7 +52,7 @@
 ## 去哪查整套索引
 
 `src/skills/plugin-forge/references/` 下的文件按主题分：manifest（`profile-neko.md`）、
-工作流（`workflows.md`）、契约（`contract-approval.schema.json`）、安全（`security-checklist.md`）、
+工作流（`workflows.md`）、压力测试（`stress-testing.md`）、收尾（`wrap-up.md`）、契约（`contract-approval.schema.json`）、安全（`security-checklist.md`）、
 交付自检（`delivery-self-check.md`）、任务分级（`task-size-routing.md`）、
 文档风格（`style-anti-slop.md`）、制度模型（`constitution.md`）。
 逐份用途见 `forge-flow.md` 的「去哪查」表。

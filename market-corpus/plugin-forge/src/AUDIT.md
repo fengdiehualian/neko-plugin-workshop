@@ -545,6 +545,17 @@ session_id / source / hook_event_name」。删掉解析就同时改了一条对�
 六个文件 `py_compile` 全过。五个 `--self-test` 全绿（例数以实跑为准）。`roster --check` OK。
 真实扫描仍 95/100 放行。四套反向对照 25 组全部变红：本轮 4 组、A464 收尾 6 组、精简轮 3 组、A571 的 12 组。
 
+## N.E.K.O 底座刷新（2026-12-06，上游 main `3653f53a1`）
+
+背景：仓主要求更新 plugin-forge 与 coopanion-forge 的底座。本仓这层底座 = N.E.K.O 平台 profile（`references/profile-neko.md`）与沙箱契约（`skills/neko-plugin-sandbox/SKILL.md`）。
+
+做法与结果：
+- 上游 main `3653f53a13a41334f56b73afc8cf5b477923dad4`；渠道目录 nekoclaw → nekopower，`config/nekoclaw_settings.py` → `config/nekopower_settings.py`。
+- `scripts/profile_drift.py` 的 PATH_RE 白名单补 `nekopower`（旧前缀只剩 404）；自检 109 例全过。
+- 两份文档的行号锚点逐条按新 main 重核并改口；`--strict` 在 `3653f53a1` 上报 143 条锚点全绿（漂移 0、核不了 0、取不到 0、写法核不了 0）。
+- 语义面三处随上游改写：`.agent/skills/neko-plugin/SKILL.md` 已删「Prefer public SDK facades」那句、并明说 extension 已移除（与「插件包 type 无 extension」结论一致）；`plugin/core/registry.py` 的 `_router_entry_preview` 已被 `_entry_preview` 取代；`task_agents` 拆包后 `TaskAgentManager._opening` 在 `nekopower/host/task_agents/opening.py:525`，`_instructions` 现为 `_base_instructions`。
+- 未核验：§3/§7 的契约语义本轮只做锚点核对与上述三处实读，没有逐条复读全部契约；文首 ⓪ 的陈旧门禁仍返回 404（切换点早已进 main，2026-11-15 起按过期面处理）。
+
 ## 更正记录（2026-11-15）
 
 - 提交 `d42b092` 正文有一句被 shell 打断：「探针确认 52 条锚点全部仍对得 afterwards 上」，读作「…全部仍对得上」。同一条命令还把 CI 探针步骤的 `run:` 改坏过，那处在 `f000526` 已修并有实测输出。正文不改写：改它要 force-push 两个已推送的提交，一句措辞不值这个代价，以本条为准。

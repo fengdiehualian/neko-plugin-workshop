@@ -16,10 +16,10 @@
 | `plugin-forge-reviewer` | 代码审查师 | 提交前双轴审查 |
 | `plugin-forge-planner` | 规划问诊师 | 需求含糊、方案需要 sharpen |
 | `plugin-forge-skill-ops` | 能力运营师 | 需要新 skill / 审计第三方能力 |
-| `plugin-forge-reliability` | 运维可靠性工程师 | CI/CD、发布就绪、故障响应 |
-| `plugin-forge-security` | 安全工程师 | 交付前安全门禁（密钥 / 注入 / 依赖） |
+| `plugin-forge-reliability` | 运维可靠性工程师 | CI/CD、发布就绪、压测阈值复核、收尾打包与清理清单复核、故障响应 |
+| `plugin-forge-security` | 安全工程师 | 交付前安全门禁（密钥 / 注入 / 依赖）；Workflow I 的 L4 安全压测与渗透 agent 授权 |
 | `plugin-forge-market-research` | 生态调研分析师 | 生态 / 市场缺口；Workflow A 第 1a 步（rbb 门禁） |
-| `plugin-forge-sandbox` | 运行时验证工程师 | 「宿主里到底跑不跑」/「入口能不能被调起来」（`run` 子命令真调一次）/ 交付前真实冒烟 |
+| `plugin-forge-sandbox` | 运行时验证工程师 | 「宿主里到底跑不跑」/「入口能不能被调起来」（`run` 子命令真调一次）/ 交付前真实冒烟；Workflow I 压测执行、Workflow J 拆沙箱 |
 | `plugin-forge-docs` | 文档工程师 | Workflow G 主力：README / 教程 / 变更说明 / PR 文本 |
 
 ## 常见组合（按工作流）
@@ -33,6 +33,8 @@
 | F 运行时验证 | lead → sandbox | 必须逐字贴 `dry_load` 原生输出 |
 | G 文档交付 | lead → docs → reviewer | 风格门禁见 `style-anti-slop.md` |
 | H 破坏性变更 | lead → architect → reliability → docs | 先机队体检，再谈回帖 |
+| I 压力测试 | lead → sandbox → security（L4 授权与发现判定）→ reliability（阈值复核） | 先过 Workflow F；AI 渗透 agent 要用户明确点头 |
+| J 收尾 | lead → sandbox（拆沙箱）→ reliability（打包与发布就绪） | 先列后删；删除清单与保留清单齐全 |
 
 ## 谁收货、什么情况打回
 
