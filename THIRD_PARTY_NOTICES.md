@@ -366,9 +366,10 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
   引用方若要把正文随包带上,必须自行补上游 MIT 全文与版权声明。
 - 与第 5 节的关系:这批是上游版权文本,不属于「本仓库生成物」,不适用本仓库 MIT。
 
-### `plugin-forge`(插件制造专家团,`HorizonCloudy/plugin-forge`)
+### `plugin-forge`(插件制造专家团,`fengdiehualian/plugin-forge`)
 
-- 上游:`HorizonCloudy/plugin-forge`,**MIT**(依据本机语料的 `src/LICENSE`,每次生成时现读;版权人 `云朵 (HorizonCloudy)`)。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件。
+- 上游:`fengdiehualian/plugin-forge`,**MIT**(依据本机语料的 `src/LICENSE`,每次生成时现读;版权人 `云朵 (HorizonCloudy)`)。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件。
+- **fork 来源**:`fengdiehualian/plugin-forge` 是 N.E.K.O 插件工坊维护者的 fork,**经原作者同意 fork**;原上游 `HorizonCloudy/plugin-forge` 已归档(只读)。版权声明与许可全文(`src/LICENSE`、`src/NOTICE`)原样保留,正文未改,commit、`archive_sha256`、`computedHash` 与上游归档时的 main 相同。
 - **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `main` 上的完整提交 `769e6e6aeefbae794b98e8e0d7c04690bcdd2725`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `0f1203bef97abdbc12c20d47bf48e7cdc170c380b5d83dbeaff2b32289616c60`;树哈希 `computedHash` `5a877432a39de772042c3def1b19f5a366b7105d8008f9f19935f2d211b786d2`;共 85 个文件,落盘在 `market-corpus/plugin-forge/src`。
 - **为什么锁提交、不锁标签**(issue #51):工坊的试运行面板要调 forge 的 `sandbox.py run` 子命令,它在 `v2.9.0` 标签之后才加进 `main`,标签指向的提交里还没有。所以 `ref` 如实写 `main`、不写成标签;上游发了含 `run` 的标签就切回标签。
 - 拉取与核对:`node workbench/pull_forge.cjs`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `plugin-forge` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。
@@ -442,4 +443,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-12-18
+生成于:2026-12-19

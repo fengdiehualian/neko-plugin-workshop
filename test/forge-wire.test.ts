@@ -26,8 +26,9 @@ const SHORTS = [
 ]
 
 describe("forge 接入线:钉版与锁一致", () => {
-  test("forge-pin.json 与 corpus.lock 的 commit / ref / version 一致", () => {
+  test("forge-pin.json 与 corpus.lock 的 source / commit / ref / version 一致", () => {
     expect(entry, "锁里没有 " + pin.slug).toBeTruthy()
+    expect(pin.source, "pin 与锁的 source 不一致(pull_forge --check 会报口径冲突)").toBe(entry.source)
     expect(pin.commit, "pin 与锁的 commit 不一致").toBe(entry.commit)
     expect(pin.ref, "pin 与锁的 ref 不一致").toBe(entry.ref)
     expect(pin.version, "pin 与锁的 version 不一致").toBe(entry.version)

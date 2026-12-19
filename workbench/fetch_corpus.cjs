@@ -272,8 +272,8 @@ function gitRun(args, opts = {}) {
       : r.error.message
     // 「找不到 git」才指去装 git 或重跑安装器;别的失败(超时之类)不要把人往安装包上引
     throw new Error("git 跑不起来(" + why + ")。" + (r.error.code === "ENOENT" && process.platform === "win32"
-      ? "PATH 上找不到 git:用 v1.2.89 起的安装包重装一次(它自带便携版 git),或者自己装 Git 并在安装时勾选加到 PATH;这条通道还要能访问 github.com"
-      : "这条通道需要本机装 git 且能访问 github.com"))
+      ? "PATH 上找不到 git:用 v1.2.89 起的安装包重装一次(它自带便携版 git),或者自己装 Git 并在安装时勾选加到 PATH;这条通道还要能访问 github.com 或码云镜像(gitee.com)"
+      : "这条通道需要本机装 git 且能访问 github.com 或码云镜像(gitee.com)"))
   }
   if (r.status !== 0) {
     const tail = String(r.stderr || r.stdout || "").slice(0, 200)
@@ -285,12 +285,23 @@ function gitRun(args, opts = {}) {
   return r.stdout
 }
 
+// git 来源的两个地址:GitHub 在前,码云镜像在后(GitHub 不通或仓库够不着时回退到码云)。
+// 同一个仓库在两端可能挂在不同的用户名下(本仓库自己的两个远端就是这样),所以镜像按 owner 映射;
+// 没映射的 owner 按原 owner/repo 拼 https://gitee.com/<owner>/<repo>.git。
+const GITEE_OWNERS = { fengdiehualian: "maple-butterfly-flower-love" }
+function gitUrls(ghRepo) {
+  const m = /^([\w.-]+)\/([\w.-]+)$/.exec(String(ghRepo || ""))
+  if (!m) throw new Error("source 不是 owner/repo:" + ghRepo)
+  const giteeRepo = (GITEE_OWNERS[m[1]] || m[1]) + "/" + m[2]
+  return ["https://github.com/" + m[1] + "/" + m[2] + ".git", "https://gitee.com/" + giteeRepo + ".git"]
+}
+
 /** 按 commit 抓一份 git 语料,落到 <slug>/src.partial,返回与 zip 通道同形的实测值。 */
 function installFromGit(slug, ghRepo, ref, expectCommit) {
   const dest = path.join(OUT, slug)
   const staging = path.join(dest, "src.partial")
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wbgit-"))
-  const url = "https://github.com/" + ghRepo + ".git"
+  const urls = gitUrls(ghRepo)
   try {
     gitRun(["init", "-q", tmp])
     let sha = ""
@@ -300,12 +311,15 @@ function installFromGit(slug, ghRepo, ref, expectCommit) {
     const specs = []
     if (/^[0-9a-f]{40}$/.test(String(expectCommit || ""))) specs.push(String(expectCommit))
     if (ref) specs.push("refs/tags/" + ref, "refs/heads/" + ref)
-    for (const spec of specs) {
-      try {
-        gitRun(["-C", tmp, "fetch", "-q", "--depth", "1", "--no-tags", url, spec + ":refs/corpus-ref"])
-        sha = gitRun(["-C", tmp, "rev-parse", "refs/corpus-ref^{commit}"]).trim()
-        break
-      } catch (e) { lastErr = String((e && e.message) || e).slice(0, 180) }
+    for (const url of urls) {
+      for (const spec of specs) {
+        try {
+          gitRun(["-C", tmp, "fetch", "-q", "--depth", "1", "--no-tags", url, spec + ":refs/corpus-ref"])
+          sha = gitRun(["-C", tmp, "rev-parse", "refs/corpus-ref^{commit}"]).trim()
+          break
+        } catch (e) { lastErr = String((e && e.message) || e).slice(0, 180) }
+      }
+      if (sha) break
     }
     if (!sha) throw new Error("抓不到 " + ghRepo + "@" + (expectCommit || ref) + ":" + lastErr)
     if (expectCommit && sha !== expectCommit) {

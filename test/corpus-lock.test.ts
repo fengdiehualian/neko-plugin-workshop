@@ -122,13 +122,16 @@ describe("语料锁:锁值与磁盘一致", () => {
     expect(byId["rule-numbering"].all).toEqual(expect.arrayContaining(["RULE_RE", "MULTILINE"]))
   })
 
-  test("forge 锁钉在 main 的 769e6e6(上游归档前最后的 main,带 Workflow I/J),来源是 git + tar 归档", () => {
+  test("forge 锁钉在 main 的 769e6e6(上游归档前最后的 main,带 Workflow I/J),来源是维护者经原作者同意建的 fork + git/tar 归档", () => {
     const parsed = lock.loadLock(CORPUS)
     const entry = parsed.entries["plugin-forge"]
     expect(entry, "锁里没有 plugin-forge").toBeTruthy()
     // kind 是新增值:现有代码不读它,但写清楚「这是工具仓不是市场插件」
     expect(entry.kind).toBe("forge")
     expect(entry.transport).toBe("git")
+    // 2026-12-19 起上游 HorizonCloudy/plugin-forge 已归档,source 改指用户经原作者同意建的 fork;
+    // fork 的 main 停在 769e6e6(并打了标签 v2.9.0-neko.1),commit/archive_sha256/computedHash 都不变
+    expect(entry.source).toBe("fengdiehualian/plugin-forge")
     // 试运行(sandbox.py 的 run 子命令)在 v2.9.0 标签之后才加:钉的是 main 上的提交,ref 如实写 main;
     // 上游仓库 2026-12-08 归档(只读),main 停在 769e6e6,之后不会再有标签(2026-12-18 从 4bdf1ce1 重锁)
     expect(entry.ref).toBe("main")

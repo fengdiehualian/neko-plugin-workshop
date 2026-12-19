@@ -35,6 +35,23 @@ describe("fetch_corpus:legacy 全量路径的健壮性", () => {
     expect(fc).toMatch(/downloadAtCommit\(ghRepo,\s*commit,\s*expectedArchive\)/)
     expect(fc).toMatch(/installAtCommit\(slug,\s*entry\.source,\s*entry\.commit,\s*entry\.archive_sha256\)/)
   })
+
+  test("git 来源两个地址:GitHub 在前,码云镜像在后(GitHub 失败才回退);owner 按 fengdiehualian → maple-butterfly-flower-love 映射", () => {
+    expect(fc).toMatch(/const GITEE_OWNERS = \{ fengdiehualian: "maple-butterfly-flower-love" \}/)
+    expect(fc).toContain('"https://github.com/" + m[1] + "/" + m[2] + ".git"')
+    expect(fc).toContain('"https://gitee.com/" + giteeRepo + ".git"')
+    // 两个地址按顺序试:外层是地址,内层是 spec;GitHub 全失败才轮到码云
+    const iUrls = fc.indexOf("const urls = gitUrls(ghRepo)")
+    const iLoop = fc.indexOf("for (const url of urls)", iUrls)
+    const iSpec = fc.indexOf("for (const spec of specs)", iLoop)
+    const iFetch = fc.indexOf('"fetch", "-q", "--depth", "1", "--no-tags", url, spec + ":refs/corpus-ref"', iSpec)
+    expect(iUrls, "找不到 gitUrls 的调用").toBeGreaterThan(-1)
+    expect(iLoop, "找不到按地址回退的外层循环").toBeGreaterThan(iUrls)
+    expect(iSpec, "spec 的内层循环应在地址循环里面").toBeGreaterThan(iLoop)
+    expect(iFetch, "fetch 用的是循环变量 url").toBeGreaterThan(iSpec)
+    // 失败时不再写死只有 github.com
+    expect(fc).toContain("github.com 或码云镜像(gitee.com)")
+  })
 })
 
 describe("fetch_corpus:坏锁条目不拖垮整轮", () => {
