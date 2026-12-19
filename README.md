@@ -173,6 +173,8 @@ IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报
 
 ## Linux 版
 
+**Linux 版暂停更新**:从 v1.2.91 起不再随版本发布新的 Linux 首装包;下面这些只给已经在用 Linux 版的用户参考。
+
 Linux 版和 Windows 版是同一份代码、同一个版本号,发布页里的资产是 `N.E.K.O.PluginWorkshop-linux-x64.tar.gz`
 (只支持 x86_64,需要有图形桌面)。
 

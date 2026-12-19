@@ -480,12 +480,25 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
     expect(line, "找不到那一行 PowerShell").toBeTruthy()
     // 活着的分支一律 exit 0:删锁、再起一个(errorlevel 1 那一支)只在探不到服务时才走。
     // 开系统浏览器包在 try 里:就算这台机器调不起默认浏览器,也不许被当成「过期锁」
-    expect(line).toContain("}else{try{Start-Process 'http://127.0.0.1:5099'}catch{}};exit 0};exit 1")
+    expect(line).toContain("}else{try{Start-Process $base}catch{}};exit 0};exit 1")
+    // 端口和浏览器资料目录都从实际安装目录(%~dp0)与工坊读的同一份配置来:不再写死 5099 或默认安装路径
+    expect(line).toContain("$root='%~dp0'")
+    expect(line).not.toContain("LOCALAPPDATA")
+    expect(line).not.toContain("Programs\\\\NEKOWorkshop")
+    expect(line).toContain("$port=5099")
+    expect(line).toContain("Join-Path $root 'wb-studio.config.json'")
+    expect(line).toContain("$port=[int]$j.port")
+    expect(line).toContain("$base='http://127.0.0.1:'+$port")
+    expect(line).toContain("Invoke-WebRequest -Uri ($base+'/api/health')")
+    expect(line).not.toContain("'http://127.0.0.1:5099")
+    expect(line).toContain("Join-Path $root 'runtime\\studio.lock'")
+    expect(line).toContain("$prof='--user-data-dir=")
+    expect(line).toContain("$root+'\\runtime\\edge-profile'")
+    expect(line).toContain("$app='--app='+$base")
     // 浏览器路径:有内容、去掉首尾空白后文件还在,才算可用;否则按空串处理(与 start.sh 对空串、失效路径的做法一致)
     expect(line).toContain("$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){")
-    // 可用:照旧带 --app 参数开窗口(这一段一个字没动)
-    expect(line).toContain("Start-Process $exe -ArgumentList ('--user-data-dir=")
-    expect(line).toContain("'--app=http://127.0.0.1:5099','--window-size=1200,860','--no-first-run')}")
+    // 可用:照旧带 --app 参数开窗口;资料目录用按实际安装目录算出来的 $prof,地址用 $base
+    expect(line).toContain("Start-Process $exe -ArgumentList $prof,$app,'--window-size=1200,860','--no-first-run'")
     // 过期锁的处理原样:只有 errorlevel 1 才删锁、往下拉起
     expect(src).toContain("if errorlevel 1 (")
     expect(src).toContain("rem stale lock: studio dead, clear and start a fresh one")

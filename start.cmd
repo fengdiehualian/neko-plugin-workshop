@@ -86,10 +86,12 @@ exit /b 1
 
 :main
 rem The PowerShell line below always exits 0 when the studio answers: the lock is kept and
-rem no second studio is started. It exits 1 only when nothing answers on port 5099, which
-rem is the stale-lock case handled underneath.
+rem no second studio is started. It exits 1 only when nothing answers on the configured port
+rem (wb-studio.config.json, 5099 by default), which is the stale-lock case handled underneath.
+rem The health check port and the browser profile come from the actual install folder (%~dp0)
+rem and the same config file the studio reads - never from a hardcoded default location.
 if exist "%~dp0runtime\studio.lock" (
-  powershell -NoProfile -Command "$alive=$false;try{Invoke-WebRequest -Uri 'http://127.0.0.1:5099/api/health' -UseBasicParsing -TimeoutSec 2|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content '%~dp0runtime\studio.lock' -Raw;$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){Start-Process $exe -ArgumentList ('--user-data-dir=\"'+$env:LOCALAPPDATA+'\Programs\NEKOWorkshop\runtime\edge-profile\"','--app=http://127.0.0.1:5099','--window-size=1200,860','--no-first-run')}else{try{Start-Process 'http://127.0.0.1:5099'}catch{}};exit 0};exit 1"
+  powershell -NoProfile -Command "$root='%~dp0';if($root.EndsWith('\')){$root=$root.Substring(0,$root.Length-1)};$port=5099;$cfg=Join-Path $root 'wb-studio.config.json';if(Test-Path -LiteralPath $cfg){try{$j=Get-Content -LiteralPath $cfg -Raw|ConvertFrom-Json;if($j.port -ge 1 -and $j.port -le 65535){$port=[int]$j.port}}catch{}};$base='http://127.0.0.1:'+$port;$alive=$false;try{Invoke-WebRequest -Uri ($base+'/api/health') -UseBasicParsing -TimeoutSec 2|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content -LiteralPath (Join-Path $root 'runtime\studio.lock') -Raw;$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){$prof='--user-data-dir=\"'+($root+'\runtime\edge-profile')+'\"';$app='--app='+$base;Start-Process $exe -ArgumentList $prof,$app,'--window-size=1200,860','--no-first-run'}else{try{Start-Process $base}catch{}};exit 0};exit 1"
   if errorlevel 1 (
     rem stale lock: studio dead, clear and start a fresh one
     del /q "%~dp0runtime\studio.lock" >nul 2>&1
