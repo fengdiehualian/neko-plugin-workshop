@@ -20,7 +20,7 @@ import { join, dirname, basename, normalize, resolve, relative, isAbsolute, deli
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST, pathEscapeKind, volumeSet, wholeOfVolumes, concatFiles, manifestMismatch, SETUP_EXE_NAME } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, enginePermissionConfig, cmpVersion, planUpdateTarget, verifyUpdateManifest, UPDATE_TRUST, pathEscapeKind, volumeSet, wholeOfVolumes, concatFiles, freeDiskBytes, volumeMergeSpaceProblem, manifestMismatch, SETUP_EXE_NAME } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -7945,7 +7945,21 @@ async function downloadOne(url, dest, solo = true) {
   // 把它返回给 downloadFrom,等各卷加起来再设
   const declared = Number(res.headers.get("content-length") || 0)
   if (solo && declared > 0 && !updateState.total) updateState.total = declared
+  // 写流必须挂 error 监听:ENOSPC/目录不可写这类错误是异步 error 事件,不接就会变成未捕获异常,
+  // 或 write() 返回 false 后一直等永远不会来的 drain —— Promise 既不 resolve 也不 reject。
   const out = fs.createWriteStream(dest)
+  let outErr = null
+  let failOut = null
+  const outFailed = new Promise((_, rej) => { failOut = rej })
+  outFailed.catch(() => {}) // 由 race 接住;防事件晚到造成 unhandled rejection
+  out.on("error", (e) => { outErr = e; if (failOut) failOut(e) })
+  const waitDrain = () => new Promise((res, rej) => {
+    if (outErr) return rej(outErr)
+    const onDrain = () => { out.off("error", onErr); res() }
+    const onErr = (e) => { out.off("drain", onDrain); rej(e) }
+    out.once("drain", onDrain)
+    out.once("error", onErr)
+  })
   const reader = res.body.getReader()
   let lastAt = Date.now()
   let lastBytes = updateState.received
@@ -7961,6 +7975,7 @@ async function downloadOne(url, dest, solo = true) {
         chunk = await Promise.race([
           reader.read(),
           new Promise((_, rej) => { stall = setTimeout(() => rej(new Error("下载停滞:30 秒没有新数据,已放弃该通道")), 30000) }),
+          outFailed,
         ])
       } finally {
         if (stall) clearTimeout(stall)
@@ -7975,14 +7990,25 @@ async function downloadOne(url, dest, solo = true) {
         lastAt = now
         lastBytes = updateState.received
       }
-      if (!out.write(Buffer.from(value))) await new Promise((r) => out.once("drain", r))
+      if (outErr) throw outErr
+      if (!out.write(Buffer.from(value))) await Promise.race([waitDrain(), outFailed])
     }
   } finally {
     // reader.cancel() 返回 Promise:流已因 abort/停滞出错时会以 rejection 收场,
     // try/catch 接不住异步拒绝(实测 abort 取消后 bun 会报 unhandled rejection),必须 .catch
     try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {}
-    await new Promise((res2) => out.end(res2))
+    if (outErr) {
+      try { out.destroy() } catch {}
+    } else {
+      await Promise.race([
+        new Promise((res2, rej2) => {
+          try { out.end((err) => ((err || outErr) ? rej2(err || outErr) : res2())) } catch (e) { rej2(e) }
+        }),
+        outFailed,
+      ])
+    }
   }
+  if (outErr) throw outErr
   return declared
 }
 
@@ -8069,6 +8095,10 @@ async function downloadFrom(src) {
     }
     // 进度分母兜底(清单没给、接口也没报体积时):各卷响应声明的字节数之和
     if (!updateState.total && declared > 0) updateState.total = declared
+    // 合并前先看目标盘剩余空间:各卷已占一份,再写一份同样大的整包(盘上峰值约 2 倍包体,~460MB 级),
+    // 后面解包还要一份空间 —— 剩余不足 2 倍包体就现在报错,不写到一半才 ENOSPC 留下半截 setup.exe。
+    const spaceProblem = volumeMergeSpaceProblem(updateState.total || declared, freeDiskBytes(UPDATE_DIR))
+    if (spaceProblem) throw new Error(spaceProblem)
     updateState.phase = "merging"
     await concatFiles(parts, exe)
     for (const p of parts) fs.rmSync(p, { force: true })

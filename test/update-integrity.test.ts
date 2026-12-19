@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, planUpdateTarget,
-  volumeSet, wholeOfVolumes, concatFiles, manifestMismatch, SETUP_EXE_NAME } from "../wb-agent-lib.mjs"
+  volumeSet, wholeOfVolumes, concatFiles, freeDiskBytes, volumeMergeSpaceProblem, manifestMismatch, SETUP_EXE_NAME } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #6:自动更新必须校验包完整性,且不允许被环境变量指到远端「换包」
 const HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -318,6 +318,41 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
     }
   })
 
+  test("concatFiles:目标不可写(写流异步 error)时 Promise 拒绝,不挂起;源读不到也拒绝", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neko_vols_err_"))
+    try {
+      const p = join(dir, "p0")
+      writeFileSync(p, "MZdata")
+      // 目标是已存在的目录:createWriteStream 异步发 error(Windows EPERM/EISDIR,POSIX EISDIR)
+      const targetDir = join(dir, "outdir")
+      mkdirSync(targetDir)
+      let err: unknown = null
+      try { await concatFiles([p], targetDir) } catch (e) { err = e }
+      expect(err, "写流报错必须让 concatFiles 拒绝").toBeTruthy()
+      let err2: unknown = null
+      try { await concatFiles([join(dir, "no-such-part")], join(dir, "out.bin")) } catch (e) { err2 = e }
+      expect(err2, "源读不到也要拒绝").toBeTruthy()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 30000)
+
+  test("freeDiskBytes / volumeMergeSpaceProblem:合并前按 2 倍包体检查空间(约 460MB + 解包),不够给人话,查不出来不拦", () => {
+    expect(freeDiskBytes(tmpdir())).toBeGreaterThan(0)
+    expect(freeDiskBytes(tmpdir(), {})).toBe(-1)
+    expect(freeDiskBytes(tmpdir(), { statfsSync: () => { throw new Error("no statfs") } })).toBe(-1)
+    expect(freeDiskBytes("/", { statfsSync: () => ({ bavail: 1000, bsize: 4096, bfree: 50 }) })).toBe(4096000)
+    expect(freeDiskBytes("/", { statfsSync: () => ({ bfree: 10, frsize: 512 }) })).toBe(5120)
+    const MB = 1024 * 1024
+    expect(volumeMergeSpaceProblem(230 * MB, 460 * MB)).toBe("")
+    const bad = volumeMergeSpaceProblem(230 * MB, 460 * MB - 1)
+    expect(bad).toContain("磁盘空间不足")
+    expect(bad).toContain("460.0 MB")
+    expect(bad).toContain("清理磁盘")
+    expect(volumeMergeSpaceProblem(0, 0)).toBe("")
+    expect(volumeMergeSpaceProblem(100, -1)).toBe("")
+  })
+
   test("manifestMismatch:没问题时给空串;没有结论可看也一样(调用方只在核不上时才问它)", () => {
     expect(manifestMismatch({}, { ok: true })).toBe("")
     expect(manifestMismatch({ whole: { name: NAME } }, { ok: true, code: "size" })).toBe("")
@@ -349,6 +384,15 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
     const download = between("async function downloadFrom", "async function resumePendingUpdate")
     expect(download).toContain("await concatFiles(parts, exe)")
     expect(download).toContain("declared += await downloadOne(a.url, p, false)")
+    // 合并前按 2 倍包体检查剩余空间(不够就抛,排在 concatFiles 之前)
+    expect(download).toContain("volumeMergeSpaceProblem(updateState.total || declared, freeDiskBytes(UPDATE_DIR))")
+    expect(download.indexOf("volumeMergeSpaceProblem")).toBeLessThan(download.indexOf("await concatFiles(parts, exe)"))
+    // downloadOne 的写流挂了 error 监听,写失败会让 Promise 拒绝而不是挂起/崩掉
+    const one = between("async function downloadOne", "async function probeSourceSpeed")
+    expect(one).toContain('out.on("error"')
+    expect(one).toContain("outFailed")
+    expect(one).toContain("waitDrain()")
+    expect(one).toContain("out.end((err)")
     // 安装链没起来时要接住那个 error 事件(不接的话工坊带着未捕获异常退出;分卷演练里撞到过)
     const apply = between("function scheduleApply(filePath, kind)", "async function runUpdate()")
     expect(apply).toContain('child.on("error", (e) => console.warn("[wb-studio] 安装链没有启动:"')

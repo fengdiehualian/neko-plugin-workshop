@@ -1389,22 +1389,68 @@ export function wholeOfVolumes(vols, name) {
   return { name: String(name || ""), size: sizes.length && sizes.every((s) => s > 0) ? sizes.reduce((x, y) => x + y, 0) : 0 }
 }
 
-/** 把几卷按顺序拼成一个文件(分卷只是按字节顺序切开的,原样接回去就是整包)。 */
+/** 把几卷按顺序拼成一个文件(分卷只是按字节顺序切开的,原样接回去就是整包)。
+ *  写流上必须挂 error 监听:磁盘满/文件被占用时 createWriteStream 的 error 是异步事件,
+ *  没人接就是未捕获异常(整个工坊进程崩掉)或 Promise 永远不落定;这里让它随 Promise 一起 reject。 */
 export async function concatFiles(parts, dest) {
   const fs = require("node:fs")
   const out = fs.createWriteStream(dest)
+  let outErr = null
+  let failOut = null
+  const outFailed = new Promise((_, rej) => { failOut = rej })
+  outFailed.catch(() => {}) // 出错时先由 race 接住;这一条防「事件比 race 晚到」造成 unhandled rejection
+  out.on("error", (e) => { outErr = e; if (failOut) failOut(e) })
+  const ended = () => new Promise((res, rej) => {
+    let done = false
+    const finish = (err) => { if (done) return; done = true; err ? rej(err) : res() }
+    try {
+      out.end((err) => finish(err || outErr || null))
+    } catch (e) { finish(e) }
+  })
   try {
     for (const p of parts) {
-      await new Promise((res, rej) => {
-        const rs = fs.createReadStream(p)
-        rs.on("error", rej)
-        rs.on("end", res)
-        rs.pipe(out, { end: false })
-      })
+      if (outErr) throw outErr
+      await Promise.race([
+        new Promise((res, rej) => {
+          const rs = fs.createReadStream(p)
+          rs.on("error", rej)
+          rs.on("end", res)
+          rs.pipe(out, { end: false })
+        }),
+        outFailed,
+      ])
     }
-  } finally {
-    await new Promise((r) => out.end(r))
+    if (outErr) throw outErr
+    await Promise.race([ended(), outFailed])
+  } catch (e) {
+    try { out.destroy() } catch {}
+    throw e
   }
+}
+
+/** 目标目录所在磁盘还剩多少字节(bavail * bsize);查不出来(老 Node/Bun 没有 statfsSync、目录不在)返回 -1。 */
+export function freeDiskBytes(dir, fsImpl = require("node:fs")) {
+  try {
+    if (typeof fsImpl.statfsSync !== "function") return -1
+    const st = fsImpl.statfsSync(dir)
+    const blocks = Number(st && (st.bavail ?? st.bfree))
+    const bsize = Number(st && (st.bsize || st.frsize || 0))
+    const n = blocks * bsize
+    return Number.isFinite(n) && n >= 0 ? n : -1
+  } catch { return -1 }
+}
+
+/** 分卷合并前的空间检查:各卷已经下到盘上,再写一份同样大的整包(盘上峰值约 2 倍包体,~460MB 级),
+ *  接着解包/安装还要一份空间,所以要求此刻剩余空间 >= 2 * 包体。空间够或查不出来(返回 -1)时返回空串。 */
+export function volumeMergeSpaceProblem(totalBytes, freeBytes) {
+  const total = Number(totalBytes) || 0
+  const free = Number(freeBytes)
+  if (!(total > 0) || !(free >= 0)) return ""
+  const need = total * 2
+  if (free >= need) return ""
+  const mb = (n) => (n / (1024 * 1024)).toFixed(1)
+  return "磁盘空间不足:合并分卷并解包约需 " + mb(need) + " MB,当前可用 " + mb(free) +
+    " MB。请先清理磁盘,再重试更新"
 }
 
 /**
