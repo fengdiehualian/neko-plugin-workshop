@@ -9328,22 +9328,28 @@ const boot = async () => {
 
 // ---------- 内置窗口(Edge/Chrome 等 Chromium 系浏览器 --app 模式)与退出管理 ----------
 const STUDIO_LOCK = join(__dirname, "runtime", "studio.lock")
-// 工坊自己的进程号,开始服务时写进去、退出时摘掉。安装器更新时只停这一个进程(见 make-setup-iexpress.py 生成的
-// install.cmd),不再按名字结束电脑上所有的 bun.exe——别的项目也在用它
+// 工坊自己的进程号与启动时间,开始服务时写进去、退出时摘掉。安装器更新时只停这一个进程(见 make-setup-iexpress.py
+// 生成的 install.cmd),不再按名字结束电脑上所有的 bun.exe——别的项目也在用它
 const STUDIO_PID = join(__dirname, "runtime", "studio.pid")
 
-/** 把自己的进程号记到 runtime\studio.pid。只在真正开始监听之后写:端口被占、起不来的那一个不写,
- *  免得盖掉正在服务的那个实例的号码。写不成也不碍事——安装器找不到这个文件时按端口找(同样是先核对
- *  进程是不是从本安装文件夹里跑起来的才动手) */
+/** 把自己的进程号和启动时间记到 runtime\studio.pid:"<进程号> <启动时间毫秒(Unix 纪元)>"。
+ *  只在真正开始监听之后写:端口被占、起不来的那一个不写,免得盖掉正在服务的那个实例的号码。
+ *  安装器核对进程号之外还认进程名必须是 bun.exe、启动时间对得上——Windows 会复用进程号,光看号码与
+ *  程序在安装目录里不够(同文件夹里的 _py\python.exe、_zcode\node.exe 都可能接手那个号码)。
+ *  写不成也不碍事——安装器找不到这个文件时按端口找(同样是先核对进程名与路径才动手)。
+ *  老版本只写进程号,安装器照样认(那时不比对启动时间)。 */
 function recordStudioPid() {
-  try { require("node:fs").writeFileSync(STUDIO_PID, String(process.pid), "utf8") } catch {}
+  try {
+    const startedMs = Date.now() - Math.round(process.uptime() * 1000)
+    require("node:fs").writeFileSync(STUDIO_PID, String(process.pid) + " " + String(startedMs), "utf8")
+  } catch {}
 }
 
-/** 退出时摘掉;文件里已经不是自己的号码就不动 */
+/** 退出时摘掉;文件里的进程号已经不是自己的就不动 */
 function clearStudioPid() {
   try {
     const fs = require("node:fs")
-    if (fs.readFileSync(STUDIO_PID, "utf8").trim() === String(process.pid)) fs.unlinkSync(STUDIO_PID)
+    if (fs.readFileSync(STUDIO_PID, "utf8").trim().split(/\s+/)[0] === String(process.pid)) fs.unlinkSync(STUDIO_PID)
   } catch {}
 }
 // Linux 上能开 --app 窗口的浏览器,按这个次序找:先看 PATH 上的命令(发行版自带的、snap/flatpak 的包装脚本都在 PATH 上),

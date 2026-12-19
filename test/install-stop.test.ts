@@ -7,19 +7,21 @@ import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 // 安装器「停工坊」这一步(workbench/make-setup-iexpress.py 给 install.cmd 的 :stop_workshop),以及工坊自己记进程号
-// (runtime\studio.pid)的那两处。
+// 与启动时间(runtime\studio.pid)的那两处。
 //
 // 背景:install.cmd 以前写的是 taskkill /IM bun.exe /F——更新一次,电脑上别的项目在用的 bun.exe 也被一起结束。
-// 现在:工坊开始服务时把自己的进程号写进 runtime\studio.pid(退出时摘掉);安装器只认这一个进程,先核对它还在、
-// 而且程序是从本安装文件夹里跑起来的,才连子进程一起结束;号码已经被别的进程用掉的、进程已经不在的,都不动。
-// 没有这个文件时(老版本的工坊还没写)按监听端口找,做同样的核对。哪里都不按进程名或命令行去找、去停。
+// 现在:工坊开始服务时把自己的进程号与启动时间写进 runtime\studio.pid(退出时摘掉);安装器只认这一个进程,先核对它
+// 还在、进程名是 bun.exe、程序是从本安装文件夹里跑起来的,文件里记了启动时间还要对得上(相差不超过 5 秒),才连子进程
+// 一起结束;号码已经被别的进程用掉的——包括同文件夹里的 _py\python.exe、_zcode\node.exe——都不动。没有这个文件时
+// (老版本的工坊还没写)按监听端口找,做同样的核对(进程名、路径)。哪里都不按进程名或命令行批量去找、去停。
 //
 // 三层:
-//   ① 源码断言(两个平台都跑):install.cmd 里不许再出现按名字的写法;停止步骤的先后;那行 PowerShell 在批处理里
+//   ① 源码断言(两个平台都跑):install.cmd 里不许出现按名字批量结束的写法;停止步骤的先后;那行 PowerShell 在批处理里
 //      能原样到达(没有百分号、双引号,不在括号块里);工坊是开始监听之后才写、在退出回调里摘
 //   ② 真进程(只在 Windows 上跑):把模板里停止这一步的原文拼成批处理交给 cmd,对着临时文件夹里的真进程验——
-//      本文件夹里的那个被停、别的 bun 活着、号码被复用的不动、进程没了的跳过、没有 pid 文件时按端口找
-//   ③ 真实例(两个平台都跑):开始服务后文件里是自己这个进程的号码;重复启动的那一个不盖掉它
+//      本文件夹里的 bun.exe 被停、别的 bun 活着、号码被复用的不动、同文件夹里不是 bun.exe 的程序不动、
+//      启动时间对不上的不动、进程没了的跳过、没有 pid 文件时按端口找
+//   ③ 真实例(两个平台都跑):开始服务后文件里是自己这个进程的号码与启动时间;重复启动的那一个不盖掉它
 
 const WIN = process.platform === "win32"
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -93,17 +95,28 @@ describe("写法钉住(源码断言):安装器不再按名字结束进程,只停
     expect(code).toContain("& taskkill.exe /PID $id /T /F | Out-Null")
   })
 
-  test("停止步骤:读 pid 文件 → 核对进程还在、程序是从本文件夹里跑起来的 → 才按 PID 连子进程结束;没拿到 pid 才按端口找", () => {
+  test("停止步骤:读 pid 文件 → 核对进程还在、进程名是 bun.exe、程序是从本文件夹里跑起来的(有启动时间还要对得上)→ 才按 PID 连子进程结束;没拿到 pid 才按端口找", () => {
     expect(stopCode).toContain("runtime\\studio.pid")
     expect(stopCode).toContain("'ProcessId=' + $id")
     expect(stopCode).toContain(".StartsWith((")
+    expect(stopCode).toContain("$nm=[string]$p.Name")
+    expect(stopCode).toContain("if ($nm -ine 'bun.exe') { $ok=$false }")
+    expect(stopCode).toContain("'^([0-9]+)(\\s+[0-9]+)?$'")
+    expect(stopCode).toContain("$start=[long]$Matches[2].Trim()")
+    expect(stopCode).toContain("$d -gt 5000")
     expect(stopCode).toContain("left alone'); exit 0 };")
     const iFind = stopCode.indexOf("Get-CimInstance")
-    const iCheck = stopCode.indexOf(".StartsWith((")
+    const iName = stopCode.indexOf("$nm -ine 'bun.exe'")
+    const iPath = stopCode.indexOf(".StartsWith((")
+    const iStart = stopCode.indexOf("$d -gt 5000")
     const iKill = stopCode.indexOf("taskkill.exe /PID")
     expect(iFind).toBeGreaterThanOrEqual(0)
-    expect(iCheck, "先核对再动手").toBeGreaterThan(iFind)
-    expect(iKill, "核对过了才结束").toBeGreaterThan(iCheck)
+    expect(iPath, "先核对再动手").toBeGreaterThan(iFind)
+    expect(iName, "进程名也要核:同文件夹里的 _py\\python.exe、_zcode\\node.exe 接手了号码也不许停").toBeGreaterThan(iFind)
+    expect(iStart, "文件里记了启动时间就要比对").toBeGreaterThan(iFind)
+    expect(iKill, "核对过了才结束").toBeGreaterThan(iPath)
+    expect(iKill).toBeGreaterThan(iName)
+    expect(iKill).toBeGreaterThan(iStart)
     // 端口那条路只在没拿到 pid 时走;端口取自配置文件,默认 5099
     const iPid = stopCode.indexOf("$how='pid file'")
     const iPort = stopCode.indexOf("if ($id -eq 0) { $port=5099")
@@ -140,11 +153,12 @@ describe("写法钉住(源码断言):安装器不再按名字结束进程,只停
     expect(tplLines.slice(0, at(":stop_workshop")).filter((l) => l === "exit /b 0").length).toBeGreaterThan(0)
   })
 
-  test("工坊:开始监听之后才写,写的是自己的进程号;退出回调里摘掉;文件在 runtime\\ 下(更新时保留、不进安装包)", () => {
+  test("工坊:开始监听之后才写,写的是自己的进程号和启动时间;退出回调里摘掉;文件在 runtime\\ 下(更新时保留、不进安装包)", () => {
     const src = read("wb-studio.mjs")
     expect(src).toContain('const STUDIO_PID = join(__dirname, "runtime", "studio.pid")')
-    expect(src).toContain('writeFileSync(STUDIO_PID, String(process.pid), "utf8")')
-    expect(src).toContain('if (fs.readFileSync(STUDIO_PID, "utf8").trim() === String(process.pid)) fs.unlinkSync(STUDIO_PID)')
+    expect(src).toContain('const startedMs = Date.now() - Math.round(process.uptime() * 1000)')
+    expect(src).toContain('writeFileSync(STUDIO_PID, String(process.pid) + " " + String(startedMs), "utf8")')
+    expect(src).toContain('if (fs.readFileSync(STUDIO_PID, "utf8").trim().split(/\\s+/)[0] === String(process.pid)) fs.unlinkSync(STUDIO_PID)')
     // 只有一处调用,在开始监听的回调里(端口被占、起不来的那一个走不到这里,不会盖掉正在服务的那个实例)
     const calls = src.split("\n").filter((l) => l.trim() === "recordStudioPid()")
     expect(calls.length).toBe(1)
@@ -188,7 +202,7 @@ describe.skipIf(!WIN)("安装器的停止步骤,拿真进程验(只在 Windows �
     home = mkdtempSync(join(realpathSync.native(tmpdir()), "wbstop-"))
     dst = join(home, "Programs", "NEKOWorkshop")
     elsewhere = join(home, "another-project")
-    for (const d of [join(dst, "_bin"), join(dst, "runtime"), elsewhere]) mkdirSync(d, { recursive: true })
+    for (const d of [join(dst, "_bin"), join(dst, "_py"), join(dst, "runtime"), elsewhere]) mkdirSync(d, { recursive: true })
     try { linkSync(bunCopy, join(dst, "_bin", "bun.exe")) } catch { copyFileSync(bunCopy, join(dst, "_bin", "bun.exe")) }
     writeFileSync(join(dst, "wb-studio.mjs"), "// stands for an installed workshop\n")
     spawned = []
@@ -214,6 +228,22 @@ describe.skipIf(!WIN)("安装器的停止步骤,拿真进程验(只在 Windows �
     const p = launch(join(dst, "_bin", "bun.exe"), ["-e", code], dst)
     const pid = p.pid as number
     expect(pid, "顶替工坊的进程没起来").toBeTruthy()
+    const first = await firstLine(p)
+    if (code === SLEEPER) {
+      const kid = Number(first)
+      kids.push(kid)
+      return { pid, kid }
+    }
+    expect(first).toBe("up")
+    return { pid, kid: 0 }
+  }
+  /** 本文件夹里跑着的、但不是 bun.exe 的进程(同文件夹里的 _py\python.exe:号码被它接手时不许停)。 */
+  async function nonBunInside(code: string = SLEEPER): Promise<{ pid: number; kid: number }> {
+    const exe = join(dst, "_py", "python.exe")
+    try { linkSync(bunCopy, exe) } catch { copyFileSync(bunCopy, exe) }
+    const p = launch(exe, ["-e", code], dst)
+    const pid = p.pid as number
+    expect(pid, "顶替 python.exe 的进程没起来").toBeTruthy()
     const first = await firstLine(p)
     if (code === SLEEPER) {
       const kid = Number(first)
@@ -260,6 +290,8 @@ describe.skipIf(!WIN)("安装器的停止步骤,拿真进程验(只在 Windows �
     return { code: r.status, out: String(r.stdout || "") + String(r.stderr || "") }
   }
 
+  const LEFT = " is gone, is not bun.exe, does not run from inside this folder, or its start time does not match: left alone"
+
   test("pid 文件记的就是本文件夹里跑着的工坊:只停它和它的子进程;别的项目在用的 bun 不受影响", async () => {
     const other = await bunOutside()
     const shop = await shopInside()
@@ -274,12 +306,44 @@ describe.skipIf(!WIN)("安装器的停止步骤,拿真进程验(只在 Windows �
     expect(alive(other.kid), "别的项目的 bun 的子进程被结束了").toBe(true)
   }, 120000)
 
+  test("pid 文件带启动时间(新版本工坊写的):进程名 bun.exe、路径在文件夹里、启动时间对得上才停", async () => {
+    const shop = await shopInside()
+    writePid(String(shop.pid) + " " + String(Date.now() - 1000))
+    const r = runStop()
+    expect(r.out).toContain("Stopping the workshop of this folder: process " + shop.pid + " (found by pid file)")
+    expect(r.out).toContain("Stopped.")
+    expect(alive(shop.pid)).toBe(false)
+    expect(alive(shop.kid)).toBe(false)
+  }, 120000)
+
   test("pid 文件里的号码现在是别的程序的(号码被复用):不动它", async () => {
     const other = await bunOutside()
     writePid(String(other.pid))
     const r = runStop()
     expect(r.code).toBe(0)
-    expect(r.out).toContain("Process " + other.pid + " (found by pid file) is gone or does not run from inside this folder: left alone")
+    expect(r.out).toContain("Process " + other.pid + " (found by pid file)" + LEFT)
+    expect(r.out).not.toContain("Stopping")
+    expect(alive(other.pid)).toBe(true)
+    expect(alive(other.kid)).toBe(true)
+  }, 120000)
+
+  test("pid 文件里的启动时间对不上(同文件夹里的 bun.exe 接手了这个号码):不动它", async () => {
+    const shop = await shopInside()
+    writePid(String(shop.pid) + " " + String(Date.now() - 60000))
+    const r = runStop()
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("Process " + shop.pid + " (found by pid file)" + LEFT)
+    expect(r.out).not.toContain("Stopping")
+    expect(alive(shop.pid)).toBe(true)
+    expect(alive(shop.kid)).toBe(true)
+  }, 120000)
+
+  test("pid 文件指到的号码在本文件夹里、但程序不是 bun.exe(同文件夹里的 _py\\python.exe):不动它", async () => {
+    const other = await nonBunInside()
+    writePid(String(other.pid) + " " + String(Date.now() - 1000))
+    const r = runStop()
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("Process " + other.pid + " (found by pid file)" + LEFT)
     expect(r.out).not.toContain("Stopping")
     expect(alive(other.pid)).toBe(true)
     expect(alive(other.kid)).toBe(true)
@@ -316,8 +380,18 @@ describe.skipIf(!WIN)("安装器的停止步骤,拿真进程验(只在 Windows �
     expect(await firstLine(foreign)).toBe("up")
     const r = runStop()
     expect(r.code).toBe(0)
-    expect(r.out).toContain("Process " + pid + " (found by port " + port + ") is gone or does not run from inside this folder: left alone")
+    expect(r.out).toContain("Process " + pid + " (found by port " + port + ")" + LEFT)
     expect(alive(pid)).toBe(true)
+  }, 120000)
+
+  test("没有 pid 文件、端口上监听的是本文件夹里但不是 bun.exe 的程序:不动它", async () => {
+    const port = await writePort()
+    const other = await nonBunInside(LISTENER(port))
+    const r = runStop()
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("Process " + other.pid + " (found by port " + port + ")" + LEFT)
+    expect(r.out).not.toContain("Stopping")
+    expect(alive(other.pid)).toBe(true)
   }, 120000)
 
   test("没有 pid 文件、也没有东西在监听:没有可停的", async () => {
@@ -409,22 +483,30 @@ describe("工坊记下自己的进程号(起真实例,两个平台都跑)", () =
     })
   }
 
-  test("开始服务后 runtime/studio.pid 里是自己这个进程的号码", async () => {
+  test("开始服务后 runtime/studio.pid 里是自己这个进程的号码和启动时间", async () => {
     const s = await prepare()
     const proc = s.start()
     await waitReady(s, proc)
     expect(proc.pid).toBeTruthy()
-    expect(readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8")).toBe(String(proc.pid))
+    const parts = readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8").trim().split(/\s+/)
+    expect(parts.length).toBe(2)
+    expect(parts[0]).toBe(String(proc.pid))
+    const startedMs = Number(parts[1])
+    expect(Number.isFinite(startedMs), "第二个字段是启动时间(Unix 纪元毫秒)").toBe(true)
+    expect(startedMs).toBeGreaterThan(Date.now() - 120000)
+    expect(startedMs).toBeLessThanOrEqual(Date.now())
   }, 60000)
 
   test("同一个目录重复启动的那一个不起服务,也不改这个文件(盖掉的话安装器就找错进程了)", async () => {
     const s = await prepare()
     const first = s.start()
     await waitReady(s, first)
+    const before = readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8")
+    expect(before.trim().split(/\s+/)[0]).toBe(String(first.pid))
     const second = s.start()
     await waitExit(second)
     expect(second.exitCode, "重复启动的实例该自己退出").toBe(0)
-    expect(readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8")).toBe(String(first.pid))
+    expect(readFileSync(join(s.dir, "runtime", "studio.pid"), "utf8")).toBe(before)
     expect(first.exitCode, "先启动的那个不受影响").toBeNull()
     const r = await fetch(s.base + "/api/health", { signal: AbortSignal.timeout(3000) })
     expect(r.ok).toBe(true)

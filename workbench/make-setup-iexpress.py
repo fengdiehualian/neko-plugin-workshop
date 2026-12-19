@@ -19,8 +19,9 @@ runtime/ 与 workspace/ 不在包内,升级时保留。
 bsdtar 3.8.4 只带 zlib)。它们由 workbench/unpack_xz.py 用运行时里的 Python 解,所以顺序是先装运行时;
 引擎核过 sha256 才改成正式名字,语料解完整个目录才改名——解到一半被打断,不会留下一个看着像装好了的东西。
 更新时 install.cmd 先停掉本文件夹里正在运行的工坊:只停 runtime\\studio.pid 记下的那一个进程(先核对那个
-进程还在、程序是从本文件夹里跑起来的),不按名字结束电脑上所有的 bun.exe——别的项目也在用它。写法与取舍
-见模板里的 :stop_workshop;真跑的结果记在发版记录里(test/install-stop.test.ts 在 Windows 上拿真进程验)。
+进程还在、进程名是 bun.exe、程序是从本文件夹里跑起来的,文件里记了启动时间时还要对得上),不按名字结束
+电脑上所有的 bun.exe——别的项目也在用它。写法与取舍见模板里的 :stop_workshop;真跑的结果记在发版记录里
+(test/install-stop.test.ts 在 Windows 上拿真进程验)。
 
 v1.2.87 至 v1.2.88 的做法是运行时不进 Setup.exe、由安装器在新机器上联网下载(码云单个附件上限 100 MB);
 v1.2.89 起按用户决定不再受这个上限约束,四样都打进 exe,新机器首装不用联网。
@@ -110,16 +111,18 @@ start "" "%DST%\start.cmd"
 exit /b 0
 
 :stop_workshop
-rem The workshop writes its own process id into runtime\studio.pid when it starts. Only that one process is
-rem ended, together with its children, and only while that process id still runs a program from inside this
-rem folder: Windows reuses process ids, so an id that now belongs to something else is left alone.
+rem The workshop writes its own process id and start time into runtime\studio.pid when it starts (the start time
+rem in milliseconds since the Unix epoch; versions before v1.2.91 wrote the id alone). Only that one process is
+rem ended, together with its children, and only while that process id still runs bun.exe from inside this folder:
+rem Windows reuses process ids, so an id that now belongs to something else - a python.exe or node.exe of this
+rem folder included - is left alone. When the file records a start time it must match too (within 5 seconds).
 rem A workshop of a version older than v1.2.88 does not write the file yet; it is then found by the port it
-rem listens on (wb-studio.config.json, 5099 by default), with the same check that it runs from inside this
-rem folder. Nothing is ever matched by image name or by command line.
+rem listens on (wb-studio.config.json, 5099 by default), with the same check that it runs bun.exe from inside
+rem this folder (no start time to compare). Nothing is ever matched by image name or by command line.
 rem The PowerShell line must stay free of percent signs and double quotes (cmd would eat them) and must not sit
 rem inside a bracketed block. It exits 0 when nothing had to be stopped or the process is gone, 1 otherwise.
 set "NEKO_STOP_DST=%DST%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $root=$env:NEKO_STOP_DST; $how=''; $id=0; $f=Join-Path $root 'runtime\studio.pid'; if (Test-Path -LiteralPath $f) { $t=[string](Get-Content -LiteralPath $f -Raw); $t=$t.Trim(); if ($t -match '^[0-9]+$') { $id=[int]$t; $how='pid file' } else { Write-Output 'runtime\studio.pid does not hold a process id: ignored' } }; if ($id -eq 0) { $port=5099; $cfg=Join-Path $root 'wb-studio.config.json'; if (Test-Path -LiteralPath $cfg) { $j=Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json; if ($j.port -ge 1 -and $j.port -le 65535) { $port=[int]$j.port } }; $pat='\sTCP\s+[0-9.]+:' + $port + '\s+\S+\s+LISTENING\s+([0-9]+)\s*$'; foreach ($l in (& netstat.exe -ano -p TCP)) { if ($l -match $pat) { $id=[int]$Matches[1]; $how='port ' + $port } } }; if ($id -eq 0) { Write-Output 'The workshop of this folder is not running: nothing to stop'; exit 0 }; $p=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $exe=[string]$p.ExecutablePath; if (-not $exe.ToLowerInvariant().StartsWith(($root.TrimEnd('\') + '\').ToLowerInvariant())) { Write-Output ('Process ' + $id + ' (found by ' + $how + ') is gone or does not run from inside this folder: left alone'); exit 0 }; Write-Output ('Stopping the workshop of this folder: process ' + $id + ' (found by ' + $how + ')'); & taskkill.exe /PID $id /T /F | Out-Null; $n=0; while ($n -lt 50) { $g=Get-Process -Id $id; if (-not $g -or $g.HasExited) { break }; Start-Sleep -Milliseconds 200; $n=$n+1 }; $g=Get-Process -Id $id; if ($g -and -not $g.HasExited) { Write-Output '  [!] It is still running after 10 seconds'; exit 1 }; Write-Output '  Stopped.'; exit 0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $root=$env:NEKO_STOP_DST; $how=''; $id=0; $start=0; $f=Join-Path $root 'runtime\studio.pid'; if (Test-Path -LiteralPath $f) { $t=[string](Get-Content -LiteralPath $f -Raw); $t=$t.Trim(); if ($t -match '^([0-9]+)(\s+[0-9]+)?$') { $id=[int]$Matches[1]; if ($Matches[2]) { $start=[long]$Matches[2].Trim() }; $how='pid file' } else { Write-Output 'runtime\studio.pid does not hold a process id: ignored' } }; if ($id -eq 0) { $port=5099; $cfg=Join-Path $root 'wb-studio.config.json'; if (Test-Path -LiteralPath $cfg) { $j=Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json; if ($j.port -ge 1 -and $j.port -le 65535) { $port=[int]$j.port } }; $pat='\sTCP\s+[0-9.]+:' + $port + '\s+\S+\s+LISTENING\s+([0-9]+)\s*$'; foreach ($l in (& netstat.exe -ano -p TCP)) { if ($l -match $pat) { $id=[int]$Matches[1]; $how='port ' + $port } } }; if ($id -eq 0) { Write-Output 'The workshop of this folder is not running: nothing to stop'; exit 0 }; $p=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $exe=[string]$p.ExecutablePath; $nm=[string]$p.Name; $ok=$true; if ($nm -ine 'bun.exe') { $ok=$false }; if (-not $exe.ToLowerInvariant().StartsWith(($root.TrimEnd('\') + '\').ToLowerInvariant())) { $ok=$false }; if ($ok -and $start -gt 0) { $g=Get-Process -Id $id; $actual=[long]((($g.StartTime.ToUniversalTime().Ticks - 621355968000000000) / 10000)); $d=$actual - $start; if ($d -lt 0) { $d = -$d }; if ($d -gt 5000) { $ok=$false } }; if (-not $ok) { Write-Output ('Process ' + $id + ' (found by ' + $how + ') is gone, is not bun.exe, does not run from inside this folder, or its start time does not match: left alone'); exit 0 }; Write-Output ('Stopping the workshop of this folder: process ' + $id + ' (found by ' + $how + ')'); & taskkill.exe /PID $id /T /F | Out-Null; $n=0; while ($n -lt 50) { $g=Get-Process -Id $id; if (-not $g -or $g.HasExited) { break }; Start-Sleep -Milliseconds 200; $n=$n+1 }; $g=Get-Process -Id $id; if ($g -and -not $g.HasExited) { Write-Output '  [!] It is still running after 10 seconds'; exit 1 }; Write-Output '  Stopped.'; exit 0"
 if errorlevel 1 echo   [!] Could not confirm that the workshop of this folder is stopped. If its window is still open, close it and double-click start.cmd.
 ping -n 2 127.0.0.1 >nul
 exit /b 0
