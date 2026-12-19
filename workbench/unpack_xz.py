@@ -12,7 +12,8 @@
     engine:每个文件先写成 <名字>.part,全部写完、引擎程序核过 sha256 之后才改成正式名字(改名是一步完成的)。
     corpus :先解到 <工坊文件夹>\\market-corpus.part\\,整个解完、文件数够数之后,目录才改名成 market-corpus。
     forge  :只重放 market-corpus\\plugin-forge 这一个目录(升级时发现本地这份的树哈希和随包钉版不一样才调):
-             解到 market-corpus\\plugin-forge.part、按树哈希核过才替换旧目录,同时把语料锁里 plugin-forge
+             解到 market-corpus\\plugin-forge.part、按 tree_hash(plugin-forge\\src) 核过(语料锁记的是
+             slug/src 这个目录的树哈希,不是 plugin-forge 根)才替换旧目录,同时把语料锁里 plugin-forge
              那一条换成包里带的那一条,并在新目录下写标记文件 .neko-bundled(内容=树哈希)。其它语料目录不动。
 出错一律非零退出,只打印一行 ASCII 的说明(安装器窗口的代码页不确定);正式名字下不会留下半截文件。
 
@@ -265,7 +266,12 @@ def unpack_forge(archive, dest, want_hash):
         each_member(archive, handle)
         if n < FORGE_MIN_FILES:
             raise UnpackError("the corpus archive holds only %d plugin-forge files (a complete one holds dozens)" % n)
-        got, files = tree_hash(stage)
+        # 语料锁的树哈希算的是 <slug>/src(forge-pin.json 的 corpus_root = market-corpus/plugin-forge/src);
+        # plugin-forge 根目录下的标记文件不在里面。
+        src_dir = os.path.join(stage, "src")
+        if not os.path.isdir(src_dir):
+            raise UnpackError("the plugin-forge archive has no src directory: the tree hash cannot be checked")
+        got, files = tree_hash(src_dir)
         if got != want_hash:
             raise UnpackError("plugin-forge tree hash mismatch after unpacking: got %s.. files=%d, want %s.."
                               % (got[:12], files, want_hash[:12]))

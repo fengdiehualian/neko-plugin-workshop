@@ -559,7 +559,7 @@ old_members = [("market-corpus/p/%04d.md" % i, b"old", 0o644) for i in range(100
     ("market-corpus/plugin-forge/src/old.py", b"old\n", 0o644),
     ("market-corpus/corpus.lock.json", lock_bytes(old_fe), 0o644)]
 old = xz_tar(os.path.join(src, "old.tar.xz"), old_members, mode="w|")
-forge_files = {"src/new_%02d.py" % i: ("new %d\n" % i).encode() for i in range(60)}
+forge_files = {"new_%02d.py" % i: ("new %d\n" % i).encode() for i in range(60)}
 forge_files["README"] = b"plugin-forge\n"
 forge_files["docs/\u8bf4\u660e.md"] = b"cjk\n"
 h = hashlib.sha256()
@@ -570,7 +570,7 @@ new_fe = {"commit": "2" * 40, "computedHash": new_hash, "files": len(forge_files
 new_members = ([("market-corpus/p/%04d.md" % i, b"new", 0o644) for i in range(1000)] + [
     ("market-corpus/other/keep.txt", b"CHANGED\n", 0o644),
     ("market-corpus/corpus.lock.json", lock_bytes(new_fe), 0o644)]
-    + [("market-corpus/plugin-forge/" + k, v, 0o644) for k, v in sorted(forge_files.items())])
+    + [("market-corpus/plugin-forge/src/" + k, v, 0o644) for k, v in sorted(forge_files.items())])
 new = xz_tar(os.path.join(src, "new.tar.xz"), new_members, mode="w|")
 out = {"new_hash": new_hash, "new_fe": new_fe}
 # 老安装:普通解语料(不写标记文件,和老安装器装出来的一样),再把本地锁里别的条目改成比包里「新」的样子
@@ -594,7 +594,7 @@ out["lock_entries"] = sorted(lock2["entries"].keys())
 out["no_part"] = not os.path.exists(os.path.join(d, "market-corpus/plugin-forge.part"))
 out["no_lock_part"] = not os.path.exists(lp + ".part")
 import unpack_xz as ux
-out["rehash"] = list(ux.tree_hash(os.path.join(d, "market-corpus/plugin-forge")))
+out["rehash"] = list(ux.tree_hash(os.path.join(d, "market-corpus/plugin-forge/src")))
 # 树哈希对不上:旧目录、旧锁、没有标记,一个都不动
 d2 = fresh("bad")
 run_helper("corpus", old, d2)
@@ -625,7 +625,7 @@ emit(out)
     expect(r.marker.trim(), "新目录下写标记文件,内容是树哈希").toBe(r.new_hash)
     expect(r.forge_files).toContain(".neko-bundled")
     expect(r.forge_files).toContain("src/new_59.py")
-    expect(r.forge_files).toContain("docs/说明.md")
+    expect(r.forge_files).toContain("src/docs/说明.md")
     expect(r.forge_files).not.toContain("src/old.py")
     expect(r.other_keep, "别的语料目录原样不动(即使新包里的那份内容不同)").toBe("keep me\n")
     expect(r.p_sample).toBe("old")
