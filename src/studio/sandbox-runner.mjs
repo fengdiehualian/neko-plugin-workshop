@@ -634,15 +634,30 @@ async function hashFileHeadAsync(file) {
 
 // ---------------------------------------------------------------- 子进程环境、探测、整行命令
 
-/** 起 forge 脚本用的环境变量。
+// 起 forge 脚本用的子进程环境:只按白名单带系统变量(PATH、TEMP/TMP、用户目录、系统盘等),其余一律不传——
+// 父进程环境里可能有 API 密钥、token、NEKO_*/ZCODE_* 配置或 PYTHONPATH(_site),试运行不是权限隔离,
+// 但这些变量没有理由再顺手递给插件;插件真要用凭证,也得是它自己读配置,而不是环境里白捡。
+const SANDBOX_ENV_ALLOW = new Set([
+  "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE",
+  "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "USERNAME", "USERDOMAIN", "USER", "LOGNAME",
+  "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS",
+  "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SHELL", "DISPLAY",
+])
+
+/** 起 forge 脚本用的环境变量(白名单)。
  *  PYTHONUTF8 / PYTHONIOENCODING:不设时 stdout 是 GBK,中文按 UTF-8 解码会乱,遇到编不了的字符(emoji)直接
  *  UnicodeEncodeError、零输出、退 1。隔离模式(-I)会忽略 PYTHON* 变量,所以起进程时不能加 -I。
  *  PYTHONDONTWRITEBYTECODE:dry_load.py 会 import 同目录的 sandbox 模块,不设会往语料目录写 __pycache__,
  *  等于改了语料目录,下次还会被核对的第 3 道拦下。
- *  去掉 PYTHONPATH:工坊启动时把它指向自己的 _site(wb-studio.mjs 的 boot()),那是给插件 CLI 用的,不该漏给 forge 的脚本。 */
+ *  不传 PYTHONPATH:工坊启动时把它指向自己的 _site(wb-studio.mjs 的 boot()),那是给插件 CLI 用的,不该漏给 forge 的脚本。
+ *  白名单按大写比较(Windows 上 Path/PATH 大小写不定,保留原键名),其余键(含 PYTHON* 与各种密钥)都不复制。 */
 export function sandboxChildEnv(env = process.env) {
-  const e = { ...env }
-  delete e.PYTHONPATH
+  const e = {}
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v === undefined) continue
+    if (SANDBOX_ENV_ALLOW.has(k.toUpperCase())) e[k] = String(v)
+  }
   e.PYTHONUTF8 = "1"
   e.PYTHONIOENCODING = "utf-8"
   e.PYTHONDONTWRITEBYTECODE = "1"

@@ -2687,10 +2687,19 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     expect(pull().startsWith(quoted(join("_zcode", "node" + ext)))).toBe(true)
   })
 
-  test("子进程环境变量:设三个、去一个,别的不动", () => {
-    const env = sandboxChildEnv({ PATH: "x", PYTHONPATH: "leak", PYTHONUTF8: "0", OTHER: "1" } as NodeJS.ProcessEnv)
-    expect(env).toEqual({ PATH: "x", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1", OTHER: "1" })
-    expect("PYTHONPATH" in env).toBe(false)
+  test("子进程环境变量按白名单带:系统变量留,PYTHON* 三项设上,PYTHONPATH 与密钥类变量一律不传", () => {
+    const env = sandboxChildEnv({
+      PATH: "x", Path: "y", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
+      NEKO_CORPUS_DIR: "/corpus", PYTHONPATH: "leak", PYTHONUTF8: "0",
+      OPENAI_API_KEY: "sk-secret", ZCODE_TOKEN: "tok", OTHER: "1",
+    } as NodeJS.ProcessEnv)
+    expect(env).toEqual({
+      PATH: "x", Path: "y", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
+      PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
+    })
+    for (const k of ["PYTHONPATH", "NEKO_CORPUS_DIR", "OPENAI_API_KEY", "ZCODE_TOKEN", "OTHER"]) {
+      expect(k in env, k + " 不该传给子进程").toBe(false)
+    }
   })
 })
 
