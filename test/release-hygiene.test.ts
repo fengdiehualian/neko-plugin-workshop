@@ -656,11 +656,15 @@ def fake_call(url, data=None, method="GET", ctype="application/json", raw=None, 
             return 200, [dict(a) for a in state["gh_assets"]]
         if "uploads.github.com" in url and method == "POST":
             name = url.split("name=")[1]
+            aid = state["next_id"]; state["next_id"] += 1
             state["gh_assets"] = [a for a in state["gh_assets"] if a["name"] != name]
-            state["gh_assets"].append({"id": state["next_id"], "name": name, "size": len(raw), "blob": raw, "url": url})
-            state["next_id"] += 1
-            return 201, {"id": state["next_id"], "size": len(raw)}
+            state["gh_assets"].append({"id": aid, "name": name, "state": "uploaded", "size": len(raw), "blob": raw, "url": url})
+            return 201, {"id": aid, "name": name, "state": "uploaded", "size": len(raw)}
         if method == "DELETE":
+            if "/releases/assets/" in url:
+                aid = int(url.rsplit("/", 1)[1])
+                state.setdefault("gh_del", []).append(aid)
+                state["gh_assets"] = [a for a in state["gh_assets"] if a.get("id") != aid]
             return 204, ""
         return 404, "Not Found"
     if "gitee.com" in url:
@@ -733,11 +737,29 @@ rc1, out1 = run_once()
 first = snapshot()
 rc2, out2 = run_once()
 rerun = snapshot()
-print("##JSON##" + json.dumps({"rc": [rc1, rc2], "first": first, "rerun": rerun, "out": out1[-700:] + " || " + out2[-500:]}, ensure_ascii=True))
+
+def seed_and_run(asset):
+    state["gh_assets"] = [dict(asset)]
+    state["gh_del"] = []
+    rc, out = run_once()
+    rows = [a for a in state["gh_assets"] if a.get("name") == NAME]
+    row = rows[0] if rows else {}
+    return {"rc": rc, "out": out[:600], "deleted": list(state["gh_del"]), "count": len(rows),
+            "asset_state": row.get("state"), "asset_size": row.get("size"), "whole_ok": row.get("blob") == BLOB}
+
+# 同名资产 state 不是 uploaded(上传中断留下的 starter):删掉重传
+stale_state = seed_and_run({"id": 900, "name": NAME, "state": "starter", "size": len(BLOB), "blob": b"stale"})
+# 同名资产 state=uploaded 但 size 与本地不同(旧包/半截):删掉重传
+stale_size = seed_and_run({"id": 901, "name": NAME, "state": "uploaded", "size": len(BLOB) - 1, "blob": b"stale"})
+# 同名资产 state=uploaded 且 size 一致:不删、不重传
+good_same = seed_and_run({"id": 902, "name": NAME, "state": "uploaded", "size": len(BLOB), "blob": BLOB})
+print("##JSON##" + json.dumps({"rc": [rc1, rc2], "first": first, "rerun": rerun,
+                              "stale_state": stale_state, "stale_size": stale_size, "good_same": good_same,
+                              "out": out1[-700:] + " || " + out2[-500:]}, ensure_ascii=True))
 `
 
 /** 跑一遍 PUBLISH_MAIN_PRELUDE:dir 里放一份假安装包和一份更新说明,vmax 是调小后的卷上限(0 = 不调)。 */
-function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; rerun: any; out: string } {
+function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; rerun: any; out: string; stale_state: any; stale_size: any; good_same: any } {
   if (!PY.path) throw new Error(TOOLS)
   const K = keys()
   rmSync(dir, { recursive: true, force: true })
@@ -840,6 +862,22 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     expect(r.first.merged_is_installer).toBeNull()
     expect(r.first.gh_manifest_ok && r.first.gt_manifest_ok).toBe(true)
     expect(r.rerun).toEqual(r.first)
+    // GitHub 同名资产:state 不是 uploaded 或 size 对不上 → 删掉重传;都在且一致 → 跳过
+    expect(r.stale_state.rc, r.stale_state.out).toBe(0)
+    expect(r.stale_state.deleted, "state=starter 的同名资产该被删掉").toEqual([900])
+    expect(r.stale_state.count).toBe(1)
+    expect(r.stale_state.asset_state).toBe("uploaded")
+    expect(r.stale_state.asset_size).toBeGreaterThan(0)
+    expect(r.stale_state.whole_ok, "重传的是本地这份字节").toBe(true)
+    expect(r.stale_state.out).toContain("先删再传")
+    expect(r.stale_size.rc, r.stale_size.out).toBe(0)
+    expect(r.stale_size.deleted, "size 对不上的同名资产该被删掉").toEqual([901])
+    expect(r.stale_size.asset_state).toBe("uploaded")
+    expect(r.stale_size.whole_ok).toBe(true)
+    expect(r.good_same.rc, r.good_same.out).toBe(0)
+    expect(r.good_same.deleted, "state=uploaded 且 size 一致的资产不删").toEqual([])
+    expect(r.good_same.count).toBe(1)
+    expect(r.good_same.out).toContain("GitHub 资产已存在(state=uploaded")
   }, T)
 })
 

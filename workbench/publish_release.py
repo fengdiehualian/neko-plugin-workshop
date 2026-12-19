@@ -258,14 +258,28 @@ def main():
                 return "建 release 失败 HTTP %s %s" % (code, str(rel)[:160])
             rid = rel["id"]
         code, assets = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets", headers=H)
-        if any(a.get("name") == NAME for a in (assets if isinstance(assets, list) else [])):
-            print("  GitHub 资产已存在")
+        same = [a for a in (assets if isinstance(assets, list) else []) if isinstance(a, dict) and a.get("name") == NAME]
+        # 同名资产不算数:必须是 state == "uploaded" 且 size 与本地文件一致。上传中断留下的 starter / 旧版本留下的
+        # 不同字节的同名文件,不删掉就会让重跑以为「已存在」而跳过,发布页上挂着坏包。
+        good = [a for a in same if a.get("state") == "uploaded" and a.get("size") == len(blob)]
+        if good:
+            print("  GitHub 资产已存在(state=uploaded,size=%s 字节一致)" % format(len(blob), ","))
         else:
+            if same:
+                print("  GitHub 同名资产不可用,先删再传:", "; ".join(
+                    "id=%s state=%s size=%s" % (a.get("id"), a.get("state"), a.get("size")) for a in same))
+                for a in same:
+                    dc, dres = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/assets/{a.get('id')}",
+                                    method="DELETE", headers=H)
+                    if dc not in (200, 204):
+                        return "删除不可用的同名资产失败 HTTP %s %s" % (dc, str(dres)[:120])
             c, res = call(f"https://uploads.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets?name={NAME}",
                           raw=blob, method="POST", ctype="application/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT)
             print("  GitHub 上传:", c, (res or {}).get("size") if isinstance(res, dict) else str(res)[:80])
             if c not in (200, 201):
                 return "资产上传失败 HTTP %s %s" % (c, str(res)[:160])
+            if not isinstance(res, dict) or res.get("state") != "uploaded" or res.get("size") != len(blob):
+                return "资产上传后核对未通过 HTTP %s %s" % (c, str(res)[:160])
         return ""
 
     fails = []
