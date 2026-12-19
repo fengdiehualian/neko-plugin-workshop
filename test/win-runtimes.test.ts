@@ -492,8 +492,12 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
     expect(line).toContain("Invoke-WebRequest -Uri ($base+'/api/health')")
     expect(line).not.toContain("'http://127.0.0.1:5099")
     expect(line).toContain("Join-Path $root 'runtime\\studio.lock'")
-    expect(line).toContain("$prof='--user-data-dir=")
-    expect(line).toContain("$root+'\\runtime\\edge-profile'")
+    // 这一行嵌在批处理的括号块里:里面不许再有字面双引号 —— cmd 不认 \" 当转义,成对的 \" 会把 cmd 的引号
+    // 状态翻掉,括号块里的括号就提前闭合(2026-12-19 实测 start.cmd 报 "was unexpected at this time")。
+    // 路径两边要的双引号改用 PowerShell 的 [char]34。
+    expect(line).not.toContain('\\"')
+    expect(line).toContain("$q=[char]34")
+    expect(line).toContain("$prof='--user-data-dir='+$q+$root+'\\runtime\\edge-profile'+$q")
     expect(line).toContain("$app='--app='+$base")
     // 浏览器路径:有内容、去掉首尾空白后文件还在,才算可用;否则按空串处理(与 start.sh 对空串、失效路径的做法一致)
     expect(line).toContain("$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){")
