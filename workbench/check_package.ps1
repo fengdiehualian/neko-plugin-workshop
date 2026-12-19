@@ -30,7 +30,7 @@ Write-Output ("payload.zip entries: " + $names.Count)
 # two license texts ride along in _zcode/ (node.exe is MIT, zcode.cjs is Apache-2.0), so they are required as well
 $must = @(
   "wb-studio.mjs", "wb-agent-lib.mjs", "package.json", "start.cmd",
-  "BUILD_INFO.json",
+  "BUILD_INFO.json", "icon.ico",
   "_zcode/node.exe", "_zcode/zcode.cjs", "_zcode/provider/zcode-builtin.json",
   "_zcode/LICENSE", "_zcode/LICENSE-APACHE-2.0.txt",
   "packs/neko-plugin/rules.json",

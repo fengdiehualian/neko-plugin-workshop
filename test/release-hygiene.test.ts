@@ -121,6 +121,18 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     expect(nodeUp.length, "登记里找不到 nodejs.org 地址").toBeGreaterThan(0)
     for (const u of nodeUp) expect(u, "node 来源必须带具体版本号: " + u).toMatch(/\/dist\/v\d+\.\d+\.\d+\//)
   })
+  test("图标(2026-12-19 起):icon.ico 随载荷走、Setup.exe 出包换图标、两个页面带 favicon", () => {
+    const bp = read("workbench/build_payload.py")
+    expect(bp, "白名单缺 icon.ico").toContain('"icon.ico"')
+    expect(bp, "REQUIRED 缺 icon.ico").toMatch(/REQUIRED\s*=\s*\[[\s\S]*\("icon\.ico",\s*100_000\)/)
+    expect(read("workbench/check_package.ps1"), "check_package 的必查表缺 icon.ico").toContain('"icon.ico"')
+    const mk = read("workbench/make-setup-iexpress.py")
+    expect(mk, "make-setup 没把 icon.ico 换进 Setup.exe").toContain("apply_exe_icon(out, icon_path)")
+    expect(existsSync(join(ROOT, "icon.ico")), "仓库根目录没有 icon.ico").toBe(true)
+    const ws = read("wb-studio.mjs")
+    expect(ws.match(/<link rel="icon" type="image\/png" href="__WB_FAVICON__">/g)?.length, "两个页面都要有 favicon link").toBe(2)
+    expect(ws).toContain('.split("__WB_FAVICON__").join(PAGE_FAVICON)')
+  })
 })
 
 // ================================================================ issue #27:签名清单闭环

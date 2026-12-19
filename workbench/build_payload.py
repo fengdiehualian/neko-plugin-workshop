@@ -89,6 +89,9 @@ REQUIRED = [
     ("_zcode/LICENSE-APACHE-2.0.txt", 8_000),
     # 出处凭证:哪个提交打的包。缺它就等于"包来路不明",下游不许继续
     ("BUILD_INFO.json", 60),
+    # 桌面的工坊快捷方式用的图标(2026-12-19 起;多尺寸 ico:256/128/64/48/32/24/16,实际 254,739 字节)。
+    # 缺了它,装机版就没有自己的图标可给快捷方式用(网页 favicon 是另一份,内嵌在 wb-studio.mjs 里)。
+    ("icon.ico", 100_000),
     # 安装器的解包助手(v1.2.89):install.cmd 靠它解 engine.tar.xz / corpus.tar.xz,缺了首装就没有引擎和语料。
     # 下限取实际体积的一半左右(2026-12-08 实际约 8.5 KB)
     ("workbench/unpack_xz.py", 4_000),
@@ -249,7 +252,7 @@ def verify(zip_path):
         "packs/", "experts/", "src/", "_zcode/",
         "wb-studio.mjs", "wb-agent-lib.mjs", "wb-agent.mjs", "cli.mjs", "mcp.mjs",
         "start.cmd", "start.sh", "package.json", "README.md", "使用说明.txt",
-        "THIRD_PARTY_NOTICES.md", "LICENSE", "BUILD_INFO.json",
+        "THIRD_PARTY_NOTICES.md", "LICENSE", "BUILD_INFO.json", "icon.ico",
         "workbench/fetch_corpus.cjs", "workbench/corpus-lock.cjs",
         "workbench/pull_forge.cjs", "workbench/pull_pinned.cjs", "workbench/pull_skill_docs.cjs",
         "workbench/pull_rbb.cjs", "workbench/corpus_stats.cjs",

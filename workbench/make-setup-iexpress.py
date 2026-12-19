@@ -382,6 +382,118 @@ def install_cmd(source, extras=None):
     return text
 
 
+def _read_ico(path):
+    """读 .ico(只认 PNG 压缩条目——图标文件是 make_icon 出的,7 张全是 PNG)。返回(各张图的字节, 目录项)。"""
+    import struct
+    raw = open(path, "rb").read()
+    if len(raw) < 6 or raw[:4] != b"\x00\x00\x01\x00":
+        raise SystemExit("不是 .ico 文件:%s" % path)
+    n = struct.unpack_from("<H", raw, 4)[0]
+    images, entries = [], []
+    for i in range(n):
+        w, h, cc, res, planes, bpp, size, off = struct.unpack_from("<BBBBHHII", raw, 6 + 16 * i)
+        if off + size > len(raw):
+            raise SystemExit("icon.ico 的第 %d 张图越界" % i)
+        images.append(raw[off:off + size])
+        entries.append((w, h, cc, res, planes, bpp, size))
+    return images, entries
+
+
+def apply_exe_icon(exe_path, ico_path):
+    """把 exe 的图标资源换成 ico_path 里的那组图(Windows 资源更新 API;沿用 exe 原有的图标组 id 与语言)。
+
+    2026-12-19 起发布的 Setup.exe 都用仓库根目录的 icon.ico(用户给的猫娘图,多尺寸 ico)当文件图标:
+    IExpress 自己只能给 wextract 的默认图标(RT_GROUP_ICON id 3000,语言 1033,13 张 RT_ICON 1..13),
+    SED 里没有换图标的开关,所以出包后用 BeginUpdateResourceW/UpdateResourceW 改写 .rsrc 里的图标资源。
+    只动图标;内嵌的 CAB(CABINET 资源)逐字节不变——2026-12-19 拿 v1.2.90 的 Setup.exe 实测:资源更新后
+    文件 229,741,056 → 229,909,504 字节,内嵌 CAB 的 sha256 与原来一致,再用 sim_allinone.py fresh
+    --setup-exe 真装了一遍(exit 0、workshop up、引擎/语料/便携 git 全对)。"""
+    import ctypes
+    from ctypes import wintypes
+    RT_ICON, RT_GROUP_ICON = 3, 14
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ENUMNAMEPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t)
+    ENUMLANGPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_ssize_t)
+    k32.LoadLibraryExW.restype = ctypes.c_void_p
+    k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]
+    k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+    k32.EnumResourceNamesW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ENUMNAMEPROC, ctypes.c_ssize_t]
+    k32.EnumResourceLanguagesW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ENUMLANGPROC, ctypes.c_ssize_t]
+    k32.BeginUpdateResourceW.restype = ctypes.c_void_p
+    k32.BeginUpdateResourceW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
+    k32.UpdateResourceW.restype = wintypes.BOOL
+    k32.UpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.WORD, ctypes.c_void_p, wintypes.DWORD]
+    k32.EndUpdateResourceW.restype = wintypes.BOOL
+    k32.EndUpdateResourceW.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+    import struct
+    images, entries = _read_ico(ico_path)
+    n = len(images)
+
+    def name_of(p):
+        if p is None:
+            return None
+        return p if p < 0x10000 else ctypes.wstring_at(p)
+
+    # 先只读一遍 exe 现有的图标组 / 图标 id / 语言
+    h = k32.LoadLibraryExW(exe_path, None, 2)
+    if not h:
+        raise SystemExit("读不了 %s 的资源:%d" % (exe_path, ctypes.get_last_error()))
+    groups, icons, langs = [], [], []
+    try:
+        def cb_g(hm, t, nm, lp):
+            groups.append(name_of(nm))
+            return 1
+        k32.EnumResourceNamesW(h, ctypes.c_void_p(RT_GROUP_ICON), ENUMNAMEPROC(cb_g), 0)
+        if groups:
+            def cb_l(hm, t, nm, lang, lp):
+                langs.append(lang)
+                return 1
+            k32.EnumResourceLanguagesW(h, ctypes.c_void_p(RT_GROUP_ICON), ctypes.c_void_p(groups[0]), ENUMLANGPROC(cb_l), 0)
+
+        def cb_i(hm, t, nm, lp):
+            icons.append(name_of(nm))
+            return 1
+        k32.EnumResourceNamesW(h, ctypes.c_void_p(RT_ICON), ENUMNAMEPROC(cb_i), 0)
+    finally:
+        k32.FreeLibrary(h)
+    lang = langs[0] if langs else 1033
+    gid = groups[0] if groups else 1
+    nums = sorted(x for x in icons if isinstance(x, int))
+    ids = nums[:n]
+    nxt = 1
+    while len(ids) < n:
+        while nxt in ids or nxt in nums:
+            nxt += 1
+        ids.append(nxt)
+    ids.sort()
+    grp = struct.pack("<HHH", 0, 1, n)
+    for (w, hh, cc, res, planes, bpp, size), nid in zip(entries, ids):
+        grp += struct.pack("<BBBBHHIH", w, hh, cc, res, planes, bpp, size, nid)
+    hu = k32.BeginUpdateResourceW(exe_path, False)
+    if not hu:
+        raise SystemExit("BeginUpdateResource 失败:%d" % ctypes.get_last_error())
+    try:
+        for nid, img in zip(ids, images):
+            buf = ctypes.create_string_buffer(img, len(img))
+            if not k32.UpdateResourceW(hu, ctypes.c_void_p(RT_ICON), ctypes.c_void_p(nid), lang, ctypes.cast(buf, ctypes.c_void_p), len(img)):
+                raise SystemExit("更新 RT_ICON %d 失败:%d" % (nid, ctypes.get_last_error()))
+        for nid in nums:
+            if nid not in ids:
+                if not k32.UpdateResourceW(hu, ctypes.c_void_p(RT_ICON), ctypes.c_void_p(nid), lang, None, 0):
+                    raise SystemExit("删除旧 RT_ICON %d 失败:%d" % (nid, ctypes.get_last_error()))
+        gbuf = ctypes.create_string_buffer(grp, len(grp))
+        if not k32.UpdateResourceW(hu, ctypes.c_void_p(RT_GROUP_ICON), ctypes.c_void_p(gid), lang, ctypes.cast(gbuf, ctypes.c_void_p), len(grp)):
+            raise SystemExit("更新 RT_GROUP_ICON 失败:%d" % ctypes.get_last_error())
+        for og in groups[1:]:
+            k32.UpdateResourceW(hu, ctypes.c_void_p(RT_GROUP_ICON), ctypes.c_void_p(og), lang, None, 0)
+    except BaseException:
+        k32.EndUpdateResourceW(hu, True)
+        raise
+    if not k32.EndUpdateResourceW(hu, False):
+        raise SystemExit("EndUpdateResource 失败:%d" % ctypes.get_last_error())
+    print("Setup.exe 图标已换成 %s(组 %s,%d 张,语言 %d)" % (os.path.basename(ico_path), gid, n, lang))
+
+
 def main():
     _utf8(sys.stdout)
     _utf8(sys.stderr)
@@ -421,6 +533,11 @@ def main():
     r = subprocess.run([iexpress, "/N", "/Q", sed_path], env=env, capture_output=True, text=True)
     if r.returncode != 0 or not os.path.isfile(out):
         raise SystemExit(f"IExpress 失败: rc={r.returncode} {r.stderr[:200]}")
+    # 2026-12-19 起 Setup.exe 用仓库根目录的 icon.ico 当文件图标(IExpress 自己只能给 wextract 的默认图标)
+    icon_path = os.path.join(ROOT, "icon.ico")
+    if not os.path.isfile(icon_path):
+        raise SystemExit("找不到仓库根目录的 icon.ico(出包必需件;没有它 Setup.exe 就没有工坊自己的图标)")
+    apply_exe_icon(out, icon_path)
     print(f"OK {out}  {os.path.getsize(out):,} 字节")
     print("安装包里带着:载荷、%s(%s 字节,sha256 %s…)与随包三件 %s / %s / %s;新机器首装不用联网" % (
         source["name"], format(source["size"], ","), source["sha256"][:16], extras["engine"], extras["corpus"], extras["git"]))
