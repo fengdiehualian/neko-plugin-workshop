@@ -168,13 +168,33 @@ exit /b 0
 
 :corpus
 rem The market corpus - third-party plugin sources, read locally as reference - is inside this package.
-rem Only when the folder is missing: a corpus that is already there may be newer than this snapshot, so it is kept.
+rem Only when the folder is missing is it unpacked; a corpus that is already there may be newer than this snapshot,
+rem so it is kept - except plugin-forge, see :corpus_refresh below.
 rem corpus.tar.xz is unpacked by workbench\unpack_xz.py into market-corpus.part first; the folder only gets its
 rem real name once every file is in place. The workshop works without the corpus, so a failure is only reported.
-if exist "%DST%\market-corpus" exit /b 0
+rem After a fresh unpack the marker market-corpus\plugin-forge\.neko-bundled records which forge tree hash was laid.
+if exist "%DST%\market-corpus" goto corpus_refresh
 echo [N.E.K.O] Market corpus: unpacking...
 "%DST%\_py\python.exe" -I -B "%DST%\workbench\unpack_xz.py" corpus "%~dp0@@CORPUS_NAME@@" "%DST%"
-if errorlevel 1 echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.
+if errorlevel 1 goto corpus_failed
+> "%DST%\market-corpus\plugin-forge\.neko-bundled" echo @@FORGE_TREE@@
+exit /b 0
+:corpus_failed
+echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.
+exit /b 0
+
+:corpus_refresh
+rem plugin-forge is not user content: the sandbox runs its sandbox.py, and it follows the pin in forge-pin.json.
+rem If the marker inside market-corpus\plugin-forge does not name this package's forge tree hash (older installs wrote
+rem no marker at all, and their forge may still be an older pin), replay just that one folder from the package's
+rem corpus.tar.xz and update its entry in corpus.lock.json. Every other corpus folder is left untouched.
+if not exist "%DST%\market-corpus\plugin-forge\.neko-bundled" goto forge_lay
+findstr /X /C:"@@FORGE_TREE@@" "%DST%\market-corpus\plugin-forge\.neko-bundled" >nul 2>&1
+if not errorlevel 1 exit /b 0
+:forge_lay
+echo [N.E.K.O] Refreshing the plugin-forge corpus...
+"%DST%\_py\python.exe" -I -B "%DST%\workbench\unpack_xz.py" forge "%~dp0@@CORPUS_NAME@@" "%DST%" "@@FORGE_TREE@@"
+if errorlevel 1 echo   [!] The plugin-forge corpus could not be refreshed. The workshop works without it; run this installer again to retry.
 exit /b 0
 
 :git
@@ -350,7 +370,27 @@ def extras_names(extras_dir, info):
     engine_exe = [f for f in ex["engine"]["files"] if f["path"].endswith(".exe")]
     if len(engine_exe) != 1:
         sys.exit("extras_bundle.json 的 items.engine.files 里应当正好有一个 .exe(安装器要把它登记的 sha256 写进 install.cmd),现在是 %d 个" % len(engine_exe))
-    return {**{k: ex[k]["archive"] for k in bx.ITEMS}, "engine_sha256": engine_exe[0]["sha256"], "git_sha256": ex["git"]["sha256"]}
+    # 语料里的 plugin-forge:安装器升级老语料时按这个树哈希判断要不要只重放它(老 market-corpus 里的 forge 可能还是
+    # 上一版钉版,v1.2.89/v1.2.90 装下的就是 4bdf1ce1,而沙箱要的是钉版里的 sandbox.py)。
+    # 值从仓库的钉版清单 forge-pin.json 读,并与语料锁里的 plugin-forge 条目对一遍;两边对不上拒出包。
+    pin_path = os.path.join(ROOT, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references", "forge-pin.json")
+    lock_path = os.path.join(ROOT, "market-corpus", "corpus.lock.json")
+    try:
+        with open(pin_path, encoding="utf-8") as f:
+            pin = json.load(f)
+        with open(lock_path, encoding="utf-8") as f:
+            fentry = json.load(f)["entries"]["plugin-forge"]
+    except Exception as e:  # noqa: BLE001
+        sys.exit("读不到 forge 钉版/语料锁(%s):%s" % (e, pin_path))
+    fhash = str(pin.get("computedHash") or "")
+    if (not re.fullmatch(r"[0-9a-f]{64}", fhash) or fentry.get("computedHash") != fhash
+            or fentry.get("commit") != pin.get("commit")):
+        sys.exit("forge 钉版(forge-pin.json)与语料锁的 plugin-forge 条目对不上(哈希 %s / 锁 %s,提交 %s / 锁 %s):"
+                 "安装器会拿错树哈希去判断要不要重放 forge,拒绝出包"
+                 % (fhash[:12], str(fentry.get("computedHash") or "")[:12], str(pin.get("commit") or "")[:12],
+                    str(fentry.get("commit") or "")[:12]))
+    return {**{k: ex[k]["archive"] for k in bx.ITEMS}, "engine_sha256": engine_exe[0]["sha256"],
+            "git_sha256": ex["git"]["sha256"], "forge_tree": fhash}
 
 
 def install_cmd(source, extras=None):
@@ -360,7 +400,7 @@ def install_cmd(source, extras=None):
     if not isinstance(source.get("urls"), list) or len(source["urls"]) < 2:
         sys.exit("install.cmd 需要至少两个下载地址(码云、GitHub 各一个),得到:%r" % (source.get("urls"),))
     extras = extras if isinstance(extras, dict) else {}
-    for key in ("engine", "corpus", "git", "engine_sha256", "git_sha256"):
+    for key in ("engine", "corpus", "git", "engine_sha256", "git_sha256", "forge_tree"):
         if not str(extras.get(key) or "").strip():
             sys.exit("install.cmd 缺少 %s:随包内容的文件名与哈希要写进安装脚本,拒绝出 install.cmd" % key)
     text = INSTALL_TEMPLATE
@@ -368,7 +408,7 @@ def install_cmd(source, extras=None):
                          ("@@RT_GITEE@@", source["urls"][0]), ("@@RT_GITHUB@@", source["urls"][1]),
                          ("@@ENGINE_NAME@@", extras["engine"]), ("@@CORPUS_NAME@@", extras["corpus"]),
                          ("@@GIT_NAME@@", extras["git"]), ("@@ENGINE_SHA256@@", extras["engine_sha256"]),
-                         ("@@GIT_SHA256@@", extras["git_sha256"])):
+                         ("@@GIT_SHA256@@", extras["git_sha256"]), ("@@FORGE_TREE@@", extras["forge_tree"])):
         text = text.replace(token, value)
     left = sorted(set(re.findall(r"@@[A-Z_]+@@", text)))
     if left:

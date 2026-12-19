@@ -367,11 +367,24 @@ describe("安装器 make-setup-iexpress.py:运行时包与随包三件是必填�
     expect(engine).toContain('"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" engine "%~dp0@@ENGINE_NAME@@" "%DST%" "@@ENGINE_SHA256@@"')
     expect(engine).toContain("if errorlevel 1 echo   [!] The OpenCode engine could not be installed. The bundled ZCode base works without it. To retry, run this installer again.")
     expect(engine.trimEnd().endsWith("exit /b 0")).toBe(true)
-    // ---- 语料:文件夹在了就不动(已有的可能比这份快照新);解到临时目录、解完才改名,也是解包助手的事
+    // ---- 语料:整份语料只在 market-corpus 不存在时解(老安装可能已有更新的一份);但 plugin-forge 跟钉版走:
+    //      标记文件里的树哈希与随包钉版不同(老安装没有标记)就只重放这一个目录,锁里只换 forge 条目
     const corpus = sub("corpus").split("\n").filter((l) => !/^rem\b/.test(l)).join("\n")
-    expect(corpus.indexOf('if exist "%DST%\\market-corpus" exit /b 0')).toBeLessThan(corpus.indexOf("unpack_xz.py"))
+    expect(corpus.indexOf('if exist "%DST%\\market-corpus" goto corpus_refresh')).toBeLessThan(corpus.indexOf("unpack_xz.py"))
     expect(corpus).toContain('"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" corpus "%~dp0@@CORPUS_NAME@@" "%DST%"')
-    expect(corpus).toContain("if errorlevel 1 echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.")
+    expect(corpus).toContain("if errorlevel 1 goto corpus_failed")
+    expect(corpus).toContain('> "%DST%\\market-corpus\\plugin-forge\\.neko-bundled" echo @@FORGE_TREE@@')
+    expect(corpus.indexOf("if errorlevel 1 goto corpus_failed")).toBeLessThan(corpus.indexOf('> "%DST%\\market-corpus\\plugin-forge\\.neko-bundled"'))
+    const corpusFailed = lines.slice(lines.indexOf(":corpus_failed"), lines.indexOf(":corpus_refresh")).join("\n")
+    expect(corpusFailed).toContain("echo   [!] The market corpus could not be installed. The workshop works without it. To retry, run this installer again.")
+    const refresh = lines.slice(lines.indexOf(":corpus_refresh"), lines.indexOf(":git")).filter((l) => !/^rem\b/.test(l)).join("\n")
+    expect(refresh.indexOf('if not exist "%DST%\\market-corpus\\plugin-forge\\.neko-bundled" goto forge_lay')).toBeLessThan(refresh.indexOf('findstr /X /C:"@@FORGE_TREE@@"'))
+    expect(refresh).toContain('findstr /X /C:"@@FORGE_TREE@@" "%DST%\\market-corpus\\plugin-forge\\.neko-bundled" >nul 2>&1')
+    expect(refresh.indexOf('findstr /X /C:"@@FORGE_TREE@@"')).toBeLessThan(refresh.indexOf("if not errorlevel 1 exit /b 0"))
+    expect(refresh.indexOf("if not errorlevel 1 exit /b 0")).toBeLessThan(refresh.indexOf(":forge_lay"))
+    expect(refresh).toContain('"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" forge "%~dp0@@CORPUS_NAME@@" "%DST%" "@@FORGE_TREE@@"')
+    expect(refresh).toContain("if errorlevel 1 echo   [!] The plugin-forge corpus could not be refreshed. The workshop works without it; run this installer again to retry.")
+    expect(refresh.trimEnd().endsWith("exit /b 0")).toBe(true)
     // ---- 便携 git:按 sha256 记在标记文件里,包里的 git 换了才重放;标记只在解包成功之后写
     const git = sub("git", null)
     expect(git.indexOf('if not exist "%DST%\\_tools\\git\\.neko-bundled" goto git_lay')).toBeLessThan(git.indexOf("findstr /X /C:\"@@GIT_SHA256@@\""))
@@ -605,7 +618,7 @@ emit(out)
     expect(r.floating).toContain("浮动地址 latest")
   }, 60_000)
 
-  pyTest("发布页地址与 install.cmd:码云在前 GitHub 在后;tag 不是 vX.Y.Z 就拒绝;填完不留占位符、能编成 ASCII;随包三件的名字与两个 sha256 都填了进去", () => {
+  pyTest("发布页地址与 install.cmd:码云在前 GitHub 在后;tag 不是 vX.Y.Z 就拒绝;填完不留占位符、能编成 ASCII;随包三件的名字、两个 sha256 与 forge 的树哈希都填了进去", () => {
     const r = py(String.raw`
 out = {}
 urls = wr.release_urls("v1.2.86", NAME, mk.GH_REPO, mk.GITEE_REPO)
@@ -613,15 +626,17 @@ out["urls"] = urls
 out["bad_tag"] = boom(wr.release_urls, "latest", NAME, "o/r", "o/r")
 source = {"name": NAME, "size": 64702501, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": urls}
 extras = {"engine": "engine.tar.xz", "corpus": "corpus.tar.xz", "git": "MinGit-2.56.1.2-64-bit.zip",
-          "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32}
+          "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32, "forge_tree": "12" * 32}
 text = mk.install_cmd(source, extras)
 out["ascii"] = text.encode("ascii").decode("ascii") == text
 out["left"] = "@@" in text
 lines = text.split("\n")
 out["engine_line"] = [l for l in lines if "unpack_xz.py\" engine " in l]
 out["corpus_line"] = [l for l in lines if "unpack_xz.py\" corpus " in l]
+out["forge_line"] = [l for l in lines if "unpack_xz.py\" forge " in l]
 out["cd_lines"] = [l for l in lines if "cd" * 32 in l]
 out["ef_lines"] = [l for l in lines if "ef" * 32 in l]
+out["forge_lines"] = [l for l in lines if "12" * 32 in l]
 out["rt_line"] = [l for l in lines if "tar.exe" in l and NAME in l]
 out["download_code"] = [l for l in lines if l.startswith("call :fetch") or "certutil" in l]
 out["gitee_line"] = [l for l in lines if "gitee:" in l and l.startswith("echo")]
@@ -641,10 +656,14 @@ emit(out)
     expect(r.left, "占位符没填完").toBe(false)
     expect(r.engine_line).toEqual(['"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" engine "%~dp0engine.tar.xz" "%DST%" "' + "cd".repeat(32) + '"'])
     expect(r.corpus_line).toEqual(['"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" corpus "%~dp0corpus.tar.xz" "%DST%"'])
+    expect(r.forge_line).toEqual(['"%DST%\\_py\\python.exe" -I -B "%DST%\\workbench\\unpack_xz.py" forge "%~dp0corpus.tar.xz" "%DST%" "' + "12".repeat(32) + '"'])
     expect(r.cd_lines.length, "引擎的 sha256 只出现在解包助手那一行的参数里").toBe(1)
     expect(r.ef_lines.length, "git 的 sha256 出现两次:核对标记文件、写标记文件").toBe(2)
     expect(r.ef_lines[0]).toBe('findstr /X /C:"' + "ef".repeat(32) + '" "%DST%\\_tools\\git\\.neko-bundled" >nul 2>&1')
     expect(r.ef_lines[1]).toBe('> "%DST%\\_tools\\git\\.neko-bundled" echo ' + "ef".repeat(32))
+    expect(r.forge_lines.length, "forge 的树哈希出现三次:核对标记文件、写标记文件、重放时传给解包助手").toBe(3)
+    expect(r.forge_lines).toContain('findstr /X /C:"' + "12".repeat(32) + '" "%DST%\\market-corpus\\plugin-forge\\.neko-bundled" >nul 2>&1')
+    expect(r.forge_lines).toContain('> "%DST%\\market-corpus\\plugin-forge\\.neko-bundled" echo ' + "12".repeat(32))
     expect(r.rt_line).toEqual(['"%SystemRoot%\\System32\\tar.exe" -xf "%~dp0' + NAME + '" -C "%DST%"'])
     // v1.2.89 起不再联网下载:没有 :fetch、没有 certutil
     expect(r.download_code).toEqual([])
@@ -679,10 +698,11 @@ other = os.path.join(work, "other-name.zip")
 shutil.copyfile(zp, other)
 out["wrong_name"] = boom(mk.runtime_source, other, ok)
 out["fake_vs_real_registry"] = boom(mk.runtime_source, zp, ok)
-full = {"engine": "engine.tar.xz", "corpus": "corpus.tar.xz", "git": "g.zip", "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32}
+full = {"engine": "engine.tar.xz", "corpus": "corpus.tar.xz", "git": "g.zip", "engine_sha256": "cd" * 32, "git_sha256": "ef" * 32, "forge_tree": "12" * 32}
 out["one_url"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a"]}, full)
 out["no_extras"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://example.invalid/a", "https://example.invalid/b"]})
 out["no_engine_sha"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://a.invalid/", "https://b.invalid/"]}, {k: v for k, v in full.items() if k != "engine_sha256"})
+out["no_forge_tree"] = boom(mk.install_cmd, {"name": NAME, "size": 1, "sha256": "ab" * 32, "tag": "v1.2.86", "urls": ["https://a.invalid/", "https://b.invalid/"]}, {k: v for k, v in full.items() if k != "forge_tree"})
 emit(out)
 `)
     expect(r.dev_build).toContain("不是 vX.Y.Z 的版本标签")
@@ -695,6 +715,7 @@ emit(out)
     // v1.2.89 起随包三件的名字与哈希也是 install.cmd 的一部分:没给、缺哈希,都说清楚是缺哪个,不许带着 AttributeError 崩
     expect(r.no_extras).toContain("缺少 engine:")
     expect(r.no_engine_sha).toContain("缺少 engine_sha256")
+    expect(r.no_forge_tree, "v1.2.91 起 forge 的树哈希也要填进 install.cmd").toContain("缺少 forge_tree")
   }, 60_000)
 
   pyTest("_py 里的库文件清单:认得出项目才写,扩展模块与 CPython 本体不算", () => {

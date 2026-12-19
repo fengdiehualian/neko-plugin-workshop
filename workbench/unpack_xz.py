@@ -6,16 +6,21 @@
 用法(由 install.cmd 调用;路径都是安装器传进来的,这里不猜位置):
     python -I -B workbench/unpack_xz.py engine <engine.tar.xz> <工坊文件夹> <opencode-cli.exe 的 sha256>
     python -I -B workbench/unpack_xz.py corpus <corpus.tar.xz> <工坊文件夹>
+    python -I -B workbench/unpack_xz.py forge <corpus.tar.xz> <工坊文件夹> <plugin-forge 的树哈希>
 
-两条规矩,都是为了让「解到一半被打断」不会留下一个看着像装好了的东西:
+三条规矩,都是为了让「解到一半被打断」不会留下一个看着像装好了的东西:
     engine:每个文件先写成 <名字>.part,全部写完、引擎程序核过 sha256 之后才改成正式名字(改名是一步完成的)。
     corpus :先解到 <工坊文件夹>\\market-corpus.part\\,整个解完、文件数够数之后,目录才改名成 market-corpus。
+    forge  :只重放 market-corpus\\plugin-forge 这一个目录(升级时发现本地这份的树哈希和随包钉版不一样才调):
+             解到 market-corpus\\plugin-forge.part、按树哈希核过才替换旧目录,同时把语料锁里 plugin-forge
+             那一条换成包里带的那一条,并在新目录下写标记文件 .neko-bundled(内容=树哈希)。其它语料目录不动。
 出错一律非零退出,只打印一行 ASCII 的说明(安装器窗口的代码页不确定);正式名字下不会留下半截文件。
 
 退出码:0 成功;1 解包失败(该清的临时文件已清);2 用法不对。
 只依赖标准库:-I 隔离模式下 import 不到别的目录,这个脚本也正该如此(它解出来的东西是要被执行的程序)。
 """
 import hashlib
+import json
 import lzma
 import os
 import re
@@ -28,9 +33,21 @@ CHUNK = 1 << 20
 ENGINE_EXE = "_engine/opencode-cli.exe"
 ENGINE_PREFIX = "_engine/"
 CORPUS_NAME = "market-corpus"
+FORGE_NAME = "plugin-forge"
+CORPUS_LOCK = "corpus.lock.json"
+# plugin-forge 目录下的标记文件:装好的这份 plugin-forge 是哪一棵树(树哈希)。安装器看到它与随包钉版一样就不重放。
+FORGE_MARKER = ".neko-bundled"
 # 语料正常是九千多个文件;解出来不到这个数,说明包不对或者解到一半,不认
 CORPUS_MIN_FILES = 1000
+FORGE_MIN_FILES = 50
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+# 树哈希口径,与 workbench/corpus-lock.cjs 的 listCorpusFiles / keepFile 逐条一致(白名单扩展名、许可说明类
+# 无扩展名文件、单文件 <= 1.5MB、跳过这些目录)。改那边必须同步改这里;test/extras-bundle.test.ts 拿真的
+# corpus-lock.cjs 现算一把来对。
+KEEP_EXT = {".py", ".toml", ".md", ".json", ".yaml", ".yml", ".txt", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sql", ".sh", ".ps1"}
+KEEP_NAME = {"license", "licence", "copying", "notice", "readme", "license-mit", "licence-mit", "license-apache", "unlicense"}
+SKIP_DIRS = {".git", ".github", "node_modules", "__pycache__", ".venv", "dist", "build", ".vscode"}
+MAX_FILE = 1500 * 1024
 
 
 class UnpackError(Exception):
@@ -167,6 +184,115 @@ def unpack_corpus(archive, dest):
     return n
 
 
+def tree_hash(root):
+    """工坊语料锁的树哈希(tree-sha256-v0;workbench/corpus-lock.cjs 的 treeHash 同一套算法、同一份过滤口径):
+    挑出算语料的文件,按相对路径(UTF-8 字节序)排序,每行「文件内容 sha256 十六进制 + 空格 + 路径 + 换行」,
+    拼起来再 sha256。返回 (十六进制哈希, 文件数)。"""
+    rels = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            size = os.path.getsize(p)
+            if size > MAX_FILE:
+                continue
+            lower = name.lower()
+            ext = os.path.splitext(lower)[1]
+            keep = (lower in KEEP_NAME) if ext == "" else (ext in KEEP_EXT)
+            if not keep:
+                continue
+            rels.append(os.path.relpath(p, root).replace(os.sep, "/"))
+    rels.sort(key=lambda s: s.encode("utf-8"))
+    h = hashlib.sha256()
+    for rel in rels:
+        with open(os.path.join(root, *rel.split("/")), "rb") as f:
+            line = hashlib.sha256(f.read()).hexdigest() + " " + rel + "\n"
+        h.update(line.encode("utf-8"))
+    return h.hexdigest(), len(rels)
+
+
+def _forge_lock_json(archive_lock_bytes, corpus_dir):
+    """包里带的那份 corpus.lock.json 里 plugin-forge 的那一条,与本地锁合在一起后的新锁文本。
+    本地锁不存在时照包里那份整份落下(它带全部条目);存在时只换 plugin-forge 那一条,其它条目原样保留。"""
+    try:
+        alock = json.loads(archive_lock_bytes.decode("utf-8"))
+        aentry = alock["entries"][FORGE_NAME]
+    except Exception as e:  # noqa: BLE001
+        raise UnpackError("the corpus lock inside the archive is unreadable: %s" % e)
+    lp = os.path.join(corpus_dir, CORPUS_LOCK)
+    if os.path.exists(lp):
+        try:
+            with open(lp, "rb") as f:
+                lock = json.loads(f.read().decode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            raise UnpackError("the local corpus lock cannot be read: %s" % e)
+        if not isinstance(lock, dict) or not isinstance(lock.get("entries"), dict):
+            raise UnpackError("the local corpus lock has an unexpected shape")
+        lock["entries"][FORGE_NAME] = aentry
+    else:
+        lock = alock
+    return lp, json.dumps(lock, ensure_ascii=False, indent=2) + "\n"
+
+
+def unpack_forge(archive, dest, want_hash):
+    """只重放 <dest>\\market-corpus\\plugin-forge(升级时本地那份树哈希与随包钉版对不上才调;别的语料目录不动)。
+    先解到 market-corpus\\plugin-forge.part,按树哈希核过才替换旧目录、写标记文件 .neko-bundled(内容=树哈希),
+    并把语料锁里 plugin-forge 那一条换成包里带的那一条。返回装好的文件数。"""
+    want_hash = str(want_hash or "").strip().lower()
+    if not _HEX64.fullmatch(want_hash):
+        raise UnpackError("the expected tree hash of plugin-forge was not given: it is not replayed unverified")
+    corpus_dir = os.path.join(dest, CORPUS_NAME)
+    final_dir = os.path.join(corpus_dir, FORGE_NAME)
+    stage = final_dir + ".part"
+    prefix = CORPUS_NAME + "/" + FORGE_NAME + "/"
+    lock_name = CORPUS_NAME + "/" + CORPUS_LOCK
+    archive_lock = []
+    lock_tmp = ""
+    remove_tree(stage)
+    n = 0
+    try:
+        os.makedirs(stage)
+
+        def handle(name, f, size):
+            nonlocal n
+            if name.startswith(prefix):
+                copy_in(f, os.path.join(stage, *check_rel(name, prefix)[2:]), size)
+                n += 1
+            elif name == lock_name:
+                archive_lock.append(f.read())
+        each_member(archive, handle)
+        if n < FORGE_MIN_FILES:
+            raise UnpackError("the corpus archive holds only %d plugin-forge files (a complete one holds dozens)" % n)
+        got, files = tree_hash(stage)
+        if got != want_hash:
+            raise UnpackError("plugin-forge tree hash mismatch after unpacking: got %s.. files=%d, want %s.."
+                              % (got[:12], files, want_hash[:12]))
+        if not archive_lock:
+            raise UnpackError("the corpus lock (market-corpus/%s) is missing in the archive: plugin-forge can not be refreshed unverified" % CORPUS_LOCK)
+        lock_path, lock_text = _forge_lock_json(archive_lock[0], corpus_dir)
+        lock_tmp = lock_path + ".part"
+        with open(lock_tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(lock_text)
+        # 核过的 .part 才换正式名字:先清旧目录,再改名(同磁盘内 rename 一步完成)
+        remove_tree(final_dir)
+        retry(lambda: os.rename(stage, final_dir))
+        with open(os.path.join(final_dir, FORGE_MARKER), "w", encoding="ascii", newline="\n") as mf:
+            mf.write(want_hash + "\n")
+        retry(lambda: os.replace(lock_tmp, lock_path))
+        lock_tmp = ""
+    except BaseException:
+        remove_tree(stage)
+        if lock_tmp:
+            try:
+                os.remove(lock_tmp)
+            except OSError:
+                pass
+        raise
+    return n
+
+
 def main(argv):
     try:
         if len(argv) == 4 and argv[0] == "engine":
@@ -175,9 +301,12 @@ def main(argv):
                 % format(os.path.getsize(os.path.join(argv[2], *ENGINE_EXE.split("/"))), ","))
         elif len(argv) == 3 and argv[0] == "corpus":
             say("[N.E.K.O] market corpus ready: %s files" % format(unpack_corpus(argv[1], argv[2]), ","))
+        elif len(argv) == 4 and argv[0] == "forge":
+            say("[N.E.K.O] plugin-forge ready: %s files (tree sha256 verified)" % format(unpack_forge(argv[1], argv[2], argv[3]), ","))
         else:
             say("usage: unpack_xz.py engine <engine.tar.xz> <folder> <sha256 of opencode-cli.exe>\n"
-                "       unpack_xz.py corpus <corpus.tar.xz> <folder>")
+                "       unpack_xz.py corpus <corpus.tar.xz> <folder>\n"
+                "       unpack_xz.py forge <corpus.tar.xz> <folder> <tree sha256 of plugin-forge>")
             return 2
     except UnpackError as e:
         say("  [!] " + str(e))

@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -24,6 +25,7 @@ import { fileURLToPath } from "node:url"
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8")
 const sha256 = (buf: Buffer) => createHash("sha256").update(buf).digest("hex")
+const locklib = createRequire(import.meta.url)(join(ROOT, "workbench", "corpus-lock.cjs"))
 
 // ---------------------------------------------------------------- 解释器(写法同 test/win-runtimes.test.ts)
 
@@ -216,19 +218,21 @@ describe("登记 workbench/extras_bundle.json:v1.2.89 起随安装包走的三�
       expect(allow, "载荷白名单里不该出现 " + p).not.toContain(p)
     }
   })
-  test("解包助手只依赖标准库,输出只走一个 ASCII 化的出口;用法与 install.cmd 调它的那两行一致", () => {
+  test("解包助手只依赖标准库,输出只走一个 ASCII 化的出口;用法与 install.cmd 调它的那几行一致", () => {
     const src = read("workbench/unpack_xz.py")
     const imports = [...src.matchAll(/^(?:import|from)\s+([A-Za-z_][\w.]*)/gm)].map((m) => m[1].split(".")[0])
-    for (const name of imports) expect(["hashlib", "lzma", "os", "re", "shutil", "sys", "tarfile", "time"]).toContain(name)
+    for (const name of imports) expect(["hashlib", "json", "lzma", "os", "re", "shutil", "sys", "tarfile", "time"]).toContain(name)
     expect(src).toContain('str(text).encode("ascii", "backslashreplace")')
     // 打印只经 say():别处不许直接 print / write 到标准输出
     expect(src).not.toMatch(/^\s*print\(/m)
     expect((src.match(/sys\.stdout\.write\(/g) || []).length).toBe(1)
     expect(src).toContain("unpack_xz.py engine <engine.tar.xz> <folder> <sha256 of opencode-cli.exe>")
     expect(src).toContain("unpack_xz.py corpus <corpus.tar.xz> <folder>")
+    expect(src).toContain("unpack_xz.py forge <corpus.tar.xz> <folder> <tree sha256 of plugin-forge>")
     const mk = read("workbench/make-setup-iexpress.py")
     expect(mk).toContain('"%DST%\\workbench\\unpack_xz.py" engine "%~dp0@@ENGINE_NAME@@" "%DST%" "@@ENGINE_SHA256@@"')
     expect(mk).toContain('"%DST%\\workbench\\unpack_xz.py" corpus "%~dp0@@CORPUS_NAME@@" "%DST%"')
+    expect(mk).toContain('"%DST%\\workbench\\unpack_xz.py" forge "%~dp0@@CORPUS_NAME@@" "%DST%" "@@FORGE_TREE@@"')
   })
 })
 
@@ -542,4 +546,143 @@ emit(out)
     expect(r.corrupt[1]).toContain("Corrupt input data")
     expect(r.corrupt_tree).toEqual(["workbench/placeholder.txt"])
   }, 180_000)
+
+  pyTest("升级:老语料里的 plugin-forge 与随包钉版不同时,只重放这一个目录、更新 corpus.lock 里的 forge 条目;别的语料目录与锁里别的条目原样不动;核不过就不动旧的", () => {
+    const r = py(String.raw`
+work = tempfile.mkdtemp(prefix="neko_extras_t_")
+src = os.path.join(work, "src"); os.makedirs(src)
+def lock_bytes(fe):
+    return json.dumps({"schema": 2, "entries": {"plugin-forge": fe, "p": {"files": 1000, "vendored": True}}}, ensure_ascii=False, indent=2).encode("utf-8")
+old_fe = {"commit": "1" * 40, "computedHash": "a" * 64, "files": 1}
+old_members = [("market-corpus/p/%04d.md" % i, b"old", 0o644) for i in range(1000)] + [
+    ("market-corpus/other/keep.txt", b"keep me\n", 0o644),
+    ("market-corpus/plugin-forge/src/old.py", b"old\n", 0o644),
+    ("market-corpus/corpus.lock.json", lock_bytes(old_fe), 0o644)]
+old = xz_tar(os.path.join(src, "old.tar.xz"), old_members, mode="w|")
+forge_files = {"src/new_%02d.py" % i: ("new %d\n" % i).encode() for i in range(60)}
+forge_files["README"] = b"plugin-forge\n"
+forge_files["docs/\u8bf4\u660e.md"] = b"cjk\n"
+h = hashlib.sha256()
+for rel in sorted(forge_files, key=lambda s: s.encode("utf-8")):
+    h.update((sha256(forge_files[rel]) + " " + rel + "\n").encode("utf-8"))
+new_hash = h.hexdigest()
+new_fe = {"commit": "2" * 40, "computedHash": new_hash, "files": len(forge_files)}
+new_members = ([("market-corpus/p/%04d.md" % i, b"new", 0o644) for i in range(1000)] + [
+    ("market-corpus/other/keep.txt", b"CHANGED\n", 0o644),
+    ("market-corpus/corpus.lock.json", lock_bytes(new_fe), 0o644)]
+    + [("market-corpus/plugin-forge/" + k, v, 0o644) for k, v in sorted(forge_files.items())])
+new = xz_tar(os.path.join(src, "new.tar.xz"), new_members, mode="w|")
+out = {"new_hash": new_hash, "new_fe": new_fe}
+# 老安装:普通解语料(不写标记文件,和老安装器装出来的一样),再把本地锁里别的条目改成比包里「新」的样子
+d = fresh("upgrade")
+out["lay"] = run_helper("corpus", old, d)
+lp = os.path.join(d, "market-corpus/corpus.lock.json")
+lock = json.load(open(lp, encoding="utf-8"))
+lock["entries"]["p"]["files"] = 9999
+lock["entries"]["local-extra"] = {"files": 1}
+open(lp, "w", encoding="utf-8").write(json.dumps(lock, ensure_ascii=False, indent=2) + "\n")
+out["up"] = run_helper("forge", new, d, new_hash)
+out["marker"] = open(os.path.join(d, "market-corpus/plugin-forge/.neko-bundled"), encoding="ascii").read()
+out["forge_files"] = tree(os.path.join(d, "market-corpus/plugin-forge"))
+out["other_keep"] = open(os.path.join(d, "market-corpus/other/keep.txt"), encoding="utf-8").read()
+out["p_sample"] = open(os.path.join(d, "market-corpus/p/0000.md"), encoding="utf-8").read()
+lock2 = json.load(open(lp, encoding="utf-8"))
+out["lock_forge"] = lock2["entries"]["plugin-forge"]
+out["lock_p"] = lock2["entries"]["p"]
+out["lock_extra"] = lock2["entries"].get("local-extra")
+out["lock_entries"] = sorted(lock2["entries"].keys())
+out["no_part"] = not os.path.exists(os.path.join(d, "market-corpus/plugin-forge.part"))
+out["no_lock_part"] = not os.path.exists(lp + ".part")
+import unpack_xz as ux
+out["rehash"] = list(ux.tree_hash(os.path.join(d, "market-corpus/plugin-forge")))
+# 树哈希对不上:旧目录、旧锁、没有标记,一个都不动
+d2 = fresh("bad")
+run_helper("corpus", old, d2)
+out["bad"] = run_helper("forge", new, d2, "0" * 64)
+out["bad_forge"] = tree(os.path.join(d2, "market-corpus/plugin-forge"))
+out["bad_marker"] = os.path.exists(os.path.join(d2, "market-corpus/plugin-forge/.neko-bundled"))
+out["bad_lock"] = json.load(open(os.path.join(d2, "market-corpus/corpus.lock.json"), encoding="utf-8"))["entries"]["plugin-forge"]
+out["bad_no_part"] = not os.path.exists(os.path.join(d2, "market-corpus/plugin-forge.part"))
+out["short"] = run_helper("forge", new, d2, "abc")
+# 本地锁是坏的:拒绝,旧目录保持
+d3 = fresh("badlock")
+run_helper("corpus", old, d3)
+put(d3, "market-corpus/corpus.lock.json", "{not json")
+out["badlock"] = run_helper("forge", new, d3, new_hash)
+out["badlock_forge"] = tree(os.path.join(d3, "market-corpus/plugin-forge"))
+# 包里没有 corpus.lock.json:拒绝(没有锁可更新,不能让沙箱继续报冲突)
+nolock_members = [m for m in new_members if not m[0].endswith("corpus.lock.json")]
+nolock = xz_tar(os.path.join(src, "nolock.tar.xz"), nolock_members, mode="w|")
+d4 = fresh("nolock")
+run_helper("corpus", old, d4)
+out["nolock"] = run_helper("forge", nolock, d4, new_hash)
+out["nolock_forge"] = tree(os.path.join(d4, "market-corpus/plugin-forge"))
+emit(out)
+`)
+    expect(r.lay[0]).toBe(0)
+    expect(r.up[0], r.up[1]).toBe(0)
+    expect(r.up[1]).toContain("plugin-forge ready: 62 files (tree sha256 verified)")
+    expect(r.marker.trim(), "新目录下写标记文件,内容是树哈希").toBe(r.new_hash)
+    expect(r.forge_files).toContain(".neko-bundled")
+    expect(r.forge_files).toContain("src/new_59.py")
+    expect(r.forge_files).toContain("docs/说明.md")
+    expect(r.forge_files).not.toContain("src/old.py")
+    expect(r.other_keep, "别的语料目录原样不动(即使新包里的那份内容不同)").toBe("keep me\n")
+    expect(r.p_sample).toBe("old")
+    expect(r.lock_forge).toEqual(r.new_fe)
+    expect(r.lock_p.files, "锁里别的条目保留本地那份").toBe(9999)
+    expect(r.lock_extra).toEqual({ files: 1 })
+    expect(r.lock_entries).toEqual(["local-extra", "p", "plugin-forge"])
+    expect(r.no_part).toBe(true)
+    expect(r.no_lock_part, "锁的临时文件不留在语料目录里").toBe(true)
+    expect(r.rehash, "标记文件不算进树哈希").toEqual([r.new_hash, 62])
+    expect(r.bad[0]).toBe(1)
+    expect(r.bad[1]).toContain("tree hash mismatch after unpacking")
+    expect(r.bad_forge).toEqual(["src/old.py"])
+    expect(r.bad_marker).toBe(false)
+    expect(r.bad_lock).toEqual({ commit: "1".repeat(40), computedHash: "a".repeat(64), files: 1 })
+    expect(r.bad_no_part).toBe(true)
+    expect(r.short[0]).toBe(1)
+    expect(r.short[1]).toContain("tree hash of plugin-forge was not given")
+    expect(r.badlock[0]).toBe(1)
+    expect(r.badlock[1]).toContain("local corpus lock cannot be read")
+    expect(r.badlock_forge).toEqual(["src/old.py"])
+    expect(r.nolock[0]).toBe(1)
+    expect(r.nolock[1]).toContain("corpus lock (market-corpus/corpus.lock.json) is missing")
+    expect(r.nolock_forge).toEqual(["src/old.py"])
+  }, 180_000)
+
+  pyTest("tree_hash 与 corpus-lock.cjs 的 treeHash 同一口径:忽略标记文件、跳过目录与超限文件;扩展名大小写、无扩展名的许可文件、中文路径都对得上", () => {
+    const dir = mkdtempSync(join(tmpdir(), "neko_forge_hash_"))
+    try {
+      const files: Record<string, string | Buffer> = {
+        "src/a.py": "print(1)\n",
+        "src/B.MD": "upper ext\n",
+        "README": "readme\n",
+        "license-mit": "mit\n",
+        "LICENSE": "lic\n",
+        ".gitignore": "ignored ext\n",
+        "node_modules/x.js": "skip dir\n",
+        ".github/ci.yml": "skip dir\n",
+        "dist/b.js": "skip dir\n",
+        "docs/说明.md": "中文\n",
+        "src/x.tsx": "tsx\n",
+        "src/big.txt": Buffer.alloc(1500 * 1024 + 1, 0x61),
+        "src/exact.txt": Buffer.alloc(1500 * 1024, 0x62),
+        ".neko-bundled": "a".repeat(64) + "\n",
+      }
+      for (const [rel, body] of Object.entries(files)) {
+        const p = join(dir, ...rel.split("/"))
+        mkdirSync(dirname(p), { recursive: true })
+        writeFileSync(p, body)
+      }
+      const want = locklib.treeHash(dir)
+      const r = py(`import unpack_xz as ux\nemit(dict(zip(("hash", "files"), ux.tree_hash(${JSON.stringify(dir)}))))`)
+      expect(r.files).toBe(8)
+      expect(r.files).toBe(want.files)
+      expect(r.hash).toBe(want.computedHash)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })
