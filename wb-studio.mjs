@@ -29,8 +29,13 @@ import { loadConfig } from "./src/studio/config.mjs"
 import {
   bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnv,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
-  sandboxRunSnapshot, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
+  sandboxRunSnapshot, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun, WS_DIR_RE,
 } from "./src/studio/sandbox-runner.mjs"
+// 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
+import {
+  addLinkedProject, collectProjectWarnings, inspectLinkedProjects, pickDirectoryNative, removeLinkedProject,
+  resolveLinkedProject, runPluginCheck,
+} from "./src/studio/projects.mjs"
 // 运行历史最多留多少条:接口和页面用的是共享模块里的同一个数(页面拿到的是 max,不自己写死)
 import { SANDBOX_HISTORY_MAX } from "./src/studio/sandbox-events.mjs"
 // 参数预设(二期,方案 9.3):按「插件 + 入口」存几套参数,明文落在 runtime/sandbox-presets.json。文件路径由本文件定后传进去
@@ -1606,6 +1611,8 @@ const sandboxState = createSandboxState()
 // 这是二期里唯一按方案明文把参数值落盘的地方(明文):界面上常驻一句提醒,读它的接口要 token,路由里不打任何日志。
 // 路径只在这儿定,预设模块自己不存状态(src/studio/sandbox-presets.mjs)
 const SANDBOX_PRESETS_FILE = join(__dirname, "runtime", "sandbox-presets.json")
+// 已关联的外部半成品插件目录清单(runtime/projects.json):只存白名单字段(slug / dir / addedAt),取消关联不删原文件
+const PROJECTS_FILE = join(__dirname, "runtime", "projects.json")
 // 静态扫入口:@plugin_entry 的写法样例见 plugin-forge 的 tests/fixtures/plugins/demo_ok/__init__.py。
 // 位置参数与 id= 都认;id 不在第一个的(@plugin_entry(name=…, id=…))扫不到,页面允许手填。
 const SB_ENTRY_RE = /@plugin_entry\s*\(\s*(?:id\s*=\s*)?["']([^"']+)["']/g
@@ -1674,6 +1681,13 @@ function sandboxTargets() {
       const meta = readPluginToml(dir)
       if (!meta || !meta.id) { errors.push(`${dir} 的 plugin.toml 里没解析到 [plugin] id`); continue }
       items.push(decorate({ ref: `ws:${name}`, source: "workspace", id: meta.id, name: meta.name, version: meta.version, dir, autoStart: meta.autoStart, entries: sandboxScanEntries(dir) }))
+    }
+    // 已关联的外部插件目录(克隆模式走与 ws: 相同的 stop → plugin-add → run;外部模式不替用户自动复制)
+    const linked = inspectLinkedProjects(PROJECTS_FILE)
+    if (linked.broken) errors.push(`读不到已关联项目列表:${linked.broken}`)
+    for (const it of linked.items) {
+      if (it.missing || !it.id) continue
+      items.push(decorate({ ref: `ext:${it.slug}`, source: "linked", id: it.id, name: it.name, version: it.version, dir: it.dir, autoStart: it.autoStart, entries: sandboxScanEntries(it.dir) }))
     }
   }
   // 沙箱里已有的插件:目录是 <仓库目录>/plugin/plugins/*,仓库目录的取法与 forge 同规则(读 <ROOT>/config.json)。
@@ -2824,18 +2838,19 @@ const srv = createServer(async (req, res) => {
       b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
       const sbCfg = readSandboxConfig(resolveSandboxPaths(__dirname, config).root)
       const external = sbCfg.mode === "external"
-      const isWs = typeof b.pluginRef === "string" && b.pluginRef.startsWith("ws:")
-      // 工作区插件每次都经 plugin-add 放进沙箱,复制到哪儿读的是 <ROOT>/config.json。没准备过就没有这个文件:
+      const isLocal = typeof b.pluginRef === "string" && (b.pluginRef.startsWith("ws:") || b.pluginRef.startsWith("ext:"))
+      // 工作区与已关联的外部插件每次都经 plugin-add 放进沙箱,复制到哪儿读的是 <ROOT>/config.json。没准备过就没有这个文件:
       // forge 会把插件复制到 <ROOT>\repo\plugin\plugins\<id>\ 去,run 在第 1 步就退 13;留下的半截 <ROOT>\repo 还会让
       // 以后的 prepare 报「已存在但不是有效仓库,请先清理」(sandbox.py:266-272)。所以没准备好就不起进程
-      if (isWs && sbCfg.broken) return sbJson(400, { ok: false, error: `读不到沙箱配置:${sbCfg.broken}` })
-      if (isWs && !sbCfg.exists) return sbJson(400, { ok: false, error: "沙箱还没准备好,先按面板里的命令准备再运行。" })
-      if (external && isWs) {
-        return sbJson(400, { ok: false, error: "这个沙箱直接用你的 N.E.K.O 源码目录(外部模式),工坊不会自动把工作区里的插件复制进去。先按面板里给的整行命令手动放入,再从「沙箱里已有的插件」里选。" })
+      if (isLocal && sbCfg.broken) return sbJson(400, { ok: false, error: `读不到沙箱配置:${sbCfg.broken}` })
+      if (isLocal && !sbCfg.exists) return sbJson(400, { ok: false, error: "沙箱还没准备好,先按面板里的命令准备再运行。" })
+      if (external && isLocal) {
+        const who = b.pluginRef.startsWith("ext:") ? "已关联的外部插件" : "工作区里的插件"
+        return sbJson(400, { ok: false, error: `这个沙箱直接用你的 N.E.K.O 源码目录(外部模式),工坊不会自动把${who}复制进去。先按面板里给的整行命令手动放入,再从「沙箱里已有的插件」里选。` })
       }
-      // 阶段链由这里定:工作区插件先停服务、放进沙箱再 run(克隆模式);沙箱里已有的插件只 run。
+      // 阶段链由这里定:工作区/已关联外部插件先停服务、放进沙箱再 run(克隆模式);沙箱里已有的插件只 run。
       // 走 Async 那个入口:带确认时插件源码摘要在这里分步算完(每步让出事件循环),不在一次同步调用里读整棵插件目录
-      const r = await startSandboxRunAsync(sandboxState, { ...b, stages: isWs ? ["stop", "plugin-add", "run"] : ["run"] }, { workshopRoot: __dirname, config, log: console.log })
+      const r = await startSandboxRunAsync(sandboxState, { ...b, stages: isLocal ? ["stop", "plugin-add", "run"] : ["run"] }, { workshopRoot: __dirname, config, projectsFile: PROJECTS_FILE, log: console.log })
       // 被挡下时的 429 多带一个机器能读的 code(trial_running / service_busy):页面按它说不同的话
       return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, run: r.run } : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
     }
@@ -2919,6 +2934,83 @@ const srv = createServer(async (req, res) => {
       return sbJson(r.ok ? 200 : r.status, r.ok
         ? { ok: true, op: r.op }
         : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
+    }
+    // ---------- 已有半成品插件目录关联(Phase 1,Issue #55) ----------
+    if (req.method === "GET" && url.pathname === "/api/projects") {
+      const wsRoot = resolve(config.workspace || ".")
+      const workspace = []
+      let names = []
+      try { names = readdirSync(wsRoot).sort() } catch {}
+      for (const name of names) {
+        const dir = join(wsRoot, name)
+        if (!existsSync(join(dir, "plugin.toml"))) continue
+        const meta = readPluginToml(dir)
+        if (!meta) continue
+        workspace.push({
+          ref: `ws:${name}`,
+          id: meta.id || "",
+          name: meta.name || "",
+          version: meta.version || "",
+          dir,
+          autoStart: meta.autoStart,
+          warnings: collectProjectWarnings(dir, meta),
+        })
+      }
+      const linked = inspectLinkedProjects(PROJECTS_FILE)
+      return sbJson(200, { ok: true, workspace, linked: linked.items, broken: linked.broken })
+    }
+    if (req.method === "POST" && url.pathname === "/api/projects/link") {
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const r = addLinkedProject(PROJECTS_FILE, b.dir, { workspace: config.workspace, studioRoot: __dirname })
+      return sbJson(r.ok ? 200 : (r.status || 400), r)
+    }
+    if (req.method === "POST" && url.pathname === "/api/projects/unlink") {
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const r = removeLinkedProject(PROJECTS_FILE, b.slug)
+      return sbJson(r.ok ? 200 : (r.status || 400), r)
+    }
+    if (req.method === "POST" && url.pathname === "/api/projects/pick-dir") {
+      const r = await pickDirectoryNative()
+      return sbJson(200, r)
+    }
+    if (req.method === "POST" && url.pathname === "/api/projects/check") {
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const ref = typeof b.ref === "string" ? b.ref.trim() : ""
+      let targetDir = ""
+      if (ref.startsWith("ws:")) {
+        const key = ref.slice(3)
+        if (!WS_DIR_RE.test(key) || key === "." || key === "..") {
+          return sbJson(400, { ok: false, error: `工作区目录名不合法:${key || "(空)"}` })
+        }
+        const wsRoot = resolve(config.workspace || ".")
+        const dir = resolve(wsRoot, key)
+        const rel = relative(wsRoot, dir)
+        if (rel === ".." || rel.startsWith("..\\") || rel.startsWith("../") || isAbsolute(rel)) {
+          return sbJson(400, { ok: false, error: "插件目录必须在工作区内" })
+        }
+        if (!existsSync(join(dir, "plugin.toml"))) {
+          return sbJson(400, { ok: false, error: `工作区里没有这个插件:${key}` })
+        }
+        targetDir = dir
+      } else if (ref.startsWith("ext:")) {
+        const resolved = resolveLinkedProject(PROJECTS_FILE, ref.slice(4))
+        if (!resolved.ok) return sbJson(400, { ok: false, error: resolved.error })
+        targetDir = resolved.dir
+      } else {
+        return sbJson(400, { ok: false, error: "ref 必须是 ws:<目录名> 或 ext:<已关联标识>" })
+      }
+      const py = resolveSandboxPaths(__dirname, config).python
+      const r = await runPluginCheck(config.nekoRepo, targetDir, { python: py, siteDir: join(__dirname, "_site") })
+      return sbJson(r.ok ? 200 : (r.status || 400), { ...r, ref, dir: targetDir })
     }
     // ---------- 严格校验开关 ----------
 

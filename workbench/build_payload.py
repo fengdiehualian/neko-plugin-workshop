@@ -89,6 +89,8 @@ REQUIRED = [
     ("src/studio/pages/favicon.mjs", 14_000),
     ("src/studio/provider-presets.mjs", 1_200),
     ("src/studio/update.mjs", 30_000),
+    # 已有半成品插件目录关联(Issue #55,Phase 1):原位关联外部目录、只读体检与系统选目录;缺了它,/api/projects* 与 ext: 试运行会崩
+    ("src/studio/projects.mjs", 18_000),
     ("package.json", 100),
     ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件(这是 Windows 包的口径;Linux 首装包见 build_linux.py)
     ("_zcode/zcode.cjs", 1_000_000),

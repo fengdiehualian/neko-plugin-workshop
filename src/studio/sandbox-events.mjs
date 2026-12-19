@@ -1660,7 +1660,7 @@ export function sandboxFixDetail(v) {
  *  (上一段说的那一种情形)。
  *  路径不替换用户名(哈基米要照着真路径去读日志),所以这段话不是复现包,不能往公开的地方贴。
  *  不改 v、proc、argsText。 */
-export function buildSandboxFixTask(v, proc, argsText) {
+export function buildSandboxFixTask(v, proc, argsText, pluginDir) {
   const judge = v && typeof v === "object" ? v : {}
   const p = proc && typeof proc === "object" ? proc : {}
   const text = typeof argsText === "string" ? argsText : null
@@ -1669,9 +1669,13 @@ export function buildSandboxFixTask(v, proc, argsText) {
   /** 取自事件的一项:没有就是「事件里没有这一项」 */
   const eventText = (x) => (x === null || x === undefined ? MISSING_TEXT : showValue(x))
   const L = [FIX_TITLE]
-  // 工作区插件的 pluginRef 是「ws:<工作区目录名>」(runner 的写法):告诉哈基米是工作区里的哪个文件夹(它就在工作区里干活,不给绝对路径)
+  // 工作区插件的 pluginRef 是「ws:<工作区目录名>」;已关联外部插件是「ext:<slug>」(带真实目录路径,方便哈基米定位;不进公开复现包)
   const ref = typeof p.pluginRef === "string" ? p.pluginRef : ""
-  const where = ref.indexOf("ws:") === 0 && ref.slice(3) ? `;工作区里的 ${ref.slice(3)} 文件夹` : ""
+  const where = ref.indexOf("ws:") === 0 && ref.slice(3)
+    ? `;工作区里的 ${ref.slice(3)} 文件夹`
+    : ref.indexOf("ext:") === 0 && typeof pluginDir === "string" && pluginDir
+      ? `;本机已关联目录 ${pluginDir}`
+      : ""
   L.push(`插件:${own(ref)}(id ${own(p.pluginId)}${where})${FIX_OWN}`)
   L.push(`入口:${own(p.entry)}${FIX_OWN}`)
   // 退出码只认事件里的(结论对象的 exitCode)。事件里没有(事件流没走完就是这样):写明,后面紧跟一行工坊记的进程退出码;有就不写,免得重复

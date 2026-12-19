@@ -5,6 +5,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { addLinkedProject } from "../src/studio/projects.mjs"
 import {
   ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, killSandboxTreeSync,
   locateSandboxScript, normalizeSandboxArgs, probeSandboxEnv, publicSandboxRun, quoteCmdArg, readForgePin, readPluginToml,
@@ -2336,6 +2337,37 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
     const bad = start(shop, createSandboxState(), { pluginRef: "ws:bad" })
     expect(bad.status).toBe(400)
     expect(bad.error).toContain("[plugin] id")
+  })
+
+  test("pluginRef:ext:<slug> 只从 projectsFile 白名单解析,不信任任意路径,走完整 stop → plugin-add → run", async () => {
+    const shop = shopWithPlugin()
+    const extParent = mkdtempSync(join(tmpdir(), "neko-ext-"))
+    try {
+      const extDir = makePlugin(extParent, "ext-folder", "ext_real_id")
+      const projectsFile = join(shop.workshopRoot, "runtime", "projects.json")
+      const linked = addLinkedProject(projectsFile, extDir, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
+      expect(linked.ok).toBe(true)
+
+      // 未传 projectsFile / 不合法 slug / 不在白名单里 → 400
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:ext-folder" }).status).toBe(400)
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:../evil" }, { projectsFile }).status).toBe(400)
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:not_registered" }, { projectsFile }).status).toBe(400)
+
+      // 正常解析并通过 plugin-add --src <extDir> 与 run <id> 执行
+      const state = createSandboxState()
+      const r = start(shop, state, { pluginRef: `ext:${linked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
+      try {
+        expect(r.ok).toBe(true)
+        expect(r.run.pluginId).toBe("ext_real_id")
+        await waitEnd(state)
+        expect(argvOf(state, "plugin-add")).toContain(extDir)
+        expect(argvOf(state, "run").slice(0, 3)).toEqual(["run", "ext_real_id", "case.ok"])
+      } finally {
+        await settle(state)
+      }
+    } finally {
+      try { rmSync(extParent, { recursive: true, force: true }) } catch {}
+    }
   })
 
   test("阶段链:run 恒为最后一个且只出现一次,stop 只在 plugin-add 之前", () => {

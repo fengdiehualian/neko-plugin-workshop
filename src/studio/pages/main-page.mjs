@@ -47,7 +47,10 @@ export const PAGE = `<!doctype html>
   .sitem .ren:hover,.sitem .arc:hover,.sitem .un:hover{color:var(--pink-d)}
   .sitem .del:hover{color:#c0392b}
   .sitem .sempty{font-size:12.5px;color:var(--muted-2);padding:8px 10px;cursor:default}
-  #archbtn{margin-top:auto;border:0;background:transparent;color:var(--muted);font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:9px;font-family:inherit;text-align:left}
+  #projectsbtn{margin-top:auto;border:0;background:transparent;color:var(--muted);font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:9px;font-family:inherit;text-align:left;display:flex;align-items:center;gap:6px}
+  #projectsbtn:hover{background:var(--tint);color:var(--pink-d)}
+  .pbadge{margin-left:auto;font-size:11px;font-weight:700;color:var(--pink-d);background:var(--tint);border:1px solid var(--border);border-radius:999px;padding:0 7px;line-height:1.5}
+  #archbtn{border:0;background:transparent;color:var(--muted);font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:9px;font-family:inherit;text-align:left}
   #archbtn:hover{background:var(--tint)}
   #archbtn.on{background:var(--tint);color:var(--pink-d);font-weight:700}
   #compactSide{border:0;background:transparent;color:var(--muted);font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:9px;font-family:inherit;text-align:left}
@@ -176,8 +179,12 @@ export const PAGE = `<!doctype html>
   #thinkRange::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #2f7bf6;box-shadow:0 0 8px rgba(47,123,246,.45);cursor:pointer}
   #thinkRange:active::-webkit-slider-thumb{transform:scale(1.08)}
   #thinkVal{flex:0 0 46px;text-align:right;font-size:12.5px;font-weight:700;color:var(--pink-d)}
+  /* 快捷项目入口 chip(紧邻 #modelChip 左侧) */
+  #projChip{flex:0 1 auto;min-width:42px;max-width:140px;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:3px 10px;border:1px solid var(--border);background:var(--card);color:var(--muted-2);border-radius:999px;font-size:12px;font-weight:700;font-family:inherit;line-height:1.4;cursor:pointer}
+  #projChip:hover:not(:disabled){border-color:var(--pink);color:var(--pink-d);background:var(--tint)}
+  #projChip.has{color:var(--pink-d);background:var(--tint);border-color:var(--border-soft)}
   /* 快捷切换模型 chip(行尾,紧凑 ghost 风):平时显示当前模型 id,过长省略号截断(title 放全名) */
-  #modelChip{flex:0 1 auto;min-width:42px;max-width:110px;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:3px 11px;border:1px solid var(--border);background:var(--card);color:var(--muted-2);border-radius:999px;font-size:12px;font-weight:700;font-family:inherit;line-height:1.4;cursor:pointer}
+  #modelChip{flex:0 1 auto;min-width:42px;max-width:110px;margin-left:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:3px 11px;border:1px solid var(--border);background:var(--card);color:var(--muted-2);border-radius:999px;font-size:12px;font-weight:700;font-family:inherit;line-height:1.4;cursor:pointer}
   #modelChip:hover:not(:disabled){border-color:var(--pink);color:var(--pink-d);background:var(--tint)}
   /* 模型菜单 popover:行下方右对齐,按 API 分组(组头=备注名+使用中标记),组内一行一个模型;默认各组折叠只显备注名,点组头展开该 API 的模型(手风琴),使用中的 API 默认展开 */
   #modelPop{display:none;position:absolute;top:calc(100% + 8px);right:0;z-index:60;min-width:230px;max-width:330px;max-height:320px;overflow-y:auto;background:var(--card);border:1px solid var(--border);border-radius:12px;box-shadow:0 10px 30px var(--shadow);padding:6px}
@@ -277,6 +284,37 @@ export const PAGE = `<!doctype html>
   .sw-blue{background:linear-gradient(135deg,#7fb0f8,#4f8ef7)}
   .sw-white{background:linear-gradient(135deg,#ffffff,#e8e9ec)}
   .sw-black{background:linear-gradient(135deg,#3a3d44,#141519)}
+  /* 已有插件 / 项目弹层(独立弹窗,不放进设置面板) */
+  #projectsModal{display:none;position:fixed;inset:0;z-index:205;background:rgba(0,0,0,.45);align-items:center;justify-content:center}
+  #projectsModal.open{display:flex}
+  .pmodal{width:min(620px,92vw);max-height:84vh;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:20px 22px;box-shadow:0 12px 40px var(--shadow);color:var(--ink)}
+  .pform{display:flex;gap:8px;margin-top:12px}
+  .pform input{flex:1;min-width:0;border:1.5px solid var(--border-soft);border-radius:10px;padding:8px 11px;font-size:13px;font-family:inherit;outline:none;background:var(--card);color:var(--ink)}
+  .pform input:focus{border-color:var(--pink)}
+  .pform button{flex:none;border:0;border-radius:10px;padding:8px 13px;font-size:12.5px;font-weight:700;cursor:pointer;font-family:inherit}
+  .pform button.ghost{background:var(--tint);color:var(--pink-d);border:1px solid var(--border-soft)}
+  .pform button.pri{background:var(--pink);color:var(--on-primary)}
+  .pform button:disabled{opacity:.55;cursor:wait}
+  .ptip{margin-top:7px;font-size:12px;color:var(--muted-2);line-height:1.55}
+  #projMsg{margin-top:6px;font-size:12.5px;line-height:1.55;min-height:18px;color:var(--ink)}
+  #projMsg.bad{color:#c0392b}
+  #projList{margin-top:10px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:2px}
+  .pcard{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--bg)}
+  .pcard.missing{border-style:dashed;opacity:.85}
+  .pcard-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .pcard-name{font-weight:800;font-size:14px;color:var(--ink)}
+  .pcard-meta{font-size:12px;color:var(--muted)}
+  .pcard-path{margin-top:4px;font-family:Consolas,Menlo,monospace;font-size:11.5px;color:var(--muted-2);word-break:break-all}
+  .pcard-warn{margin-top:6px;font-size:12px;color:var(--ink);background:var(--tint);border-left:3px solid rgba(230,126,34,.65);padding:5px 8px;border-radius:0 6px 6px 0;line-height:1.55}
+  .pcard-acts{margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}
+  .pcard-acts button{border:1px solid var(--border-soft);background:var(--card);color:var(--ink);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit}
+  .pcard-acts button:hover:not(:disabled){border-color:var(--pink);color:var(--pink-d);background:var(--tint)}
+  .pcard-acts button.del{color:#a33;border-color:#f3b0af}
+  .pcard-acts button.del:hover:not(:disabled){background:#fdf3f2;color:#a33;border-color:#c0392b}
+  .pcard-acts button:disabled{opacity:.5;cursor:not-allowed}
+  .pcard-chk{margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--card);border:1px solid var(--border);font-size:12px;line-height:1.6;color:var(--ink)}
+  .pcard-chk ul{margin:4px 0 0;padding-left:18px}
+  .pempty{padding:18px 8px;text-align:center;font-size:13px;color:var(--muted-2);line-height:1.7}
   /* 思考过程(折叠) */
   details.think{margin:0 0 8px;border:1px solid var(--border);border-radius:10px;background:var(--card)}
   details.think summary{cursor:pointer;padding:7px 12px;font-size:12.5px;font-weight:700;color:var(--muted);user-select:none;list-style:none}
@@ -679,12 +717,29 @@ export const PAGE = `<!doctype html>
     <div id="helpBody" style="margin-top:10px;font-size:13px;color:var(--muted);line-height:1.8;overflow-y:auto"></div>
   </div>
 </div>
+<div id="projectsModal">
+  <div class="pmodal" role="dialog" aria-modal="true" aria-label="已有插件 / 项目">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div style="font-size:16px;font-weight:800;color:var(--ink)">📂 已有插件 / 项目</div>
+      <button type="button" id="projClose" title="关闭(Esc)" style="border:0;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:2px 8px;border-radius:9px;font-family:inherit">✕</button>
+    </div>
+    <div class="pform">
+      <input id="projDirInput" placeholder="粘贴本机插件目录的绝对路径(需包含 plugin.toml)…" autocomplete="off" spellcheck="false">
+      <button type="button" id="projPickBtn" class="ghost" title="调用系统目录选择窗口">浏览…</button>
+      <button type="button" id="projLinkBtn" class="pri">关联目录</button>
+    </div>
+    <div class="ptip">原位关联本机已有半成品插件目录,不改写原目录文件;取消关联只移除工坊记录,绝不删除磁盘文件。</div>
+    <div id="projMsg"></div>
+    <div id="projList"></div>
+  </div>
+</div>
 <div id="wrap">
   <aside id="side">
     <h3>对话列表</h3>
     <input id="sessSearch" placeholder="搜索会话(含已归档)" autocomplete="off" spellcheck="false" title="按标题/条数搜索全部会话,含已归档;Esc 清空">
     <button id="newbtn">+ 新对话</button>
     <div id="slist"></div>
+    <button id="projectsbtn" title="原位关联本机已有半成品插件目录,随时体检、带入对话或去试运行">📂 已有插件<span id="projBadge" class="pbadge" style="display:none"></span></button>
     <button id="archbtn" title="在会话列表和已归档对话之间切换">🗂 查看已归档</button>
     <button id="compactSide" title="把当前会话的上下文压成摘要(平时不用点:任务开始/结束都会自动压缩;会话很长又想马上腾空间时用)">🗜 压缩上下文</button>
     <button id="usagebtn" title="查看 API 用量统计:总用量,按对话/日期/模型,近 7/30 天趋势">▦ 用量统计</button>
@@ -700,6 +755,7 @@ export const PAGE = `<!doctype html>
     <span class="thinklab">思考强度</span>
     <span id="thinkbar"><span id="thinkfill"></span><span id="thinkmeteor"></span><input id="thinkRange" type="range" min="0" max="5" step="1" value="0" aria-label="思考强度"></span>
     <span id="thinkVal">自动</span>
+    <button type="button" id="projChip" title="管理已关联的已有插件目录">📂 已有插件</button>
     <button type="button" id="modelChip" title="点击切换模型" aria-haspopup="menu" aria-expanded="false"></button>
     <div id="modelPop" role="menu" aria-label="切换模型"></div>
   </div>
@@ -1404,6 +1460,252 @@ document.getElementById('helpbtn').onclick=function(){helpRender();helpModal.sty
 document.getElementById('helpClose').onclick=closeHelp;
 helpModal.onclick=function(e){if(e.target===helpModal)closeHelp()};
 document.addEventListener('keydown',function(e){if(e.key==='Escape'&&helpModal&&helpModal.style.display==='flex')closeHelp()});
+// ---------- 已有插件 / 项目(独立弹窗,不放进设置面板;Phase 1,Issue #55) ----------
+const projModal=document.getElementById('projectsModal');
+const projDirInput=document.getElementById('projDirInput');
+const projPickBtn=document.getElementById('projPickBtn');
+const projLinkBtn=document.getElementById('projLinkBtn');
+const projMsg=document.getElementById('projMsg');
+const projList=document.getElementById('projList');
+const projBadge=document.getElementById('projBadge');
+const projChip=document.getElementById('projChip');
+let projState={linked:[],workspace:[],broken:''};
+let projChecks={};
+function projSay(text,bad){
+  if(!projMsg)return;
+  projMsg.textContent=text||'';
+  projMsg.className=bad?'bad':'';
+}
+function projSyncChips(){
+  const n=(projState.linked||[]).length;
+  if(projBadge){
+    projBadge.textContent=n?String(n):'';
+    projBadge.style.display=n?'':'none';
+  }
+  if(projChip){
+    projChip.textContent=n?('📂 已关联 '+n+' 个插件'):'📂 已有插件';
+    projChip.classList.toggle('has',n>0);
+  }
+}
+function projBringToChat(item){
+  const box=document.getElementById('t');
+  if(!box)return;
+  const lines=[
+    '【已有半成品插件上下文】',
+    '插件目录:'+item.dir,
+    '插件 id:'+(item.id||'(未解析)')+(item.name?(' · 名称:'+item.name):'')+(item.version?(' · 版本:'+item.version):''),
+  ];
+  if(item.warnings&&item.warnings.length){
+    lines.push('当前提醒:'+item.warnings.join(';'));
+  }
+  const chk=projChecks[item.ref];
+  if(chk){
+    lines.push('最近体检(neko_plugin_cli check):'+(chk.passed?'通过':'未通过')+'('+chk.errors+' 个错误,'+chk.warnings+' 个警告)');
+    (chk.issues||[]).slice(0,8).forEach(function(iss){
+      const loc=iss.file?('['+iss.file+(iss.line?(':'+iss.line):'')+'] '):'';
+      lines.push('- ['+iss.severity+'] '+loc+iss.message+(iss.hint?(' (建议:'+iss.hint+')'):''));
+    });
+  }
+  lines.push('请先读取该目录的源码与 plugin.toml,帮我继续开发或修复上述问题(请勿覆盖我的无关文件)。');
+  const block=lines.join('\\n');
+  const cur=String(box.value||'').replace(/[\\r\\n]+$/,'');
+  box.value=cur===''?block:(cur+'\\n\\n'+block);
+  closeProjects();
+  box.focus();
+}
+function projOpenSandbox(ref){
+  closeProjects();
+  sbPendingRef=ref||'';
+  const sp=document.getElementById('setpanel');
+  if(sp)sp.classList.add('open');
+  const sbTab=document.querySelector('.sptab[data-tab="sandbox"]');
+  if(sbTab)sbTab.click();
+}
+function renderProjects(){
+  projSyncChips();
+  if(!projList)return;
+  projList.innerHTML='';
+  if(projState.broken){
+    const w=document.createElement('div');
+    w.className='pcard-warn';
+    w.textContent='⚠ 关联项目配置读取异常:'+projState.broken;
+    projList.appendChild(w);
+  }
+  const items=projState.linked||[];
+  if(!items.length){
+    const empty=document.createElement('div');
+    empty.className='pempty';
+    empty.textContent='还没有关联外部插件目录。在上方粘贴本机插件目录路径(或点「浏览…」选择),即可随时体检、带入对话或进沙箱试运行。';
+    projList.appendChild(empty);
+    return;
+  }
+  items.forEach(function(item){
+    const card=document.createElement('div');
+    card.className='pcard'+(item.missing?' missing':'');
+    const head=document.createElement('div');
+    head.className='pcard-h';
+    const nm=document.createElement('span');
+    nm.className='pcard-name';
+    nm.textContent=item.name||item.id||item.slug;
+    head.appendChild(nm);
+    const meta=document.createElement('span');
+    meta.className='pcard-meta';
+    meta.textContent=item.missing?'目录不可用':('id:'+(item.id||'(未写)')+(item.version?(' · v'+item.version):'')+' · '+item.ref);
+    head.appendChild(meta);
+    card.appendChild(head);
+    const p=document.createElement('div');
+    p.className='pcard-path';
+    p.textContent=item.dir;
+    card.appendChild(p);
+    (item.warnings||[]).forEach(function(wText){
+      const w=document.createElement('div');
+      w.className='pcard-warn';
+      w.textContent='⚠ '+wText;
+      card.appendChild(w);
+    });
+    const acts=document.createElement('div');
+    acts.className='pcard-acts';
+    const bChat=document.createElement('button');
+    bChat.type='button';
+    bChat.textContent='💬 带入对话';
+    bChat.disabled=!!item.missing;
+    bChat.title='把插件路径、元信息与最近体检摘要填入输入框(不自动发送)';
+    bChat.onclick=function(){projBringToChat(item)};
+    acts.appendChild(bChat);
+    const bChk=document.createElement('button');
+    bChk.type='button';
+    bChk.textContent='🩺 体检 check';
+    bChk.disabled=!!item.missing;
+    bChk.onclick=async function(){
+      bChk.disabled=true;bChk.textContent='🩺 体检中…';projSay('');
+      try{
+        const r=await fetch('/api/projects/check',{method:'POST',body:JSON.stringify({ref:item.ref})});
+        const j=await r.json();
+        if(!r.ok||!j||!j.ok){projSay('体检失败:'+((j&&j.error)||('HTTP '+r.status)),true)}
+        else{projChecks[item.ref]=j;projSay('体检完成:'+(j.passed?'✅ 通过':'⚠ 未通过')+'('+j.errors+' 错误,'+j.warnings+' 警告)',!j.passed)}
+      }catch(e){projSay('体检请求失败:'+(e&&e.message?e.message:e),true)}
+      renderProjects();
+    };
+    acts.appendChild(bChk);
+    const bRun=document.createElement('button');
+    bRun.type='button';
+    bRun.textContent='🐾 去试运行';
+    bRun.disabled=!!item.missing;
+    bRun.onclick=function(){projOpenSandbox(item.ref)};
+    acts.appendChild(bRun);
+    const bDel=document.createElement('button');
+    bDel.type='button';
+    bDel.className='del';
+    bDel.textContent='✕ 取消关联';
+    bDel.title='仅从工坊列表移除,不删除磁盘文件';
+    bDel.onclick=async function(){
+      bDel.disabled=true;
+      try{
+        const r=await fetch('/api/projects/unlink',{method:'POST',body:JSON.stringify({slug:item.slug})});
+        const j=await r.json();
+        if(!r.ok||!j||!j.ok){projSay('取消关联失败:'+((j&&j.error)||('HTTP '+r.status)),true);bDel.disabled=false;return}
+        delete projChecks[item.ref];
+        projSay('已取消关联(原目录文件未改动):'+item.dir);
+        await loadProjects(true);
+      }catch(e){projSay('取消关联失败:'+(e&&e.message?e.message:e),true);bDel.disabled=false}
+    };
+    acts.appendChild(bDel);
+    card.appendChild(acts);
+    const chk=projChecks[item.ref];
+    if(chk){
+      const box=document.createElement('div');
+      box.className='pcard-chk';
+      const title=document.createElement('div');
+      title.textContent=(chk.passed?'✅ 体检通过':'❌ 体检未通过')+' · '+chk.errors+' 个错误,'+chk.warnings+' 个警告';
+      box.appendChild(title);
+      if(chk.issues&&chk.issues.length){
+        const ul=document.createElement('ul');
+        chk.issues.slice(0,12).forEach(function(iss){
+          const li=document.createElement('li');
+          const loc=iss.file?('['+iss.file+(iss.line?(':'+iss.line):'')+'] '):'';
+          li.textContent='['+iss.severity+'] '+loc+iss.message+(iss.hint?(' — '+iss.hint):'');
+          ul.appendChild(li);
+        });
+        box.appendChild(ul);
+      }
+      card.appendChild(box);
+    }
+    projList.appendChild(card);
+  });
+}
+async function loadProjects(silent){
+  try{
+    const r=await fetch('/api/projects');
+    const j=await r.json();
+    if(j&&j.ok){
+      projState={linked:j.linked||[],workspace:j.workspace||[],broken:j.broken||''};
+      renderProjects();
+    }else if(!silent){
+      projSay('读取已有插件列表失败:'+((j&&j.error)||'未知错误'),true);
+    }
+  }catch(e){
+    if(!silent)projSay('无法连接工坊服务',true);
+  }
+}
+function openProjects(){
+  if(!projModal)return;
+  projModal.classList.add('open');
+  projSay('');
+  loadProjects(false);
+  if(projDirInput)projDirInput.focus();
+}
+function closeProjects(){
+  if(projModal)projModal.classList.remove('open');
+}
+async function doLinkProject(){
+  if(!projDirInput||!projLinkBtn)return;
+  const dir=projDirInput.value.trim();
+  if(!dir){projSay('请先输入或选择插件目录的绝对路径',true);projDirInput.focus();return}
+  projLinkBtn.disabled=true;projSay('正在校验并关联…');
+  try{
+    const r=await fetch('/api/projects/link',{method:'POST',body:JSON.stringify({dir:dir})});
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok){
+      projSay(((j&&j.error)||('关联失败(HTTP '+r.status+')')),true);
+    }else{
+      projDirInput.value='';
+      projSay(j.alreadyLinked?('该目录已在关联列表中('+j.item.slug+')'):('已关联:'+j.item.dir));
+      await loadProjects(true);
+    }
+  }catch(e){
+    projSay('关联失败:'+(e&&e.message?e.message:e),true);
+  }finally{
+    projLinkBtn.disabled=false;
+  }
+}
+if(document.getElementById('projectsbtn'))document.getElementById('projectsbtn').onclick=openProjects;
+if(projChip)projChip.onclick=openProjects;
+if(document.getElementById('projClose'))document.getElementById('projClose').onclick=closeProjects;
+if(projModal)projModal.onclick=function(e){if(e.target===projModal)closeProjects()};
+if(projLinkBtn)projLinkBtn.onclick=doLinkProject;
+if(projDirInput)projDirInput.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doLinkProject()}});
+if(projPickBtn)projPickBtn.onclick=async function(){
+  projPickBtn.disabled=true;projSay('正在打开系统目录选择窗口…');
+  try{
+    const r=await fetch('/api/projects/pick-dir',{method:'POST',body:'{}'});
+    const j=await r.json();
+    if(j&&j.ok&&j.dir){
+      projDirInput.value=j.dir;
+      projSay('已选择目录,点击「关联目录」完成关联');
+    }else if(j&&j.ok&&j.canceled){
+      projSay('');
+    }else{
+      projSay((j&&j.error)||'当前环境无法打开系统目录窗口,请直接粘贴路径',true);
+      if(projDirInput)projDirInput.focus();
+    }
+  }catch(e){
+    projSay('打开目录选择窗口失败,请直接粘贴路径',true);
+  }finally{
+    projPickBtn.disabled=false;
+  }
+};
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&projModal&&projModal.classList.contains('open'))closeProjects()});
+loadProjects(true);
 // ---------- Agent 底座:OpenCode(内置引擎) / ZCode(外部 CLI) ----------
 let baseState={mode:'opencode',zcodeCmd:[],zcode:{found:false,path:''},zcodeBundled:false,nekoRepo:''};
 // 用户改过选择/命令还没保存时置脏:晚到的 loadBackend 响应不允许整体覆写(会吃掉用户刚点的底座)
@@ -2563,7 +2865,10 @@ function sbGateOn(text,retry){
   if(retry){const acts=sbPut(box,'div','sb-acts');sbBtn(acts,'重试',function(){sbOpen()})}
   sbShow(sbGate,true);sbRenderFormLock();
 }
-async function sbOpen(){
+let sbPendingRef='';
+async function sbOpen(wantRef){
+  const targetRef=typeof wantRef==='string'&&wantRef?wantRef:sbPendingRef;
+  sbPendingRef='';
   // 参数预设(二期):上次的键清空,下拉先收空 —— 这次打开(含点「🔄 刷新」)才重新取,取在 sbOnEntry() 里发
   sbPresetKey=null;sbPresetSeq++;sbPresetItems=[];sbPresetBroken='';sbPresetSkipped=0;sbPresetSayText='';sbPresetWant='';sbPresetMiss='';sbPresetRender();
   if(!sbMod){
@@ -2581,6 +2886,10 @@ async function sbOpen(){
     const t=await(await fetch('/api/sandbox/targets')).json();
     sbTg=(t&&t.ok)?t:{ok:true,external:!!sbSt.external,items:[],errors:['插件清单没读到:'+((t&&t.error)||'未知错误')]};
     sbRenderTargets();
+    if(targetRef&&((sbTg&&sbTg.items)||[]).some(function(x){return x.ref===targetRef})){
+      sbPlugin.value=targetRef;
+      sbOnPlugin();
+    }
     if(sbRun&&!sbFormReq)sbFillFormFromRun();
     // 刚接上的那一次这里先不画:它的事件行要等第一次轮询才回来,现在画等于拿「零行 + 已结束」去判,
     // 会先闪一帧「事件流没走完就断了」(刷新页面接上一次已经跑完的试运行时就是这样)
@@ -2668,6 +2977,7 @@ function sbCurTarget(){return sbTargetOf(sbPlugin.value)}
 function sbTargetLabel(x){
   const bits=[];
   if(x.source==='workspace'&&x.ref.slice(3)!==x.id)bits.push('目录 '+x.ref.slice(3));
+  else if(x.source==='linked'&&x.ref.slice(4)!==x.id)bits.push('目录 '+x.ref.slice(4));
   else if(sbDirDiffers(x))bits.push('目录 '+x.ref.slice(3));
   bits.push('id '+(x.source==='sandbox'&&x.tomlId!==undefined?(x.tomlId||'(没写)'):(x.id||'(没写)')));
   if(x.name)bits.push(x.name);
@@ -2676,7 +2986,7 @@ function sbTargetLabel(x){
 }
 /** 沙箱里已有的插件:目录名和 plugin.toml 里的 id 对不上(旧后端的清单里没有 tomlId,这时按对得上算)。 */
 function sbDirDiffers(x){return x.source==='sandbox'&&x.tomlId!==undefined&&x.tomlId!==x.id}
-/** 插件下拉两组:工作区里的 / 沙箱里已有的。外部模式下后端只列沙箱里已有的,第一组留一枚不可选的说明。 */
+/** 插件下拉三组:工作区里的 / 已关联的外部插件 / 沙箱里已有的。外部模式下后端只列沙箱里已有的,前两组留不可选说明。 */
 function sbRenderTargets(){
   const prev=sbPlugin.value;
   sbEmpty(sbPlugin);
@@ -2684,9 +2994,12 @@ function sbRenderTargets(){
   const g1=sbPut(sbPlugin,'optgroup');g1.label=ext?'工作区里的插件(外部模式:不可选)':'工作区里的插件(运行前会自动复制进沙箱)';
   if(ext)sbOpt(g1,'','外部模式:工坊不会自动把工作区里的插件复制进去',true);
   else items.filter(function(x){return x.source==='workspace'}).forEach(function(x){sbOpt(g1,x.ref,sbTargetLabel(x))});
+  const gExt=sbPut(sbPlugin,'optgroup');gExt.label=ext?'已关联的外部插件(外部模式:不可选)':'已关联的外部插件(运行前会自动复制进沙箱)';
+  if(ext)sbOpt(gExt,'','外部模式:工坊不会自动把已关联的外部插件复制进去',true);
+  else items.filter(function(x){return x.source==='linked'}).forEach(function(x){sbOpt(gExt,x.ref,sbTargetLabel(x))});
   const g2=sbPut(sbPlugin,'optgroup');g2.label='沙箱里已有的插件';
   items.filter(function(x){return x.source==='sandbox'}).forEach(function(x){sbOpt(g2,x.ref,sbTargetLabel(x))});
-  if(!items.length)sbOpt(sbPlugin,'',ext?'😢 沙箱里还没有放进去的插件:先按下面的命令手动放入,再点「🔄 刷新」。':'😢 没找到插件:工作区里没有带 plugin.toml 的文件夹,沙箱里也还没有放进去的插件。',true);
+  if(!items.length)sbOpt(sbPlugin,'',ext?'😢 沙箱里还没有放进去的插件:先按下面的命令手动放入,再点「🔄 刷新」。':'😢 没找到插件:工作区里没有带 plugin.toml 的文件夹,已关联列表与沙箱里也还没有插件。',true);
   sbPlugin.value=items.some(function(x){return x.ref===prev})?prev:(items[0]?items[0].ref:'');
   sbOnPlugin();
   ((sbTg&&sbTg.errors)||[]).forEach(function(e){sbPut(sbPluginInfo,'div','warn','⚠ 读插件清单时的问题:'+e)});
@@ -2741,10 +3054,12 @@ function sbRenderModeNote(){
   const t=sbCurTarget();
   if(!t){sbShow(sbModeNote,false);return}
   sbShow(sbModeNote,true);
-  const n=sbPut(sbModeNote,'div',t.source==='workspace'?'sb-note':'sb-note plain');
-  // 外部模式下工作区插件那一组不可选、后端也不收 ws:(决定第 3 条),所以走到这里的工作区插件只在克隆模式下
+  const n=sbPut(sbModeNote,'div',(t.source==='workspace'||t.source==='linked')?'sb-note':'sb-note plain');
+  // 外部模式下工作区与已关联外部插件组均不可选、后端也不收 ws:/ext:,所以走到这里的只在克隆模式下
   if(t.source==='workspace'){
     sbPut(n,'div',null,'运行前会先停止沙箱服务、把插件的最新代码复制进沙箱文件夹;试运行走到第 6 步时再启动沙箱服务,所以这次会多等一会儿。副本会留在沙箱文件夹里,不会改你工作区里的文件。');
+  }else if(t.source==='linked'){
+    sbPut(n,'div',null,'运行前会先停止沙箱服务、把已关联外部目录的最新代码复制进沙箱文件夹;试运行走到第 6 步时再启动沙箱服务,所以这次会多等一会儿。副本会留在沙箱文件夹里,不会修改你原目录里的文件。');
   }else{
     sbPut(n,'div',null,'这个插件已经在沙箱里,直接试运行;工坊不会复制、也不会更新它。'+(sbSt.repoDir?('它在 '+(sbSt.repoDir)+'\\\\plugin\\\\plugins\\\\'+t.id+'\\\\(读自沙箱配置)。'):''));
   }
@@ -3709,14 +4024,14 @@ const SB_FIX_DUP='⚠ 输入框里已经有一段「请帮我修插件」的话�
  *  「等你确认」那张不算没跑通,也不给。 */
 function sbFixOffered(v){
   const hit=(v.id==='failed'&&(v.exitCode===10||v.exitCode===11||v.exitCode===14))||v.id==='incomplete';
-  return hit&&!!(sbRun&&typeof sbRun.pluginRef==='string'&&sbRun.pluginRef.indexOf('ws:')===0);
+  return hit&&!!(sbRun&&typeof sbRun.pluginRef==='string'&&(sbRun.pluginRef.indexOf('ws:')===0||sbRun.pluginRef.indexOf('ext:')===0));
 }
 /** 哈基米是不是正在做任务:看主页的发送按钮(「开工!」)灰没灰。主页那个变量只在这个小函数里读(别的函数里有同名的局部变量,会把它遮住);
  *  替身 DOM 里没有主页的变量,所以先用 typeof 守住。正在做任务时不放进输入框:这时放进去的话要等上一个任务结束才发得出去,
  *  而且发送按钮灰着的这一小段里输入框是禁用的,随后会被清空。 */
 function sbFixBusy(){return typeof b!=='undefined'&&!!(b&&b.disabled)}
 /** 任务文本:每次重画预览框时现算(预览框自己不存正文)。第三个参数是页面内存里这次的参数原文;刷新页面之后没有,给 null。 */
-function sbFixBody(){return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null)}
+function sbFixBody(){const tgt=sbTargetOf(sbRun&&sbRun.pluginRef);return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null,tgt?tgt.dir:'')}
 /** 预览框里的提醒,每句只说工坊做了什么、没做什么,每次重画时现算:固定的第一句;第二句按这段话里实际有没有说明原文、有没有日志路径说
  *  (说明整段没带时说「本来有…整段没有带」—— 正文里只有占位那一句,不能说成「里面有」;留着半截的和刷新页面之后没法核的各说各的原因);
  *  有说明原文时另加一句,后半句按实际换没换成说(页面手里有参数值可换:换掉了 / 整段没带 / 没认出参数值;刷新之后没法核、没带;

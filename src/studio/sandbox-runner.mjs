@@ -56,6 +56,7 @@ import {
   SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, applySandboxLine, createSandboxLineSplitter,
   createSandboxState as createSandboxEventState, extractSandboxRunSummary, judgeSandboxRun, maskSandboxReasonLabel, pushSandboxHistory,
 } from "./sandbox-events.mjs"
+import { resolveLinkedProject } from "./projects.mjs"
 
 // forge 的脚本与钉版清单在哪。语料根的口径与 workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 一致,
 // 不另加配置键;清单路径与 pull_forge.cjs 自己取的是同一个。
@@ -445,9 +446,9 @@ function validateStageOrder(stages) {
 /** 插件在哪、run 的第一个参数用什么。
  *  id 不信页面传来的:工作区插件重新读 plugin.toml 的 [plugin] id(plugin-add 也是按这个 id 决定复制到哪个目录,
  *  sandbox.py:427、:440);沙箱里已有的插件按目录名(run 找的就是 plugin/plugins/<id>/plugin.toml,sandbox.py:1788)。 */
-function resolvePluginTarget(pluginRef, config, root) {
+function resolvePluginTarget(pluginRef, config, root, projectsFile) {
   const bad = (error) => ({ ok: false, error })
-  const usage = "插件要写成 ws:<工作区目录名> 或 sb:<插件 id>。"
+  const usage = "插件要写成 ws:<工作区目录名>、ext:<已关联项目标识> 或 sb:<插件 id>。"
   if (typeof pluginRef !== "string") return bad(usage)
   const at = pluginRef.indexOf(":")
   if (at < 0) return bad(usage)
@@ -464,6 +465,11 @@ function resolvePluginTarget(pluginRef, config, root) {
     if (!meta) return bad(`工作区里没有这个插件:${key} 下没有 plugin.toml。`)
     if (!PLUGIN_ID_RE.test(meta.id)) return bad(`工作区插件 ${key} 的 plugin.toml 里没解析到合法的 [plugin] id。`)
     return { ok: true, kind, dir, id: meta.id }
+  }
+  if (kind === "ext") {
+    const resolved = resolveLinkedProject(projectsFile, key)
+    if (!resolved.ok) return bad(resolved.error)
+    return { ok: true, kind, dir: resolved.dir, id: resolved.meta.id }
   }
   if (kind === "sb") {
     if (!PLUGIN_ID_RE.test(key)) return bad(`插件 id 不合法:${key || "(空)"}。`)
@@ -853,10 +859,10 @@ export function startSandboxRun(state, input, ctx) {
   const timeout = normalizeTimeout(req.timeoutSec)
   if (!timeout.ok) return reject(400, timeout.error)
   const paths = resolveSandboxPaths(ctx.workshopRoot, config)
-  const target = resolvePluginTarget(req.pluginRef, config, paths.root)
+  const target = resolvePluginTarget(req.pluginRef, config, paths.root, ctx.projectsFile)
   if (!target.ok) return reject(400, target.error)
-  if (req.stages.includes("plugin-add") && target.kind !== "ws") {
-    return reject(400, "只有工作区里的插件才要放进沙箱;沙箱里已有的插件直接试运行。")
+  if (req.stages.includes("plugin-add") && target.kind !== "ws" && target.kind !== "ext") {
+    return reject(400, "只有工作区或已关联的外部插件才要放进沙箱;沙箱里已有的插件直接试运行。")
   }
 
   // 2. 同一时刻只允许一次试运行(方案 6.7):forge 的状态文件、端口挑选、产物清理都不是为并发设计的。
@@ -926,7 +932,7 @@ export async function startSandboxRunAsync(state, input, ctx) {
   if (!state || typeof state !== "object") throw new TypeError("startSandboxRunAsync:state 要由调用方持有并传入(createSandboxState())")
   if (!ctx || !ctx.workshopRoot) throw new TypeError("startSandboxRunAsync:ctx.workshopRoot(工坊根目录)必填")
   const config = ctx.config || {}
-  const target = resolvePluginTarget(req.pluginRef, config, resolveSandboxPaths(ctx.workshopRoot, config).root)
+  const target = resolvePluginTarget(req.pluginRef, config, resolveSandboxPaths(ctx.workshopRoot, config).root, ctx.projectsFile)
   if (!target.ok) return startSandboxRun(state, input, ctx)
   const prev = state.cur
   if (prev && prev._digest) await prev._digest
