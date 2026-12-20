@@ -5,7 +5,8 @@ import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { expectedSha256, verifyUpdateIntegrity, isLocalUpdateFeed, isOtherPlatformAsset, pickReleaseAsset, planUpdateTarget,
-  volumeSet, wholeOfVolumes, concatFiles, freeDiskBytes, volumeMergeSpaceProblem, manifestMismatch, SETUP_EXE_NAME } from "../wb-agent-lib.mjs"
+  volumeSet, wholeOfVolumes, concatFiles, freeDiskBytes, volumeMergeSpaceProblem, manifestMismatch, SETUP_EXE_NAME,
+  SLIM_UPDATE_NAME } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #6:自动更新必须校验包完整性,且不允许被环境变量指到远端「换包」
 const HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -116,6 +117,19 @@ describe("expectedSha256:资产里的校验值只认这次真的会下载的那�
     expect(p.ok, p.reason).toBe(true)
     expect(p.sha).toBe(HEX)
     expect(p.channels).toEqual(["github", "gitee"])
+  })
+
+  test("v1.2.94:瘦身源(首资产是 N.E.K.O.Workbench-Update.zip)不回退正文;发布页上多了瘦身包,老挑法仍选 Setup.exe", () => {
+    const slim = { name: SLIM_UPDATE_NAME, url: "u", size: 41000000, digest: "" }
+    expect(expectedSha256({ source: "gitee", version: "1.4.0", assets: [slim], notes: NOTES })).toBe("")
+    expect(expectedSha256({ source: "github", version: "1.4.0", assets: [{ ...slim, digest: "sha256:" + OTHER }], notes: NOTES })).toBe(OTHER)
+    // 老挑法(v1.2.84–v1.2.93 原样)与 pickReleaseAsset 都不选瘦身包
+    const assets = [slim, { name: SETUP_EXE_NAME, url: "u", size: 1, digest: "sha256:" + HEX }]
+    const oldPick = (xs: typeof assets) => xs.find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name)) || xs.find((a) => /\.exe$/i.test(a.name))
+    expect(oldPick(assets)?.name).toBe(SETUP_EXE_NAME)
+    expect(pickReleaseAsset(assets)?.name).toBe(SETUP_EXE_NAME)
+    expect(oldPick([slim])).toBeUndefined()
+    expect(pickReleaseAsset([slim])).toBeUndefined()
   })
 
   test("挑不出目标资产时(分卷、没有名字的自制源)照老规矩:本平台的资产里谁带校验值用谁;只有别的平台的资产带校验值就不认它", () => {
@@ -233,7 +247,8 @@ describe("pickReleaseAsset:别的平台/架构的包一律不选(资产选择加
 
   test("studio 侧两个通道都接上了:GitHub 走 pickReleaseAsset,码云的候选先过 isOtherPlatformAsset(源码断言,wb-studio.mjs 不能 import)", () => {
     const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-    const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    // 拆分 #23:更新逻辑搬到了 src/studio/update.mjs
+    const src = readFileSync(join(ROOT, "src", "studio", "update.mjs"), "utf8")
     const resolve = src.slice(src.indexOf("async function resolveReleaseSources"), src.indexOf("async function manifestTrust"))
     expect(resolve.length, "resolveReleaseSources 不见了").toBeGreaterThan(0)
     expect(resolve).toContain("const asset = pickReleaseAsset(j.assets || [])")
@@ -362,7 +377,8 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
 
   test("studio 侧接上了(源码断言,wb-studio.mjs 不能 import):认卷、找分卷清单、按整包核清单、对不上就不用这个通道、拼接", () => {
     const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-    const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    // 拆分 #23:更新逻辑搬到了 src/studio/update.mjs
+    const src = readFileSync(join(ROOT, "src", "studio", "update.mjs"), "utf8")
     const between = (a: string, b: string) => src.slice(src.indexOf(a), src.indexOf(b))
     const resolve = between("async function resolveReleaseSources", "async function manifestTrust")
     expect(resolve.length).toBeGreaterThan(0)
@@ -373,14 +389,32 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
     expect(resolve).toContain("whole: wholeOfVolumes(list, SETUP_EXE_NAME)")
     expect(resolve).toContain("a.name === UPDATE_TRUST.volumeManifestAsset")
     expect(resolve).not.toMatch(/\.part\(\\d\+\)\/\)\[1\]/)
-    const trust = between("async function manifestTrust", "async function checkUpdate")
+    // v1.2.94:程序更新包(瘦身包)按精确名单独成 slim 轨道,清单对码云也认分卷清单名(带分卷的发行版上没有标准名清单)
+    expect(resolve).toContain("UPDATE_TRUST.slimAsset || SLIM_UPDATE_NAME")
+    expect(resolve).toContain('track: "slim"')
+    expect(resolve).toContain("whole: { name: a.name, size: Number(a.size) || 0 }")
+    expect(resolve).toContain("const slimMan = all.find((a) => a.name === UPDATE_TRUST.manifestAsset)")
+    expect(resolve).toContain("all.find((a) => a.name === UPDATE_TRUST.volumeManifestAsset)")
+    expect(resolve).toContain('track: "full"')
+    const trust = between("async function manifestTrust", "function localExtrasProbe()")
     expect(trust).toContain("const whole = s.whole || (s.assets || [])[0] || {}")
     expect(trust).toContain('if (manifestMismatch(s, r) === "drop") s.unusable = r.reason')
+    // 两条轨道分别汇总(不能把 slim/full 混在同一组里取首个 ok)
+    expect(trust).toContain('const track = s.track === "slim" ? "slim" : "full"')
+    expect(trust).toContain("tracks[track]")
+    expect(trust).toContain("extras: r.manifest.extras")
     const check = between("async function checkUpdate", "function updateTotalBytes")
-    expect(check).toContain("const usable = list.filter((s) => !s.unusable)")
+    expect(check).toContain("const usable = chosenSources")
     expect(check).toContain("const plan = planUpdateTarget(usable, trust)")
     expect(check).toContain("updateState.sources = usable")
+    expect(check).toContain("slimInstallBlockers({ extras: slimTrust.extras }, localExtrasProbe())")
+    expect(check).toContain("fullTrust.fatal")
+    expect(check).toContain("slimTrust.fatal")
+    expect(check).toContain("updateTracks = {")
     expect(check).not.toContain("只在 GitHub 发布")
+    // slim 候选带 track/whole 形状(体积对不上时 manifestMismatch 才能按轨道 drop)
+    expect(resolve).toContain("const slimSource = (source, version, notes, a, manifestUrl, inlineManifest) => ({")
+    expect(check).toContain("s.track === \"slim\" && !s.unusable")
     const download = between("async function downloadFrom", "async function resumePendingUpdate")
     expect(download).toContain("await concatFiles(parts, exe)")
     expect(download).toContain("declared += await downloadOne(a.url, p, false)")
@@ -394,8 +428,17 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
     expect(one).toContain("waitDrain()")
     expect(one).toContain("out.end((err)")
     // 安装链没起来时要接住那个 error 事件(不接的话工坊带着未捕获异常退出;分卷演练里撞到过)
-    const apply = between("function scheduleApply(filePath, kind)", "async function runUpdate()")
+    const apply = between("function scheduleApply(filePath, kind", "async function runUpdate()")
     expect(apply).toContain('child.on("error", (e) => console.warn("[wb-studio] 安装链没有启动:"')
+    // v1.2.94:瘦身包失败回退完整安装包 —— 只换用已验签清单的 full 顶层字段,并重置 trustSize/total/received
+    const run = between("async function runUpdate()", "// 断点续装的武装")
+    expect(run).toContain('updateTracks.chosen === "slim"')
+    expect(run).toContain("const fullTracks = await manifestTrust(fullCands, target)")
+    expect(run).toContain("const fullTrust = fullTracks.full")
+    expect(run).toContain("updateState.trustSha = String(fullTrust.sha")
+    expect(run).toContain("updateState.trustSize = Number(fullTrust.size")
+    expect(run).toContain("updateState.received = 0")
+    expect(run).toContain('updateState.kind = "exe"')
     expect(src).not.toContain("mergeParts")
   })
 })

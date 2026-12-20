@@ -34,7 +34,8 @@ const APP_VER = String((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf
 
 /** 从源码里抠出 SETUP_PAGE 模板求值后的 HTML(做法同 wb-studio-surface.test.ts:唯一插值 PROVIDER_PRESETS 用空数组打桩)。 */
 function setupPageHtml(): string {
-  const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+  // 拆分 #23:SETUP_PAGE 搬到了 src/studio/pages/setup-page.mjs
+  const src = readFileSync(join(ROOT, "src", "studio", "pages", "setup-page.mjs"), "utf8")
   const marker = "const SETUP_PAGE = `"
   const start = src.indexOf(marker)
   if (start < 0) throw new Error("SETUP_PAGE 模板没找到")

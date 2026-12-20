@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { createPrivateKey, sign } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { verifyUpdateManifest, planUpdateTarget, expectedSha256, cmpVersion, UPDATE_TRUST, manifestMismatch, wholeOfVolumes } from "../wb-agent-lib.mjs"
+import { verifyUpdateManifest, planUpdateTarget, expectedSha256, cmpVersion, UPDATE_TRUST, manifestMismatch, wholeOfVolumes,
+  slimInstallBlockers, SLIM_UPDATE_NAME, ENGINE_MIN_BYTES, pickReleaseAsset } from "../wb-agent-lib.mjs"
 
 // 对应 GitHub issue #12:哈希与包同渠道 → 渠道被劫持就能一起换;
 // 信任根改成内置公钥验签的清单,并要求多渠道互相印证。
@@ -157,6 +159,132 @@ describe("码云分卷(v1.2.90 起):清单核的是拼出来的整包;卷对不�
     expect(UPDATE_TRUST.volumeManifestAsset).not.toBe(UPDATE_TRUST.manifestAsset)
     const tls = readFileSync(new URL("../workbench/release_tls.py", import.meta.url), "utf8")
     expect(tls).toContain('VOLUMES_MANIFEST_NAME = "' + UPDATE_TRUST.volumeManifestAsset + '"')
+  })
+})
+
+// v1.2.94:程序更新包(瘦身包)N.E.K.O.Workbench-Update.zip —— 清单里可选 slim 项、轨道回退与运行环境阻塞
+const SLIM = SLIM_UPDATE_NAME
+const SLIM_SHA = "ab".repeat(32)
+const EXTRAS = { forgeTree: "12".repeat(32), gitSha256: "34".repeat(32), engineSha256: "56".repeat(32) }
+const TEST_PRIV = createPrivateKey(readFileSync(new URL("./fixtures/test-sign-ed25519", import.meta.url), "utf8"))
+function signDoc(payload: Record<string, unknown>): { v: number; alg: string; payload: string; sig: string } {
+  const buf = Buffer.from(JSON.stringify(payload), "utf8")
+  return { v: 1, alg: "ed25519", payload: buf.toString("base64"), sig: sign(null, buf, TEST_PRIV).toString("base64") }
+}
+const slimPayload = (o: Record<string, unknown> = {}) => {
+  const top = JSON.parse(Buffer.from(GOOD.payload, "base64").toString("utf8"))
+  return {
+    ...top,
+    slim: { asset: SLIM, size: 41000000, sha256: SLIM_SHA.toUpperCase(), extras: EXTRAS },
+    ...o,
+  }
+}
+const slimExpect = { version: GOOD_VERSION, asset: SLIM, size: 41000000 }
+
+describe("程序更新包(slim)清单轨道(v1.2.94)", () => {
+  test("常量只有一处字面量,四处引用同一个名字;名字不命中老客户端挑绿色包/平台的正则", () => {
+    expect(SLIM).toBe("N.E.K.O.Workbench-Update.zip")
+    expect(UPDATE_TRUST.slimAsset).toBe(SLIM)
+    expect(SLIM).not.toMatch(/payload|setup|workshop/i)
+    expect(SLIM).not.toMatch(/linux|darwin|macos|arm64|aarch64/i)
+    const tls = readFileSync(new URL("../workbench/release_tls.py", import.meta.url), "utf8")
+    expect(tls).toContain('SLIM_UPDATE_NAME = "' + SLIM + '"')
+    const signer = readFileSync(new URL("../workbench/update_sign.cjs", import.meta.url), "utf8")
+    expect(signer).toContain('const SLIM_NAME = "' + SLIM + '"')
+    const pub = readFileSync(new URL("../workbench/publish_release.py", import.meta.url), "utf8")
+    const chk = readFileSync(new URL("../workbench/check_release_state.py", import.meta.url), "utf8")
+    expect(pub).toContain("SLIM_UPDATE_NAME")
+    expect(chk).toContain("SLIM_UPDATE_NAME")
+    // 老挑法(已发布客户端原样)看到 slim 资产也仍选 Setup.exe
+    const assets = [{ name: SLIM }, { name: GOOD_ASSET }]
+    expect(pickReleaseAsset(assets)?.name).toBe(GOOD_ASSET)
+    expect(pickReleaseAsset([{ name: SLIM }])).toBeUndefined()
+  })
+  test("请求 slim 时验签通过并把 slim.size/sha256 提升为返回 manifest 的顶层字段;顶层 full 仍照常可用", () => {
+    const doc = signDoc(slimPayload())
+    const r = verifyUpdateManifest(doc, slimExpect, TEST_PUB)
+    expect(r.ok, r.reason).toBe(true)
+    expect(r.fatal).toBe(false)
+    expect(r.manifest.sha256).toBe(SLIM_SHA)
+    expect(r.manifest.size).toBe(41000000)
+    expect(r.manifest.track).toBe("slim")
+    expect(r.manifest.extras).toEqual(EXTRAS)
+    // extras 大写也接受并归一成小写(安装器写进 .neko-bundled 的是小写)
+    const up = verifyUpdateManifest(signDoc(slimPayload({ slim: { asset: SLIM, size: 41000000, sha256: SLIM_SHA, extras: {
+      forgeTree: EXTRAS.forgeTree.toUpperCase(), gitSha256: EXTRAS.gitSha256.toUpperCase(), engineSha256: EXTRAS.engineSha256.toUpperCase() } } })), slimExpect, TEST_PUB)
+    expect(up.ok, up.reason).toBe(true)
+    expect(up.manifest.extras).toEqual(EXTRAS)
+    // 同一张清单核顶层 Setup.exe 仍是完整包的那一份
+    const full = verifyUpdateManifest(doc, okExpect, TEST_PUB)
+    expect(full.ok).toBe(true)
+    expect(full.manifest.sha256).toBe(GOOD_SHA)
+    expect(full.manifest.size).toBe(GOOD_SIZE)
+  })
+  test("清单没有 slim 声明 / slim 资产名对不上:只是这条 slim 轨道不可用(fatal=false, code=slim-unavailable)→ 回退 full", () => {
+    const noSlim = verifyUpdateManifest(GOOD, slimExpect, TEST_PUB)
+    expect(noSlim.ok).toBe(false)
+    expect(noSlim.fatal).toBe(false)
+    expect(noSlim.code).toBe("slim-unavailable")
+    expect(manifestMismatch({ track: "slim", whole: { name: SLIM, size: 41000000 } }, noSlim)).toBe("drop")
+    const wrongName = signDoc(slimPayload({ slim: { asset: "N.E.K.O.PluginWorkshop-Setup.zip", size: 41000000, sha256: SLIM_SHA, extras: EXTRAS } }))
+    const r = verifyUpdateManifest(wrongName, slimExpect, TEST_PUB)
+    expect(r.ok).toBe(false)
+    expect(r.fatal).toBe(false)
+    expect(r.code).toBe("slim-unavailable")
+    expect(manifestMismatch({ track: "slim", whole: { name: SLIM, size: 41000000 } }, r)).toBe("drop")
+    // 顶层 full 轨道仍然验得过(那张签名清单本身是合法的)
+    expect(verifyUpdateManifest(GOOD, okExpect, TEST_PUB).ok).toBe(true)
+  })
+  test("slim 体积与渠道声明不符:code=size,fatal —— 对 slim 轨道(drop)只弃用这条轨道,不把整个更新拒掉", () => {
+    const r = verifyUpdateManifest(signDoc(slimPayload()), { ...slimExpect, size: 999 }, TEST_PUB)
+    expect(r.ok).toBe(false)
+    expect(r.fatal).toBe(true)
+    expect(r.code).toBe("size")
+    expect(manifestMismatch({ track: "slim", whole: { name: SLIM, size: 999 } }, r)).toBe("drop")
+    // 同样的 code=size 对没有 whole 的普通单文件源仍硬拒
+    expect(manifestMismatch({ source: "gitee", assets: [{ name: GOOD_ASSET, size: 999 }] }, r)).toBe("fatal")
+  })
+  test("slim 签名坏/版本不符/结构坏(缺 extras、哈希不合法、体积不合法)仍是 fatal,不能靠回退绕过", () => {
+    const doc = signDoc(slimPayload())
+    const tampered = { ...doc, sig: Buffer.alloc(64, 7).toString("base64") }
+    const rt = verifyUpdateManifest(tampered, slimExpect, TEST_PUB)
+    expect(rt.fatal).toBe(true)
+    expect(manifestMismatch({ track: "slim", whole: { name: SLIM, size: 41000000 } }, rt)).toBe("fatal")
+    expect(verifyUpdateManifest(doc, { ...slimExpect, version: "v9.9.10" }, TEST_PUB).fatal).toBe(true)
+    for (const bad of [
+      { asset: SLIM, size: 41000000, sha256: SLIM_SHA, extras: { forgeTree: EXTRAS.forgeTree, gitSha256: EXTRAS.gitSha256 } },
+      { asset: SLIM, size: 41000000, sha256: "xyz", extras: EXTRAS },
+      { asset: SLIM, size: 0, sha256: SLIM_SHA, extras: EXTRAS },
+      { asset: SLIM, size: 41000000, sha256: SLIM_SHA, extras: { ...EXTRAS, engineSha256: "zz" } },
+    ]) {
+      const r = verifyUpdateManifest(signDoc(slimPayload({ slim: bad })), { ...slimExpect, size: bad.size || 1 }, TEST_PUB)
+      expect(r.ok).toBe(false)
+      expect(r.fatal).toBe(true)
+      expect(manifestMismatch({ track: "slim", whole: { name: SLIM, size: bad.size || 1 } }, r)).toBe("fatal")
+    }
+  })
+  test("expectedSha256:瘦身源只认资产自带的 digest/sha256,绝不回退发布正文里的 Setup.exe 哈希", () => {
+    const notes = "更新内容\n\n## 校验\n\n- SHA256:`" + GOOD_SHA.toUpperCase() + "`\n"
+    expect(expectedSha256({ source: "gitee", assets: [{ name: SLIM, url: "u", size: 41000000, digest: "" }], notes })).toBe("")
+    expect(expectedSha256({ source: "github", assets: [{ name: SLIM, url: "u", size: 41000000, digest: "sha256:" + SLIM_SHA }], notes })).toBe(SLIM_SHA)
+    // 普通源照旧回退正文
+    expect(expectedSha256({ source: "gitee", assets: [{ name: GOOD_ASSET, url: "u", size: 1 }], notes })).toBe(GOOD_SHA)
+  })
+  test("slimInstallBlockers:运行环境逐项核对(引擎门槛与 install.cmd 相同 104857600;标记 trim 后不分大小写比较)", () => {
+    expect(ENGINE_MIN_BYTES).toBe(104857600)
+    const slim = { extras: EXTRAS }
+    const good = { bun: true, py: true, engineBytes: ENGINE_MIN_BYTES, corpus: true,
+      gitMarker: EXTRAS.gitSha256.toUpperCase() + "\r\n", forgeMarker: EXTRAS.forgeTree + "\n" }
+    expect(slimInstallBlockers(slim, good)).toEqual([])
+    expect(slimInstallBlockers(slim, { ...good, engineBytes: ENGINE_MIN_BYTES - 1 }).join(";")).toContain("OpenCode 引擎")
+    expect(slimInstallBlockers(slim, { ...good, bun: false }).join(";")).toContain("运行时")
+    expect(slimInstallBlockers(slim, { ...good, py: false }).join(";")).toContain("运行时")
+    expect(slimInstallBlockers(slim, { ...good, corpus: false }).join(";")).toContain("市场语料")
+    expect(slimInstallBlockers(slim, { ...good, gitMarker: "00".repeat(32) }).join(";")).toContain("随包 git")
+    expect(slimInstallBlockers(slim, { ...good, gitMarker: "" }).join(";")).toContain("随包 git")
+    expect(slimInstallBlockers(slim, { ...good, forgeMarker: "00".repeat(32) }).join(";")).toContain("plugin-forge")
+    expect(slimInstallBlockers(slim, { ...good, forgeMarker: "" }).join(";")).toContain("plugin-forge")
+    expect(slimInstallBlockers({}, good).join(";")).toContain("slim.extras")
   })
 })
 

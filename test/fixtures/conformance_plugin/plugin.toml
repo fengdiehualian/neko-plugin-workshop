@@ -1,0 +1,16 @@
+[plugin]
+id = "conformance_plugin"
+name = "一致性检查样例插件"
+version = "0.1.0"
+type = "plugin"
+description = "plugin_conformance 门禁用的最小合规样例插件:提供一个 ping 入口并返回 pong。"
+short_description = "一致性检查最小样例"
+keywords = ["conformance", "ping", "样例"]
+entry = "plugin.plugins.conformance_plugin:ConformancePlugin"
+
+[plugin.author]
+name = "conformance"
+
+[plugin.sdk]
+recommended = ">=0.1.0,<0.2.0"
+supported = ">=0.1.0,<0.3.0"

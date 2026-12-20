@@ -684,13 +684,17 @@ describe("Linux 版:❓ 帮助卡片里只在一个平台上成立的话跟着�
 
 describe("源码断言:每处改动在 Windows 上走的还是原来的分支", () => {
   const src = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
-  const between = (from: string, to: string) => {
-    const i = src.indexOf(from)
+  // 拆分 #23:两个页面模板在 src/studio/pages/,内置更新在 src/studio/update.mjs;服务端其余部分仍在 wb-studio.mjs
+  const pageSrc = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
+  const updateSrc = readFileSync(join(ROOT, "src", "studio", "update.mjs"), "utf8")
+  const betweenIn = (text: string, from: string, to: string) => {
+    const i = text.indexOf(from)
     expect(i, "找不到:" + from).toBeGreaterThanOrEqual(0)
-    const j = src.indexOf(to, i + from.length)
+    const j = text.indexOf(to, i + from.length)
     expect(j, "找不到:" + to).toBeGreaterThan(i)
-    return src.slice(i, j)
+    return text.slice(i, j)
   }
+  const between = (from: string, to: string) => betweenIn(src, from, to)
 
   test("规格 1:随包 node 的文件名按平台取,Windows 仍是 node.exe", () => {
     expect(src).toContain('const ZCODE_NODE = join(ZCODE_DIR, process.platform === "win32" ? "node.exe" : "node")')
@@ -930,16 +934,16 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
   })
 
   test("启动提示:未找到 N.E.K.O 时先指到设置页(新装的机器上没有 wb-studio.config.json);语料提示一眼看得出可以忽略", () => {
-    // 提示让人到「设置 → 🧩 底座」里填:先钉住这个页签和那个输入框真的在
-    expect(src).toContain('<button type="button" class="sptab" data-tab="base">🧩 底座</button>')
-    const baseTab = between('<div class="sp-body" id="tab-base"', '<div class="sp-body" id="tab-run"')
+    // 提示让人到「设置 → 🧩 底座」里填:先钉住这个页签和那个输入框真的在(页面模板拆分 #23 起在 main-page.mjs)
+    expect(pageSrc).toContain('<button type="button" class="sptab" data-tab="base">🧩 底座</button>')
+    const baseTab = betweenIn(pageSrc, '<div class="sp-body" id="tab-base"', '<div class="sp-body" id="tab-run"')
     expect(baseTab).toContain("N.E.K.O 安装路径")
     expect(baseTab).toContain('<input id="nekoRepo"')
     // 日志里那句:先指到设置页;用 Setup.exe 安装的工坊在固定的位置,不再叫人挪文件夹,也不指默认不存在的配置文件
     expect(src).toContain("请到 设置 → 🧩 底座 里填 N.E.K.O 安装路径(用 Setup.exe 安装的工坊不用挪动文件夹)")
-    expect(src).not.toContain("或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
+    expect(src + "\n" + pageSrc).not.toContain("或在 wb-studio.config.json 的 nekoRepo 填 N.E.K.O 安装路径")
     // 页面上那条同义的横幅说的也是「到设置里填」,和这句口径一致
-    expect(src).toContain("到 设置 → 🧩 底座 里填 N.E.K.O 的安装路径")
+    expect(pageSrc).toContain("到 设置 → 🧩 底座 里填 N.E.K.O 的安装路径")
     // 语料提示:开头就写明可以忽略;v1.2.89 起安装包自带语料,先指「重新运行安装器即可补上」;给开发者留 fetch_corpus.cjs 这条线索
     const notice = between("function corpusNotice()", "function currentProvider()")
     expect(notice).toContain("[提示,可忽略] 没找到市场语料 market-corpus,不影响使用")
@@ -974,35 +978,36 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     const fc = readFileSync(join(ROOT, "workbench/fetch_corpus.cjs"), "utf8")
     expect(fc).toContain('if (r.error && r.error.code === "ENOENT") {')
     expect(fc).toContain('if (alt) r = spawnGit(alt)')
-    // 说明与面板:没装 Git 的机器上先指「用 v1.2.89 起的安装包重装」,不再只叫人去装 Git
-    expect(src).toContain("先装 Git(安装时勾选把它加到 PATH);用 v1.2.89 起的安装包重装一次也行,它自带便携版 git")
-    expect(src).toContain("v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git")
+    // 说明与面板:没装 Git 的机器上先指「用 v1.2.89 起的安装包重装」,不再只叫人去装 Git(页面模板拆分 #23 起在 main-page.mjs)
+    expect(pageSrc).toContain("先装 Git(安装时勾选把它加到 PATH);用 v1.2.89 起的安装包重装一次也行,它自带便携版 git")
+    expect(pageSrc).toContain("v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git")
   })
 
   test("规格 6:拒装在 runUpdate 进门处、resumePendingUpdate 进门就返回、scheduleApply 再兜一道;检查更新不按平台分流", () => {
-    const run = between("async function runUpdate()", "// ---------- 内置更新(检查/下载/安装) ----------")
+    // 拆分 #23:更新逻辑全在 src/studio/update.mjs(函数搬进 createUpdater 工厂后缩进两格,文本切片仍按子串定位)
+    const run = betweenIn(updateSrc, "async function runUpdate()", "\n  // 断点续装的武装")
     const refuse = run.indexOf("MANUAL_UPDATE_HINT")
     expect(refuse).toBeGreaterThan(0)
     // 必须排在一切动作之前:置 updateRunning、检查更新、下载都不许发生
     expect(refuse).toBeLessThan(run.indexOf("updateRunning = true"))
     expect(refuse).toBeLessThan(run.indexOf("checkUpdate()"))
     expect(refuse).toBeLessThan(run.indexOf("downloadFrom("))
-    const resume = between("async function resumePendingUpdate()", "function scheduleApply(")
+    const resume = betweenIn(updateSrc, "async function resumePendingUpdate()", "function scheduleApply(")
     const gate = resume.indexOf('if (process.platform !== "win32") return')
     expect(gate).toBeGreaterThan(0)
     // 进门就返回:排在读 pending.json 之前
     expect(gate).toBeLessThan(resume.indexOf('join(UPDATE_DIR, "pending.json")'))
-    const apply = between("function scheduleApply(", "async function runUpdate()")
+    const apply = betweenIn(updateSrc, "function scheduleApply(", "async function runUpdate()")
     expect(apply.indexOf('process.platform !== "win32"')).toBeLessThan(apply.indexOf('"pending.json"'))
     // pending.json 只在 scheduleApply 里写
-    expect(src.match(/join\(UPDATE_DIR, "pending\.json"\)/g)?.length).toBe(2)
-    expect(between("async function checkUpdate()", "function updateTotalBytes()")).not.toContain("process.platform")
-    expect(src).toContain("`当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。`")
+    expect(updateSrc.match(/join\(UPDATE_DIR, "pending\.json"\)/g)?.length).toBe(2)
+    expect(betweenIn(updateSrc, "async function checkUpdate()", "function updateTotalBytes()")).not.toContain("process.platform")
+    expect(updateSrc).toContain("`当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。`")
     // 措辞不点名平台(这句话在所有非 Windows 平台上都会出现);哪一句指点该下哪个文件,只对 Linux 说
-    expect(src).not.toContain("Linux 版暂时不能自动更新")
-    expect(src).toContain('process.platform === "linux" ? `要下的是文件名里带 linux 的那个压缩包(.tar.gz),不是 Setup.exe` : ``')
-    expect(src).toContain("https://github.com/${GH_REPO}/releases")
-    expect(src).toContain("https://gitee.com/${GITEE_REPO}/releases")
+    expect(updateSrc).not.toContain("Linux 版暂时不能自动更新")
+    expect(updateSrc).toContain('process.platform === "linux" ? `要下的是文件名里带 linux 的那个压缩包(.tar.gz),不是 Setup.exe` : ``')
+    expect(updateSrc).toContain("https://github.com/${GH_REPO}/releases")
+    expect(updateSrc).toContain("https://gitee.com/${GITEE_REPO}/releases")
   })
 
   test("规格 8:导出 Markdown 的产物名同时按 / 和 \\\\ 拆;端口被占的提示按平台点名启动脚本", () => {
@@ -1011,7 +1016,8 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
   })
 
   test("规格 9:帮助卡片里两句只在 Windows 上成立的话由服务端按平台取值;两个平台各是现在的那句", () => {
-    const help = between("const HELP_DOC=[", "const helpModal=")
+    // 拆分 #23:HELP_DOC 在主页模板里,随模板搬到了 src/studio/pages/main-page.mjs
+    const help = betweenIn(pageSrc, "const HELP_DOC=[", "const helpModal=")
     // 「试运行沙箱」里关于 venv 的那半句:Windows 说以面板的探测为准(v1.2.87 起新安装的工坊自带的 Python 能建 venv,更早安装、后来只升级的不一定能;
     // 面板是在「装依赖」那一行的位置写原因、不给命令,不是在「环境检查」那一行 —— 零基础用户审读意见之后改准了);
     // 别的平台说首装包自带的 Python 带 venv。两边都不说死

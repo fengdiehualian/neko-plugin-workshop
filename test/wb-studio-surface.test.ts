@@ -26,6 +26,9 @@ import { fileURLToPath } from "node:url"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const SRC_PATH = join(ROOT, "wb-studio.mjs")
+// 拆分 #23:两个页面模板搬到了 src/studio/pages/;路由仍全在 wb-studio.mjs
+const SETUP_PAGE_PATH = join(ROOT, "src", "studio", "pages", "setup-page.mjs")
+const MAIN_PAGE_PATH = join(ROOT, "src", "studio", "pages", "main-page.mjs")
 const STUDIO_DIR = join(ROOT, "src", "studio")
 const SNAP_PATH = join(ROOT, "test", "fixtures", "wb-studio-surface.json")
 
@@ -200,8 +203,8 @@ describe("wb-studio 对外面快照", () => {
     // 做法:从源码里抠出模板字面量本体,按服务时的同一方式求值(唯一插值 PROVIDER_PRESETS
     // 用空数组打桩),再把每个 <script> 的内容交给 new Function 做完整语法解析
     // (不执行,只 parse;与 bun build 对 served 脚本的解析等价,零子进程开销)。
-    const src = readFileSync(SRC_PATH, "utf8")
     for (const name of ["SETUP_PAGE", "PAGE"]) {
+      const src = readFileSync(name === "SETUP_PAGE" ? SETUP_PAGE_PATH : MAIN_PAGE_PATH, "utf8")
       const marker = "const " + name + " = `"
       const start = src.indexOf(marker)
       expect(start, name + " 模板没找到").toBeGreaterThan(0)
@@ -224,7 +227,7 @@ describe("wb-studio 对外面快照", () => {
     // 搜索是纯前端行为(过滤同一份 GET /api/sessions 全量缓存,无新路由,不进快照),
     // 端到端在 tools/check-page.mjs 的「会话搜索框」段;这里钉结构,防止拆 HTML 时静默丢件:
     // 元素存在、位置在「新对话」按钮上方、脚本侧真的引用并绑定了输入/Esc 事件。
-    const src = readFileSync(SRC_PATH, "utf8")
+    const src = readFileSync(MAIN_PAGE_PATH, "utf8")
     const marker = "const PAGE = `"
     const start = src.indexOf(marker)
     expect(start, "PAGE 模板没找到").toBeGreaterThan(0)
@@ -245,7 +248,7 @@ describe("wb-studio 对外面快照", () => {
     // v1.2.75 动效改版(绿→青→蓝渐变填充+胶囊轨道+白thumb蓝环)的回归网:
     // 端到端在 tools/check-page.mjs 的「思考强度滑杆」段;这里钉 CSS/JS 骨架,防止拆样式时静默丢件
     // (旧版调色环 #ff5f9e 曾一度只靠人眼看着不回归)。锁的东西全部取自 spec 观察结论。
-    const src = readFileSync(SRC_PATH, "utf8")
+    const src = readFileSync(MAIN_PAGE_PATH, "utf8")
     const marker = "const PAGE = `"
     const start = src.indexOf(marker)
     expect(start, "PAGE 模板没找到").toBeGreaterThan(0)

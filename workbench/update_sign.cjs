@@ -9,9 +9,15 @@
 // 用法:
 //   node workbench/update_sign.cjs keygen [--force]      # 首次:生成密钥对(私钥只留发布机;--force 换新钥匙)
 //   node workbench/update_sign.cjs sign --exe <路径> --version v1.2.64 --out build/N.E.K.O.PluginWorkshop-Manifest.json
+//        [--update-zip build/N.E.K.O.Workbench-Update.zip --forge-tree <64hex> --git-sha256 <64hex> --engine-sha256 <64hex>
+//         --commit <40hex> --exe <N.E.K.O.PluginWorkshop-Setup.exe>]
 //   node workbench/update_sign.cjs verify --manifest <路径> [--pub <公钥文件>]
 //   node workbench/update_sign.cjs pubkey                 # 打印要嵌进 wb-agent-lib.mjs 的公钥
 // sign 的 --exe 文件名必须是 N.E.K.O.PluginWorkshop-Setup.exe(清单里的资产名、上传名、客户端认的都是它),不是就拒签。
+// v1.2.94 起 sign 还可选地同时签「程序更新包」(N.E.K.O.Workbench-Update.zip):--update-zip 必须精确叫这个名字、
+// 以 PK 开头、体积小于 Setup.exe,包内 BUILD_INFO.json 的版本/标签/提交必须与 --version/--commit 对得上;
+// 三项运行环境登记必须是 64 位十六进制(统一按小写签进清单,与安装器写进标记文件的值同形)。不传 --update-zip 时
+// canonical() 输出的字节与以前完全一致,老客户端忽略多出的 slim 键。
 //
 // 验签用哪把公钥(issue #27):默认用**客户端内置**的那把 —— wb-agent-lib.mjs 里 UPDATE_TRUST.pubkey,
 // 每次从那一行现读,不在这里抄第二份(抄的那份换钥匙时就会忘)。发布机本地的 .pub 只在显式给 --pub 时才用。
@@ -32,6 +38,10 @@ const PRIV = path.join(KEY_DIR, "update-sign-ed25519")
 const PUB = path.join(KEY_DIR, "update-sign-ed25519.pub")
 const NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 const MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
+// 程序更新包(瘦身包,v1.2.94 起):与 release_tls.SLIM_UPDATE_NAME / wb-agent-lib.mjs UPDATE_TRUST.slimAsset 同一个名字
+const SLIM_NAME = "N.E.K.O.Workbench-Update.zip"
+const HEX64 = /^[0-9a-f]{64}$/i
+const HEX40 = /^[0-9a-f]{40}$/i
 // 客户端内置公钥的出处:wb-agent-lib.mjs 里的 export const UPDATE_TRUST = { … pubkey: "<base64>" … }
 const TRUST_LIB = path.join(__dirname, "..", "wb-agent-lib.mjs")
 
@@ -126,7 +136,7 @@ function checkDoc(doc, pubFile) {
 // 规范载荷:字段顺序固定,签的是这段**原始字节**,客户端解 base64 后原样验签,
 // 不做二次序列化(序列化风格不同就会验不过——这类坑没必要踩)
 function canonical(manifest) {
-  return Buffer.from(JSON.stringify({
+  const obj = {
     v: 1,
     version: manifest.version,
     asset: manifest.asset,
@@ -136,7 +146,69 @@ function canonical(manifest) {
     // 构建来源提交(签名覆盖,可信):release 的 tag 指向哪个提交不由我们控制,
     // 而「这个二进制是哪份源码构建的」必须有记录(实测就出现过 tag 与构建提交不一致的情况)
     sourceCommit: manifest.sourceCommit || "",
-  }), "utf8")
+  }
+  // v1.2.94:程序更新包(瘦身包)的可选声明。只在这里按固定顺序追加;没有 slim 时上面的对象与以前逐字节相同。
+  if (manifest.slim) {
+    const s = manifest.slim
+    const ex = s.extras || {}
+    obj.slim = {
+      asset: s.asset,
+      size: s.size,
+      sha256: s.sha256,
+      extras: { forgeTree: ex.forgeTree, gitSha256: ex.gitSha256, engineSha256: ex.engineSha256 },
+    }
+  }
+  return Buffer.from(JSON.stringify(obj), "utf8")
+}
+// 从 zip 字节里读一个条目(只给 BUILD_INFO.json 用;支持 stored / deflate,解析中央目录,不引第三方依赖)
+function readZipEntry(buf, want) {
+  const { inflateRawSync } = require("zlib")
+  // End of Central Directory:从末尾往前找签名 0x06054b50
+  let eocd = -1
+  const min = Math.max(0, buf.length - 65557)
+  for (let i = buf.length - 22; i >= min; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+  }
+  if (eocd < 0) throw new Error("不是有效的 zip(EOCD 找不到)")
+  const count = buf.readUInt16LE(eocd + 10)
+  let off = buf.readUInt32LE(eocd + 16)
+  for (let n = 0; n < count; n++) {
+    if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) throw new Error("zip 中央目录损坏")
+    const method = buf.readUInt16LE(off + 10)
+    const csize = buf.readUInt32LE(off + 20)
+    const usize = buf.readUInt32LE(off + 24)
+    const nlen = buf.readUInt16LE(off + 28)
+    const xlen = buf.readUInt16LE(off + 30)
+    const clen = buf.readUInt16LE(off + 32)
+    const lho = buf.readUInt32LE(off + 42)
+    const name = buf.toString("utf8", off + 46, off + 46 + nlen)
+    off += 46 + nlen + xlen + clen
+    if (name !== want) continue
+    if (lho + 30 > buf.length || buf.readUInt32LE(lho) !== 0x04034b50) throw new Error("zip 本地文件头损坏")
+    const lnlen = buf.readUInt16LE(lho + 26)
+    const lxlen = buf.readUInt16LE(lho + 28)
+    const start = lho + 30 + lnlen + lxlen
+    const comp = buf.subarray(start, start + csize)
+    if (method === 0) return Buffer.from(comp)
+    if (method === 8) return inflateRawSync(comp)
+    throw new Error("zip 条目的压缩方式不支持:" + method)
+  }
+  return null
+}
+function normVer(v) { return String(v || "").replace(/^v/i, "") }
+// 校验 slim 声明的形状(与客户端 verifyUpdateManifest 的 slim 分支同一口径);返回问题列表
+function slimProblems(slim) {
+  const bad = []
+  if (!slim || typeof slim !== "object" || Array.isArray(slim)) return ["slim 不是一个对象"]
+  if (typeof slim.asset !== "string" || !slim.asset) bad.push("slim.asset 缺失")
+  if (!Number.isInteger(slim.size) || slim.size <= 0) bad.push("slim.size 不合法")
+  if (!HEX64.test(String(slim.sha256 || ""))) bad.push("slim.sha256 不是 64 位十六进制")
+  const ex = slim.extras
+  if (!ex || typeof ex !== "object" || Array.isArray(ex)) bad.push("slim.extras 缺失")
+  else for (const k of ["forgeTree", "gitSha256", "engineSha256"]) {
+    if (!HEX64.test(String(ex[k] || ""))) bad.push("slim.extras." + k + " 不是 64 位十六进制")
+  }
+  return bad
 }
 // 取当前 HEAD(或 --commit 指定的 ref)的完整提交号
 function resolveCommit(given) {
@@ -165,8 +237,62 @@ function sign(opts) {
       "  请先把安装包出成这个名字(make-setup-iexpress.py --out build\\" + NAME + ")再签")
     return 2
   }
+  const updateZip = String(arg("update-zip", "")).trim()
+  const commitArg = String(arg("commit", "")).trim()
+  // v1.2.94:程序更新包(瘦身包)同样只认精确名;名字不对发出去会被老客户端误选/被新客户端忽略
+  if (updateZip && path.basename(updateZip) !== SLIM_NAME) {
+    console.error("程序更新包文件名不对:" + path.basename(updateZip) + "\n" +
+      "  客户端只认精确名 " + SLIM_NAME + ";请用 build_payload.py --update-out build\\" + SLIM_NAME + " 出包")
+    return 2
+  }
   if (!fs.existsSync(exe)) { console.error("安装包不存在:" + exe); return 2 }
   const blob = fs.readFileSync(exe)
+  let slim = null
+  if (updateZip) {
+    if (!fs.existsSync(updateZip)) { console.error("程序更新包不存在:" + updateZip); return 2 }
+    const ublob = fs.readFileSync(updateZip)
+    if (ublob.length < 2 || ublob[0] !== 0x50 || ublob[1] !== 0x4b) {
+      console.error("程序更新包不是 zip(缺 PK 头):" + updateZip); return 2
+    }
+    if (!(ublob.length < blob.length)) {
+      console.error("程序更新包(" + ublob.length + " 字节)应小于安装包(" + blob.length + " 字节)——它只含程序本体"); return 2
+    }
+    const forge = String(arg("forge-tree", "")).trim().toLowerCase()
+    const gitSha = String(arg("git-sha256", "")).trim().toLowerCase()
+    const engine = String(arg("engine-sha256", "")).trim().toLowerCase()
+    if (!HEX64.test(forge) || !HEX64.test(gitSha) || !HEX64.test(engine)) {
+      console.error("--update-zip 需要三项运行环境登记:--forge-tree / --git-sha256 / --engine-sha256(各 64 位十六进制)\n" +
+        "  它们是客户端判断「本机运行时/引擎/语料/便携 git 是否对得上、能不能走瘦身包」的依据,缺一不签")
+      return 2
+    }
+    if (!HEX40.test(commitArg)) {
+      console.error("--update-zip 需要 --commit <40 位提交号>:要把瘦身包 BUILD_INFO 的出处与清单的 sourceCommit 钉在同一个提交上")
+      return 2
+    }
+    let info
+    try {
+      const raw = readZipEntry(ublob, "BUILD_INFO.json")
+      if (!raw) throw new Error("包里没有 BUILD_INFO.json")
+      info = JSON.parse(raw.toString("utf8"))
+    } catch (e) {
+      console.error("读不到程序更新包里的 BUILD_INFO.json:" + msg(e)); return 2
+    }
+    if (normVer(info.version) !== normVer(version) || String(info.ref || "") !== String(version)) {
+      console.error("程序更新包 BUILD_INFO 与 --version 对不上:包内 version=" + info.version + " ref=" + info.ref + ",要签的是 " + version)
+      return 2
+    }
+    if (String(info.commit || "") !== commitArg) {
+      console.error("程序更新包 BUILD_INFO.commit(" + String(info.commit || "").slice(0, 12) + ")与 --commit(" + commitArg.slice(0, 12) + ")不一致")
+      return 2
+    }
+    slim = {
+      asset: SLIM_NAME,
+      size: ublob.length,
+      sha256: crypto.createHash("sha256").update(ublob).digest("hex").toUpperCase(),
+      // 安装器写进 _tools\git\.neko-bundled / market-corpus\plugin-forge\.neko-bundled 的是小写哈希,这里统一小写
+      extras: { forgeTree: forge, gitSha256: gitSha, engineSha256: engine },
+    }
+  }
   const manifest = {
     v: 1,
     version,
@@ -174,8 +300,9 @@ function sign(opts) {
     size: blob.length,
     sha256: crypto.createHash("sha256").update(blob).digest("hex").toUpperCase(),
     publishedAt: new Date().toISOString(),
-    sourceCommit: resolveCommit(arg("commit", "")),
+    sourceCommit: resolveCommit(commitArg),
   }
+  if (slim) manifest.slim = slim
   const payload = canonical(manifest)
   const sig = crypto.sign(null, payload, privKey())
   const doc = { v: 1, alg: "ed25519", payload: payload.toString("base64"), sig: sig.toString("base64") }
@@ -195,6 +322,10 @@ function sign(opts) {
   fs.writeFileSync(out, JSON.stringify(doc, null, 2), "utf8")
   console.log("清单已签名:" + out)
   console.log("  " + manifest.version + " " + manifest.asset + " " + manifest.size.toLocaleString() + " 字节 " + manifest.sha256.slice(0, 16) + "…")
+  if (slim) {
+    console.log("  slim: " + slim.asset + " " + slim.size.toLocaleString() + " 字节 " + slim.sha256.slice(0, 16) + "…" +
+      " extras forge=" + slim.extras.forgeTree.slice(0, 12) + "… git=" + slim.extras.gitSha256.slice(0, 12) + "… engine=" + slim.extras.engineSha256.slice(0, 12) + "…")
+  }
   console.log("  自验通过(" + (pubFile ? "指定公钥 " + pubFile : "客户端内置公钥") + ")")
   return 0
 }
@@ -211,6 +342,19 @@ function verifyFile(file, pubFile) {
   // 签名只证明「是谁签的」,不证明「签的东西能装」:资产名不是客户端认的精确名时提醒一句。
   // 这里不改变退出码(演练素材本来就叫别的名字);正式发布的清单由 publish_release.py 断言资产名。
   if (m && m.asset !== NAME) console.log("⚠ 清单里的资产名是 " + m.asset + ",客户端只认 " + NAME + "(正式发布的清单这样写会被拒装)")
+  // v1.2.94:slim 项(程序更新包)是可选的;有就必须形状合法,资产名不对只告警(正式发布由 publish_release.py / 核对脚本断言)
+  if (m && m.slim !== undefined) {
+    const bad = slimProblems(m.slim)
+    if (bad.length) {
+      console.error("清单里的 slim 项不合法:" + bad.join(";"))
+      return 2
+    }
+    const s = m.slim
+    const ex = s.extras
+    console.log("  slim: " + s.asset + " " + Number(s.size).toLocaleString() + " 字节 " + String(s.sha256).slice(0, 16) + "…" +
+      " extras forge=" + ex.forgeTree.slice(0, 12) + "… git=" + ex.gitSha256.slice(0, 12) + "… engine=" + ex.engineSha256.slice(0, 12) + "…")
+    if (s.asset !== SLIM_NAME) console.log("⚠ 清单里的 slim 资产名是 " + s.asset + ",客户端只认 " + SLIM_NAME + "(正式发布的清单这样写会被核对脚本点出来)")
+  }
   return 0
 }
 function main() {
@@ -228,7 +372,7 @@ function main() {
     console.error("出错:" + msg(e))
     return 1
   }
-  console.log("用法:keygen [--force] | demo | pubkey | sign --exe <安装包> --version vX.Y.Z [--out f] [--commit sha] | verify --manifest f [--pub f]")
+  console.log("用法:keygen [--force] | demo | pubkey | sign --exe <安装包> --version vX.Y.Z [--out f] [--commit sha] [--update-zip slim.zip --forge-tree h --git-sha256 h --engine-sha256 h] | verify --manifest f [--pub f]")
   return 0
 }
 
@@ -282,4 +426,4 @@ function demo() {
   return ok ? 0 : 1
 }
 if (require.main === module) process.exit(main())
-module.exports = { canonical, sign, verifyFile, testKeyPair }
+module.exports = { canonical, sign, verifyFile, testKeyPair, readZipEntry, slimProblems, SLIM_NAME }

@@ -42,7 +42,9 @@ PUB_FILE = ""
 sys.path.insert(0, os.path.join(ROOT, "workbench"))
 from release_tls import cred as _cred, make_context, manifest_claims, verify_manifest  # noqa: E402
 # 码云分卷(v1.2.90 起):切法、卷名、上限都只在 release_tls 定义一份 —— publish_release.py 照它切,这里照它核
-from release_tls import volume_plan, volume_name, volume_no, VOLUMES_MANIFEST_NAME  # noqa: E402
+from release_tls import volume_plan, volume_name, volume_no, VOLUMES_MANIFEST_NAME, SLIM_UPDATE_NAME  # noqa: E402
+# 程序更新包(瘦身包,v1.2.94 起)的精确名:与客户端 UPDATE_TRUST.slimAsset、publish_release.py 是同一个
+SLIM_NAME = SLIM_UPDATE_NAME
 
 CTX = make_context()
 # urllib 在 Windows 上除环境变量外还会读注册表里的系统代理(加速器/已死掉的本地代理都会留在那里),
@@ -196,6 +198,7 @@ def check_manifest(label, rows, ev, expect, local_size, local_sha, name=MANIFEST
         m = manifest_claims(blob)
     except Exception as e:
         return fails + line("清单内容", False, "清单正文解不出来:%s" % str(e)[:100])
+    ev["claims"] = m
     # 用 += 接着前面的条数:上面「清单与分卷并存」记下的失败不能在这里被盖掉
     fails += line("清单验签", True, "%s验得过" % (("指定公钥 " + PUB_FILE + " ") if PUB_FILE else "客户端内置公钥"))
     fails += line("清单资产名", str(m.get("asset") or "") == NAME,
@@ -260,6 +263,66 @@ def check_volumes(rows, plan, blob, no_asset, ev):
         len(got), format(n, ","), merged.hexdigest()[:16].upper()))
 
 
+def check_slim(rows, ev, no_asset, local_slim_size, local_slim_sha):
+    """一端的程序更新包(瘦身包,v1.2.94 起)闭环,返回不过的条数。
+
+    旧版本发布(清单没有 slim 项、这一端也没有瘦身包/瘦身分卷)直接返回 0,不产生任何输出;
+    否则核:没有瘦身分卷;精确名恰好一个;签名清单里的 slim 项形状合法(资产名/哈希/体积/extras 三项 64 位十六进制);
+    slim.sha256 / slim.size 与证据(接口 digest/size、下回实算、本地基准 --update-zip)逐项一致。
+    一处可比的证据都没有(如 --no-asset 且没给本地基准、码云接口不给摘要)记「无从核对」并算失败,不静默放过。"""
+    claims = ev.get("claims") if isinstance(ev, dict) else None
+    slim_claim = claims.get("slim") if isinstance(claims, dict) else None
+    found = [x for x in rows if x.get("name") == SLIM_NAME]
+    parts = [x.get("name") for x in rows if volume_no(x.get("name"), SLIM_NAME)]
+    if slim_claim is None and not found and not parts:
+        return 0
+    fails = 0
+    if parts:
+        fails += line("瘦身包分卷", False, "出现了瘦身包分卷 %s:程序更新包必须整包上传、不分卷" % parts)
+    if len(found) != 1:
+        fails += line("瘦身包精确名", False, "命中 %d 个 / 全部名 %s(客户端按 %s 这个精确名找)" % (
+            len(found), [x.get("name") for x in rows][:6], SLIM_NAME))
+    else:
+        fails += line("瘦身包精确名", True, "附件/资产 %s" % SLIM_NAME)
+    if slim_claim is None:
+        fails += line("清单 slim 项", False, "这一端有 %s,但签名清单里没有 slim 项(客户端不会用它,也说明发布不完整)" % SLIM_NAME)
+        return fails
+    if not isinstance(slim_claim, dict):
+        return fails + line("清单 slim 结构", False, "slim 项不是一个对象")
+    ex = slim_claim.get("extras") if isinstance(slim_claim.get("extras"), dict) else {}
+    hexes_ok = all(re.fullmatch(r"[0-9a-fA-F]{64}", str(ex.get(k) or "")) for k in ("forgeTree", "gitSha256", "engineSha256"))
+    shape_ok = (str(slim_claim.get("asset") or "") == SLIM_NAME
+                and isinstance(slim_claim.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", slim_claim.get("sha256"))
+                and isinstance(slim_claim.get("size"), int) and not isinstance(slim_claim.get("size"), bool) and slim_claim.get("size") > 0
+                and hexes_ok)
+    fails += line("清单 slim 资产名", str(slim_claim.get("asset") or "") == SLIM_NAME,
+                  "清单写的是 %s(客户端只认 %s)" % (slim_claim.get("asset") or "(空)", SLIM_NAME))
+    fails += line("清单 slim 结构", shape_ok,
+                  "sha256/体积/extras(forgeTree、gitSha256、engineSha256)%s" % ("齐全" if shape_ok else "不合法"))
+    ev_slim = {"sha": [], "size": []}
+    if len(found) == 1:
+        ev_slim["sha"], ev_slim["size"] = api_evidence(found[0])
+        url = found[0].get("browser_download_url") or found[0].get("url") or ""
+        if not no_asset:
+            got_sha, got_n, herr = hash_url(url)
+            if herr or not got_n:
+                fails += line("瘦身包本体核对", False, herr or "下载到的内容是空的")
+            else:
+                ev_slim["sha"].insert(0, ("下回实算", got_sha))
+                ev_slim["size"].insert(0, ("下回字节数", got_n))
+    if local_slim_size:
+        ev_slim["sha"].append(("本地瘦身包", local_slim_sha))
+        ev_slim["size"].append(("本地瘦身包", local_slim_size))
+
+    def show_size(v):
+        return (format(v, ",") if isinstance(v, int) and not isinstance(v, bool) else repr(v)) + " 字节"
+    fails += agree("瘦身包 SHA256", str(slim_claim.get("sha256") or "").lower(), ev_slim["sha"],
+                   lambda v: str(v)[:16].upper() + "…", "这一端没下回瘦身包、接口没给摘要、也没给本地 --update-zip 基准")
+    fails += agree("瘦身包体积", slim_claim.get("size"), ev_slim["size"], show_size,
+                   "这一端没下回瘦身包、接口没报体积、也没给本地 --update-zip 基准")
+    return fails
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         try:
@@ -269,6 +332,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--expect", default="")
     ap.add_argument("--exe", default=os.path.join(ROOT, "build", NAME))
+    ap.add_argument("--update-zip", default=os.path.join(ROOT, "build", SLIM_NAME), dest="update_zip",
+                    help="本地程序更新包基准(默认 build/%s;不存在时只靠下回/接口摘要核对)" % SLIM_NAME)
     ap.add_argument("--no-asset", action="store_true", dest="no_asset",
                     help="只比元数据,不把 71MB 资产下回来算哈希(默认会算);签名清单很小,仍然会下回来验签")
     a = ap.parse_args()
@@ -276,6 +341,8 @@ def main():
     expect = a.expect or ("v%s" % ver)
     local_size = os.path.getsize(a.exe) if os.path.isfile(a.exe) else 0
     local_sha = sha_of(a.exe) if local_size else ""
+    local_slim_size = os.path.getsize(a.update_zip) if a.update_zip and os.path.isfile(a.update_zip) else 0
+    local_slim_sha = sha_of(a.update_zip) if local_slim_size else ""
     fails = 0
 
     print("== GitHub ==")
@@ -317,6 +384,7 @@ def main():
                     fails += line("资产接口 digest", has and bool(want != "sha256:") and dig == want,
                                   "接口 %s / 本地 %s" % (dig[:22] or "(无 digest)", (local_sha or "?")[:22] + "…"))
         fails += check_manifest("GitHub", rows, ev, expect, local_size, local_sha)
+        fails += check_slim(rows, ev, a.no_asset, local_slim_size, local_slim_sha)
         body = j.get("body") or ""
         m = re.search(r"SHA256:`([0-9a-fA-F]{64})`", body)
         if local_sha:
@@ -377,12 +445,15 @@ def main():
         fails += check_manifest("Gitee", rows, ev, expect, local_size, local_sha,
                                 name=VOLUMES_MANIFEST_NAME if vols else MANIFEST_NAME,
                                 forbidden=(MANIFEST_NAME,) if vols else ())
+        fails += check_slim(rows, ev, a.no_asset, local_slim_size, local_slim_sha)
         body = j.get("body") or ""
         m = re.search(r"SHA256:`([0-9a-fA-F]{64})`", body)
         if local_sha:
             fails += line("说明里的 SHA256", bool(m) and m.group(1).upper() == local_sha, (m.group(1)[:16] + "…") if m else "正文没有校验段")
 
     print("\n本地基准:%s %s 字节 SHA256 %s" % (NAME, format(local_size, ","), local_sha[:24] + "…" if local_sha else "(无)"))
+    print("本地基准:%s %s 字节 SHA256 %s" % (SLIM_NAME, format(local_slim_size, ","),
+                                          local_slim_sha[:24] + "…" if local_slim_sha else "(无,可用 --update-zip 指定)"))
     print("结论:", "双端与本地一致" if not fails else "有 %d 项不一致,必须补" % fails)
     return 1 if fails else 0
 

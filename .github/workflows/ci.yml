@@ -73,5 +73,19 @@ jobs:
       - name: 语法门禁(py/json/toml/mjs/yml + TSX 批量转译)
         run: python tools/syntax_check.py
 
+      # 插件规范符合性(plugin_conformance, C1–C14):
+      # 模板源文件是 .tpl,直接检查会报 C1 缺 plugin.toml,所以先用 render-template.mjs 渲染到
+      # _scaffold/<模板名>(默认插件 id 与目录名对齐;syntax_check 已跳过 _scaffold)。
+      # 同时检查仓库自带的合规夹具 test/fixtures/conformance_plugin。
+      # 夹具没有 .git,C14 只报 warning,不影响退出码;存在 error 时脚本退出 1 拦住 CI。
+      - name: 渲染插件模板(一致性检查样本)
+        run: |
+          bun tools/render-template.mjs hello_world
+          bun tools/render-template.mjs notes
+          bun tools/render-template.mjs reminder
+
+      - name: 插件规范符合性(plugin_conformance C1–C14)
+        run: python tools/plugin_conformance.py _scaffold/hello_world _scaffold/notes _scaffold/reminder test/fixtures/conformance_plugin
+
       # 说明:tools/check-page.mjs 是要起本地 studio 的端到端自检,
       # 依赖 Windows 安装实例与真实底座,不放 CI;发版前仍按发布流程手跑。

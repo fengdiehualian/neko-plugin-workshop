@@ -1304,11 +1304,26 @@ export function formatExpertBlock(pack, leadText = "", maxChars = 2200, disabled
 // GitHub 资产另有 digest 字段;两边都取一遍,谁有用谁。
 export function expectedSha256(src) {
   const assets = (src && src.assets) || []
+  // v1.2.94:程序更新包(瘦身包)是单文件 .zip,码云上的附件没有 digest,而发布说明正文里的 SHA256 是 Setup.exe 的。
+  // 对瘦身源只认资产自带的 digest/sha256,绝不回退正文(否则会把 Setup.exe 的正文哈希当成瘦身包的声明,
+  // 与签名清单里的 slim.sha256 冲突,planUpdateTarget 会直接拒装);拿不到就返回空串,由签名清单兜底。
+  const picked = pickReleaseAsset(assets)
+  const pickedName = String((picked && picked.name) || "")
+  const firstName = String((assets[0] && assets[0].name) || "")
+  if (pickedName === SLIM_UPDATE_NAME || firstName === SLIM_UPDATE_NAME) {
+    for (const a of assets) {
+      if (String((a && a.name) || "") !== SLIM_UPDATE_NAME) continue
+      for (const raw of [a && a.digest, a && a.sha256]) {
+        const m = String(raw || "").match(/([0-9a-f]{64})/i)
+        if (m) return m[1].toLowerCase()
+      }
+    }
+    return ""
+  }
   // 资产里的校验值只认「这次真的会下载的那一份」,挑法和 resolveReleaseSources 是同一套(pickReleaseAsset)。
   // 同一个 release 以后会同时挂 Windows 与 Linux 的包:按「谁排前面用谁」的话,别的平台的包排在前头就会拿它的哈希去和
   // 签名清单比,明明对得上也判成对不上。挑不出目标资产时(分卷、没有名字的自制源)照老规矩:本平台的资产里谁带校验值用谁;
   // 都没有再退回正文的「## 校验」段
-  const picked = pickReleaseAsset(assets)
   const candidates = picked ? [picked] : assets.filter((a) => a && !isOtherPlatformAsset(a.name))
   for (const a of candidates) {
     for (const raw of [a && a.digest, a && a.sha256]) {
@@ -1363,6 +1378,10 @@ export function pickReleaseAsset(assets) {
 // 「整包名.part1」「.part2」…(安装器插件认的也是这个写法);客户端按卷号下齐、原样拼回整包,再拿签名清单里的
 // SHA256 核对拼出来的整包 —— 清单记的始终是整包的资产名与字节数,分卷没有自己的清单字段。
 export const SETUP_EXE_NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+// 程序更新包(瘦身包,v1.2.94 起):只含程序本体,约 40 MB,与 Setup.exe 内的 payload.zip 逐字节相同。
+// 名字特意不命中已发布老客户端挑绿色包的正则(payload|setup|workshop),也不命中平台正则,老客户端看不到它;
+// 与 release_tls.SLIM_UPDATE_NAME / update_sign.cjs / publish_release.py / check_release_state.py 是同一个字面量。
+export const SLIM_UPDATE_NAME = "N.E.K.O.Workbench-Update.zip"
 
 /** 从一个 release 的资产里认出「整包 name 的分卷」,按卷号排好返回;认不出返回 null。
  *  卷号必须从 1 起、连续、不重复:少一卷、跳号、重名都算认不出(拿一组建得不对的卷去拼,只会拼出一个过不了校验的整包)。 */
@@ -1464,7 +1483,32 @@ export function volumeMergeSpaceProblem(totalBytes, freeBytes) {
 export function manifestMismatch(source, r) {
   if (!r || r.ok) return ""
   if (source && source.whole && r.code === "size") return "drop"
+  // 瘦身轨道:清单里没有 slim 声明或 slim 资产名对不上,只是这条轨道不可用(回退同一张清单顶层的完整包)
+  if (source && source.track === "slim" && r.code === "slim-unavailable") return "drop"
   return "fatal"
+}
+
+// 瘦身包只在运行环境对得上时使用(解压覆盖不走 install.cmd 的 :engine / :corpus_refresh / :git 补齐与刷新)。
+// 判定口径与安装器 install.cmd 一致:引擎只看 _engine\opencode-cli.exe 存在且 >= 104857600 字节(从不写引擎标记);
+// git 与 forge 各自比对 .neko-bundled 标记(install.cmd 用 echo 写 CRLF,unpack_xz.py 写 LF,trim 后不分大小写比较)。
+// probe: { bun, py, engineBytes, corpus, gitMarker, forgeMarker };返回阻塞原因数组,空数组 = 可以用瘦身包。
+export const ENGINE_MIN_BYTES = 104857600
+export function slimInstallBlockers(slim, probe) {
+  const reasons = []
+  const p = probe || {}
+  const ex = (slim && slim.extras) || (slim && slim.slim && slim.slim.extras) || null
+  if (!ex || typeof ex !== "object") {
+    reasons.push("更新清单缺少 slim.extras 运行环境登记")
+  }
+  if (!p.bun || !p.py) reasons.push("缺少运行时(_bin/bun.exe 与 _py/python.exe)")
+  if (!(Number(p.engineBytes) >= ENGINE_MIN_BYTES)) reasons.push("OpenCode 引擎(_engine/opencode-cli.exe)缺失或小于 100 MB")
+  if (!p.corpus) reasons.push("缺少市场语料 market-corpus")
+  if (ex) {
+    const norm = (v) => String(v || "").trim().toLowerCase()
+    if (norm(p.gitMarker) !== norm(ex.gitSha256)) reasons.push("随包 git(_tools/git)与本版本清单登记的不一致")
+    if (norm(p.forgeMarker) !== norm(ex.forgeTree)) reasons.push("plugin-forge(market-corpus/plugin-forge)钉版与本版本清单登记的不一致")
+  }
+  return reasons
 }
 
 // 校验判定:缺校验值一律不许装(宁让人手动安装,也不静默跳过校验)。
@@ -1503,6 +1547,8 @@ export const UPDATE_TRUST = {
   // 而那种网络下,正是码云该顶用的时候。老客户端不认这个新名字,有分卷的发行版上就不会出这件事;
   // 所以同一个码云发行版上,分卷与标准名的清单不能并存(发布脚本按这个规矩放,发布后核对脚本会查)
   volumeManifestAsset: "N.E.K.O.PluginWorkshop-Manifest-volumes.json",
+  // 程序更新包(瘦身包,v1.2.94):精确名与 release_tls.SLIM_UPDATE_NAME 一致
+  slimAsset: SLIM_UPDATE_NAME,
 }
 
 // 版本号比较:三段子数字,缺位补 0;与 studio 侧共用这一份实现(以前两处各写一遍会漂)
@@ -1563,6 +1609,47 @@ export function verifyUpdateManifest(doc, expect, pubkeyB64) {
   const norm = (v) => String(v || "").replace(/^v/i, "")
   if (e.version && norm(m.version) !== norm(e.version)) {
     return bad("清单版本(v" + norm(m.version) + ")与要装的版本(v" + norm(e.version) + ")不一致——可能是旧清单被拿来骗回滚", true)
+  }
+  // v1.2.94:程序更新包(slim)轨道。顶层字段仍是 Setup.exe 的那一份,老客户端只读顶层、忽略多出的 slim 键;
+  // 请求 slim 时核可选的 slim 声明,并把 slim 的 size/sha256 提升为返回 manifest 的顶层字段(调用方据此设 trustSize/download).
+  if (String(e.asset || "") === SLIM_UPDATE_NAME) {
+    const s = m.slim
+    if (!s || typeof s !== "object" || Array.isArray(s)) {
+      // 清单里没有 slim 声明(旧清单重签遗漏、误传资产、发布半途中断):只算这条 slim 轨道不可用,fatal=false,
+      // 调用方回退同一张签名清单顶层的完整包,不能把整个更新拒掉
+      return bad("清单里没有程序更新包的声明(slim),这条更新源用不了瘦身包", false, "slim-unavailable")
+    }
+    if (String(s.asset || "") !== SLIM_UPDATE_NAME) {
+      return bad("清单里的 slim 资产名(" + s.asset + ")与本次要下载的资产(" + SLIM_UPDATE_NAME + ")对不上", false, "slim-unavailable")
+    }
+    const ssha = String(s.sha256 || "").toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(ssha)) return bad("清单里的 slim.sha256 不合法", true)
+    if (!Number.isInteger(s.size) || s.size <= 0) return bad("清单里的 slim.size 不合法", true)
+    const ex = s.extras
+    if (!ex || typeof ex !== "object" || Array.isArray(ex)) {
+      return bad("清单里的 slim.extras 缺失(客户端要据此判断本机运行环境能否走瘦身包)", true)
+    }
+    const extras = {}
+    for (const k of ["forgeTree", "gitSha256", "engineSha256"]) {
+      const v = String(ex[k] || "").toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(v)) return bad("清单里的 slim.extras." + k + " 不是 64 位十六进制", true)
+      extras[k] = v
+    }
+    if (e.size && Number(s.size) !== Number(e.size)) {
+      return bad("清单体积(" + s.size + ")与渠道声明(" + e.size + ")对不上", true, "size")
+    }
+    return {
+      ok: true, fatal: false, reason: "",
+      manifest: {
+        ...m,
+        asset: SLIM_UPDATE_NAME,
+        size: Number(s.size),
+        sha256: ssha,
+        extras,
+        track: "slim",
+        slim: { asset: SLIM_UPDATE_NAME, size: Number(s.size), sha256: ssha, extras },
+      },
+    }
   }
   if (e.asset && String(m.asset || "") !== String(e.asset)) {
     return bad("清单里的资产名(" + m.asset + ")与本次要下载的资产(" + e.asset + ")对不上", true)

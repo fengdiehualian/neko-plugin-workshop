@@ -11,7 +11,10 @@ workbench/zcode_bundle.json 的登记核过 size 与 sha256,写进 _zcode/LICENS
 
 用法:
     python workbench/build_payload.py [--tag v1.2.63] [--out build/payload.zip]
+                                      [--update-out build/N.E.K.O.Workbench-Update.zip]
                                       [--zcode "<带 _zcode 的目录>"]
+--update-out(v1.2.94 起):verify() 全绿后把同一份字节原样复制成程序更新包(只含程序本体,不含 runtime/ workspace/
+随包三件与配置);与 payload.zip 逐字节相同,Setup.exe 内嵌的载荷因此就是它。
 环境变量 NEKO_ZCODE_DIR 可指定 _zcode 来源(默认取本机安装实例)。
 """
 import argparse
@@ -79,6 +82,13 @@ REQUIRED = [
     ("src/studio/sandbox-presets.mjs", 18_000),
     # 二期·服务状态(方案 9.4):读沙箱根里的 sandbox.json、按端口探宿主;缺了它,面板下方「服务状态」那一条路由就是 500
     ("src/studio/sandbox-service.mjs", 20_000),
+    # 拆分 #23(页面模板与更新):缺了页面模块,GET / 直接 500;缺了 update.mjs,工坊启动即崩(import 在模块顶部)
+    # 实际体积(2026-12-20):main-page 369,212 / setup-page 18,620 / favicon 17,451 / provider-presets 1,561 / update 38,306 字节,下限留两成左右余量
+    ("src/studio/pages/main-page.mjs", 300_000),
+    ("src/studio/pages/setup-page.mjs", 15_000),
+    ("src/studio/pages/favicon.mjs", 14_000),
+    ("src/studio/provider-presets.mjs", 1_200),
+    ("src/studio/update.mjs", 30_000),
     ("package.json", 100),
     ("_zcode/node.exe", 50_000_000),   # 91MB:小于 50MB 就是没打进去或打了残件(这是 Windows 包的口径;Linux 首装包见 build_linux.py)
     ("_zcode/zcode.cjs", 1_000_000),
@@ -273,6 +283,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", default="HEAD", help="要打包的 git 引用(默认 HEAD)")
     ap.add_argument("--out", default=os.path.join(ROOT, "build", "payload.zip"))
+    ap.add_argument("--update-out", default="",
+                    help="同时把通过校验的同一份字节复制成程序更新包(如 build/N.E.K.O.Workbench-Update.zip)")
     ap.add_argument("--zcode", default=DEFAULT_ZCODE, help="_zcode 来源目录")
     a = ap.parse_args()
 
@@ -282,6 +294,9 @@ def main():
     if os.path.exists(a.out):
         print("先删除旧产物(避免本轮失败后被误用):%s" % a.out)
         os.remove(a.out)
+    if a.update_out and os.path.exists(a.update_out):
+        print("先删除旧产物(避免本轮失败后被误用):%s" % a.update_out)
+        os.remove(a.update_out)
     commit = resolve_ref(a.tag)
     tmp = a.out + ".src.zip"
     git_archive(a.tag, tmp)
@@ -307,8 +322,15 @@ def main():
         z.writestr("BUILD_INFO.json", json.dumps(info, ensure_ascii=False, indent=1) + "\n")
 
     def reject(message):
-        # 拒出包时把这一轮打出来的包也删掉,和开头删旧包是同一个道理(2026-12-08 实测:被拒的包留在原地,
+        # 拒出包时把这一轮打出来的包也删掉(和开头删旧包是同一个道理;2026-12-08 实测:被拒的包留在原地,
         # BUILD_INFO 和版本号都对,下一步打 exe 的那两道核对拦不住它)。删不掉就在那句后面说明包还在
+        # v1.2.94:update-out 是同一轮产物的副本,一并删掉,别让旧/坏瘦身包留下来。
+        for extra in ([a.update_out] if a.update_out else []):
+            try:
+                if os.path.exists(extra):
+                    os.remove(extra)
+            except OSError:
+                pass
         try:
             os.remove(a.out)
         except OSError as e:
@@ -345,6 +367,18 @@ def main():
             % ", ".join(clobber)
         )
     size = os.path.getsize(a.out)
+    if a.update_out:
+        # 程序更新包 = 就是这份已经过白名单/必查/禁含闸的 payload.zip,原样字节复制(不重新打包,免得两份字节不一样)
+        upd = os.path.abspath(a.update_out)
+        os.makedirs(os.path.dirname(upd), exist_ok=True)
+        if os.path.exists(upd):
+            os.remove(upd)
+        shutil.copyfile(a.out, upd)
+        h_src = hashlib.sha256(open(a.out, "rb").read()).hexdigest()
+        h_upd = hashlib.sha256(open(upd, "rb").read()).hexdigest()
+        if h_src != h_upd or os.path.getsize(upd) != size:
+            sys.exit("程序更新包复制后与 payload.zip 不一致,拒绝出包:%s" % upd)
+        print("UPDATE:%s %s 字节 sha256 %s(与 payload.zip 逐字节相同)" % (upd, format(size, ","), h_upd))
     print("payload.zip:源码 %d 条 + _zcode 补 %d 条 = %d 条,%s 字节(压缩后)" % (src_count, added, count, format(size, ",")))
     print("打包出处:%s = %s(v%s),已写进包内 BUILD_INFO.json" % (a.tag, commit[:12], version))
     print("必查条目全部就位:", ", ".join(p for p, _ in REQUIRED))

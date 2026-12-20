@@ -11,6 +11,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = ["wb-studio.mjs", "wb-agent-lib.mjs"]
+# 页面模板(拆分 #23 起在 src/studio/pages/):顺序决定标签,引导页在前、主页在后
+PAGE_FILES = ["src/studio/pages/setup-page.mjs", "src/studio/pages/main-page.mjs"]
 
 
 def load(name):
@@ -123,7 +125,18 @@ def main():
     src_all = "\n".join(load(f) for f in FILES)
     rc = 0
     all_js = []
-    for name, html, js in pages(load("wb-studio.mjs")):
+    # 页面模板搬到了 PAGE_FILES:每个文件恰好一个页面,合起来恰好两个(顺序:引导页、主页)。
+    # 找不到就报错退出 —— 以前 pages() 找不到 doctype 会静默返回空,页面 id/标签/前端 fetch 检查会整段跳过、照样「全部通过」
+    page_srcs = [load(f) for f in PAGE_FILES]
+    per_file_docs = [len(pages(p)) for p in page_srcs]
+    if per_file_docs != [1, 1]:
+        print(f"  ✗ 页面模板没找齐:{PAGE_FILES} 每个文件应恰好有 1 个 <!doctype html>…</html>,实得 {per_file_docs}")
+        rc = 1
+    found_pages = pages("\n".join(page_srcs))
+    if len(found_pages) != 2:
+        print(f"  ✗ 页面模板没找齐:{PAGE_FILES} 合起来应恰好有 2 个页面,实得 {len(found_pages)} 个")
+        rc = 1
+    for name, html, js in found_pages:
         all_js.append(js)
         print(f"\n===== {name}:HTML {len(html)} 字节 / JS {len(js)} 字节 =====")
         missing, dup, n_ids, n_used = check_ids(html, js)

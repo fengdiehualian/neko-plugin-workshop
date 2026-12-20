@@ -118,21 +118,22 @@ type StudioOpts = {
   sandboxConfig?: Record<string, unknown>
   /** 沙箱里预先放一个插件 demo(相当于之前已经 plugin-add 过),直接用 sb:demo 的用例要它 */
   seedSandboxPlugin?: boolean
-  /** 把实例里那份 wb-studio.mjs 的 runUpdate() 换成不联网的桩(见 stubUpdateIn)。要 POST /api/update(start) 验门禁的用例必须打开 */
+  /** 把实例里那份 src/studio/update.mjs 的 runUpdate() 换成不联网的桩(见 stubUpdateIn)。要 POST /api/update(start) 验门禁的用例必须打开 */
   stubUpdate?: boolean
 }
 
-/** 把实例里那份 wb-studio.mjs 的 runUpdate() 换成不联网的桩:只把相位置成 testing;原函数体整个挪到 __runUpdateOriginal 后面,留着不调用。
+/** 把实例里那份 src/studio/update.mjs 的 runUpdate() 换成不联网的桩:只把相位置成 testing;原函数体整个挪到 __runUpdateOriginal 后面,留着不调用。
  *  POST /api/update(start) 的两道门禁(试运行进行中、启停进行中,各回 429)只有在失效时才会让实例真的进 runUpdate() —— 那会向
  *  api.github.com 和码云查更新。拿这条路由验门禁的用例要的只是「门禁坏了会红」,不该顺带出网:换成桩之后照样红(应答不是 429、
  *  相位也不再是 idle),但出不了网。标记对不上(函数头找不到、或者不止一处)就直接抛错:不起一个没换过桩的实例去碰这条路由。
- *  所以也不要在没有打开 stubUpdate 的实例上改坏更新门禁做变异验证 —— 那会出网。 */
+ *  所以也不要在没有打开 stubUpdate 的实例上改坏更新门禁做变异验证 —— 那会出网。
+ *  拆分 #23 起 runUpdate 在 src/studio/update.mjs(createUpdater 闭包里);桩体依赖的 updateState/updSnapshot 同一闭包里都有。 */
 function stubUpdateIn(file: string) {
   const HEAD = "async function runUpdate() {"
   const STUB = HEAD + " updateState.phase = \"testing\"; return updSnapshot() }\nasync function __runUpdateOriginal() {"
   const text = readFileSync(file, "utf8")
   const at = text.indexOf(HEAD)
-  if (at < 0 || text.indexOf(HEAD, at + HEAD.length) >= 0) throw new Error("wb-studio.mjs 里 runUpdate() 的函数头不是正好一处,换不了桩")
+  if (at < 0 || text.indexOf(HEAD, at + HEAD.length) >= 0) throw new Error("src/studio/update.mjs 里 runUpdate() 的函数头不是正好一处,换不了桩")
   writeFileSync(file, text.slice(0, at) + STUB + text.slice(at + HEAD.length), "utf8")
   const back = readFileSync(file, "utf8")
   // 把桩换成原来的函数头拼回去,应当和原文一字不差(只动了函数头那一处)
@@ -204,12 +205,13 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
   }
   try {
     copyFileSync(join(ROOT, "wb-studio.mjs"), join(dir, "wb-studio.mjs"))
-    if (opts.stubUpdate) stubUpdateIn(join(dir, "wb-studio.mjs"))
     copyFileSync(join(ROOT, "wb-agent-lib.mjs"), join(dir, "wb-agent-lib.mjs"))
     // 带一份 package.json:status 里的工坊版本号(二期公共件)读自它,不带的话走兜底读到 0.0.0。
     // 它只有十来行,不含路径和密钥;实例里只有 .mjs / .cjs,按扩展名定类型,不受它写的 "type": "module" 影响
     copyFileSync(join(ROOT, "package.json"), join(dir, "package.json"))
     cpSync(join(ROOT, "src"), join(dir, "src"), { recursive: true })
+    // 拆分 #23:runUpdate() 搬到了 src/studio/update.mjs —— 换桩必须在整棵 src 复制完之后,改的是实例里的那一份
+    if (opts.stubUpdate) stubUpdateIn(join(dir, "src", "studio", "update.mjs"))
     mkdirSync(join(dir, "workbench"), { recursive: true })
     for (const f of WORKBENCH_FILES) copyFileSync(join(ROOT, "workbench", f), join(dir, "workbench", f))
     const ws = join(dir, "workspace")

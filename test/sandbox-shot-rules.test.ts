@@ -675,7 +675,7 @@ describe("截图探针:复现包的截前核对(REPRO_PACK、REPRO_PACK_VALUES,p
     expect([off.cb.checked, off.pre.textContent.includes(REPRO_CMD_OFF), on.cb.checked, on.pre.textContent.includes(REPRO_CMD_ON)]).toEqual([false, true, true, true])
     expect([off.card.lastElementChild, off.manual.textContent, on.card.kids.at(-2), on.card.kids[4]]).toEqual([off.acts, REPRO_MANUAL, on.pre, on.manual])
     // 清单里那一句和页面里的常量一字不差(文案改了这儿就红;页面那边由 test/wb-studio-sandbox.test.ts 钉着画出来的次序)
-    const html = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const html = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
     expect(html.includes("const SB_REPRO_MANUAL='" + REPRO_MANUAL + "'"), "页面里找不到这一句常量").toBe(true)
     expect(html.includes("notes.push(SB_REPRO_MANUAL)"), "页面画预览框时没把它放进提醒里").toBe(true)
   })
@@ -1018,7 +1018,7 @@ describe("截图探针:让 AI 帮我修的截前核对(AIFIX_PREVIEW 是 p2-06;R
     ])
     // 清单里的几句和页面上现在的写法一字不差(文案改了这儿就红,免得清单跟着画面对不上)。说明原文那句在页面上是前半句加后半句拼的,分开比;
     // 这份假页面的几句和清单也是同一份字(下面「画对了一条都不报」靠的是这个)
-    const html = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const html = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
     for (const text of [FIX_TITLE, FIX_FIXED, FIX_DETAIL_HEAD, FIX_DETAIL_GONE, FIX_DETAIL_HAVE, FIX_DETAIL_HELD, FIX_DETAIL_CLEAN, FIX_LOG_NOTE, FIX_LAST,
       "ℹ 里面本来有 forge 记下的说明原文(刷新页面后没法核里面有没有参数值,整段没有带)",
       "ℹ 里面本来有 forge 记下的说明原文(带着这次参数值的一部分,整段没有带)"]) {
@@ -1636,7 +1636,7 @@ describe("截图探针:参数预设的截前核对(PRESETS,p2-04、p2-07-dark-pr
       ["#sbForm", "is", "[...el.querySelectorAll('button')].map(function(b){return b.textContent.trim()}).join('|') === '填入参数框|删除|保存为预设|▶ 开始试运行|🔄 刷新'"],
     ])
     // 清单里的几句和页面上现在的写法一字不差(文案改了这儿就红)
-    const html = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const html = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
     for (const text of [PRESET_NOTE_FIXED, "已保存为预设", "填入参数框", "保存为预设", "▶ 开始试运行"]) expect(html.includes(text), "页面里找不到这句:" + text.slice(0, 30)).toBe(true)
     // 假页面不是空壳:提醒两行,头一行是常驻那句
     expect(presetForm().noteRows.map((r: Stub) => r.textContent.slice(0, 6))).toEqual([PRESET_NOTE_FIXED.slice(0, 6), "✅ 已保存为"])
@@ -1718,7 +1718,7 @@ describe("截图探针:运行历史的截前核对(HISTORY 加 HISTORY_OPEN,p2-0
     expect([p.records.length, p.records.map((r: Stub) => r.open).join(), p.fs.children.length, HIST_LABELS.length]).toEqual([3, "true,false,false", 26, 26])
     // 清单里的几句、字段清单 26 个名字和页面上现在的写法一字不差(文案改了这儿就红)。七步那 7 行的步骤名是页面从共享模块的步骤表里取的,
     // 所以核的是括号里的出处那一句和取步骤名的那段写法
-    const html = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const html = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
     for (const text of ["🕘 运行历史 · ", "' · '+store.short", "历史只存在内存里:工坊重启就没有了,也不会写进任何文件。", "' 条,满了挤掉最旧的。'", HIST_KEEP_HEAD,
       "不记事件原文、说明文字、插件返回的数据和 stderr。", ...HIST_LABELS.filter((l) => !l.includes(STEP_SRC)), STEP_SRC, "' 步 '+sbMod.SANDBOX_STEPS[i].name+'"]) {
       expect(html.includes(text), "页面里找不到这句:" + text.slice(0, 30)).toBe(true)
@@ -1965,7 +1965,7 @@ describe("截图探针:服务状态的截前核对(serviceRules(pid, port),p2-05
     const other = serviceRulesOf("7", "8")
     expect(other.filter((r, i) => r.join() !== rules[i].join())).toEqual([["#sbServiceBody table.sb-tbl tbody", "is", "el.rows[0].cells[1].textContent === '7' && el.rows[1].cells[1].textContent === '8' && el.rows[7].cells[1].textContent === '有'"]])
     // 清单里的几句和页面上现在的写法一字不差(文案改了这儿就红);「🟢 在跑」这个状态的图标和文字在共享模块里
-    const html = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    const html = readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8")
     for (const text of ["· 启动、停止、重启的按钮在这一块里面(点开才看得见)", SVC_FIXED_TAIL, SVC_WHY, "forge 按本机时间写的,没有时区)", "serve 是前台跑的",
       "应答里的 status:", "应答里的插件:", "应答里的状态:", ...SVC_ROW_NAMES.slice(3), ...SVC_SOURCE_TEXTS]) {
       expect(html.includes(text), "页面里找不到这句:" + text.slice(0, 30)).toBe(true)
@@ -2095,7 +2095,7 @@ describe("截图探针:四套主题的合图自己再核的几条(THEME_SET,p2-0
     // 主题不在这份清单里:四张图核的是同一个状态,切没切到由探针在 Node 这一头看 body 上的主题类(shot 的 opts.theme)
     expect(THEME_SET.some((r) => r.join().includes("theme-"))).toBe(false)
     // 页面上「已复制」那一句确实写在预览框里(点「📋 复制」之后),清单那一条才管得着
-    expect(readFileSync(join(ROOT, "wb-studio.mjs"), "utf8").includes("sbPreviewSay(ok?'✅ 已复制复现包。"), "页面上「已复制」那一句不是写在预览框里的").toBe(true)
+    expect(readFileSync(join(ROOT, "src", "studio", "pages", "main-page.mjs"), "utf8").includes("sbPreviewSay(ok?'✅ 已复制复现包。"), "页面上「已复制」那一句不是写在预览框里的").toBe(true)
   })
 
   test("画对了的页面:三份清单一条都不报", () => {

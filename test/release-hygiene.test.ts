@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { createRequire } from "node:module"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { UPDATE_TRUST } from "../wb-agent-lib.mjs"
 
@@ -130,7 +131,9 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     expect(mk, "make-setup 没把 icon.ico 换进 Setup.exe").toContain("apply_exe_icon(out, icon_path)")
     expect(existsSync(join(ROOT, "icon.ico")), "仓库根目录没有 icon.ico").toBe(true)
     const ws = read("wb-studio.mjs")
-    expect(ws.match(/<link rel="icon" type="image\/png" href="__WB_FAVICON__">/g)?.length, "两个页面都要有 favicon link").toBe(2)
+    // 拆分 #23:两个页面的模板在 src/studio/pages/ 下;服务端占位符替换仍在 wb-studio.mjs
+    const pages = read("src/studio/pages/setup-page.mjs") + "\n" + read("src/studio/pages/main-page.mjs")
+    expect(pages.match(/<link rel="icon" type="image\/png" href="__WB_FAVICON__">/g)?.length, "两个页面都要有 favicon link").toBe(2)
     expect(ws).toContain('.split("__WB_FAVICON__").join(PAGE_FAVICON)')
   })
 })
@@ -143,6 +146,7 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
 //   · 两端响应用临时目录里的文件冒充(file://),Python 那边的 opener 只挂了 FileHandler,不联网;凭据函数换成假的。
 const NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
 const MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest.json"
+const SLIM_NAME = "N.E.K.O.Workbench-Update.zip"
 const SIGNER = join(ROOT, "workbench", "update_sign.cjs")
 const COMMIT = "0123456789abcdef0123456789abcdef01234567"
 const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex")
@@ -224,6 +228,39 @@ function fakeSetup(dir: string, fill = 9): string {
   writeFileSync(p, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(3000, fill)]))
   return p
 }
+/** 从仓库登记实算三项运行环境哈希(与 publish_release.repo_extras 同一口径)。 */
+function repoExtras(): { forgeTree: string; gitSha256: string; engineSha256: string } {
+  const ex = JSON.parse(read("workbench/extras_bundle.json"))
+  const engineExe = ex.items.engine.files.filter((f: any) => String(f.path).endsWith(".exe"))
+  const pin = JSON.parse(read("packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json"))
+  return {
+    forgeTree: String(pin.computedHash).toLowerCase(),
+    gitSha256: String(ex.items.git.sha256).toLowerCase(),
+    engineSha256: String(engineExe[0].sha256).toLowerCase(),
+  }
+}
+/** 假程序更新包:真 zip,只含 BUILD_INFO.json(可选再塞一个大填充条目调体积);默认 ~300 字节。 */
+function fakeSlim(dir: string, o: { version?: string; ref?: string; commit?: string; pad?: number; name?: string } = {}): string {
+  if (!PY.path) throw new Error(TOOLS)
+  mkdirSync(dir, { recursive: true })
+  const p = join(dir, o.name ?? SLIM_NAME)
+  const sp = join(WORK27, "make_slim_zip.py")
+  if (!existsSync(sp)) {
+    writeFileSync(sp, [
+      "import sys, zipfile, json, os",
+      "out, ver, ref, commit, pad = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])",
+      "info = {'ref': ref, 'commit': commit, 'version': ver, 'builtAt': '2026-12-20T00:00:00+0000', 'generator': 'workbench/build_payload.py'}",
+      "with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:",
+      "    z.writestr('BUILD_INFO.json', json.dumps(info, ensure_ascii=False, indent=1) + '\\n')",
+      "    if pad > 0: z.writestr('pad.bin', os.urandom(pad))",
+    ].join("\n"), "utf8")
+  }
+  const r = spawnSync(PY.path, ["-I", "-B", "-X", "utf8", sp, p, o.version ?? "1.2.87", o.ref ?? "v1.2.87", o.commit ?? COMMIT, String(o.pad ?? 0)], {
+    encoding: "utf8", windowsHide: true, timeout: 60000,
+  })
+  if (r.status !== 0) throw new Error("fakeSlim 没跑成:" + r.stderr + r.stdout)
+  return p
+}
 /** 用测试钥匙签一份清单;签不出来就让用例失败并带上脚本的报错。--pub 让自验用测试公钥(默认的内置公钥是生产钥匙的)。 */
 function signOk(keyDir: string, pub: string, exe: string, out: string, o: { version?: string; extra?: string[]; cmd?: string } = {}): Buffer {
   const cmd = o.cmd ?? "sign"
@@ -303,6 +340,45 @@ function volumeScene(name: string, edit?: (s: Scene, plan: Array<[number, number
     }
     if (edit) edit(x, plan)
   })
+}
+type SlimScene = Scene & { slim: string; slimBytes: Buffer; slimSha: string }
+/** v1.2.94:两端都带程序更新包 + 含 slim 项的签名清单;本地也有同一份瘦身包基准。 */
+function slimScene(name: string, edit?: (s: SlimScene) => void): SlimScene {
+  const K = keys()
+  const dir = join(WORK27, "scene-" + name)
+  rmSync(dir, { recursive: true, force: true })
+  const exe = fakeSetup(dir)
+  const exeSha = sha256(readFileSync(exe))
+  const extras = repoExtras()
+  const slim = fakeSlim(join(dir, "slim"), { version: "1.2.87", ref: "v1.2.87", commit: COMMIT })
+  const slimBytes = readFileSync(slim)
+  const slimSha = sha256(slimBytes)
+  const manifest = signOk(K.a, K.pubA, exe, join(dir, "manifest.json"), {
+    extra: ["--update-zip", slim, "--forge-tree", extras.forgeTree, "--git-sha256", extras.gitSha256, "--engine-sha256", extras.engineSha256],
+  })
+  const url = (p: string) => pathToFileURL(p).href
+  const s: SlimScene = {
+    dir, exe, exeSha, manifest, slim, slimBytes, slimSha,
+    gh: {
+      tag_name: "v1.2.87", body: notes(exeSha),
+      assets: [
+        { name: NAME, size: readFileSync(exe).length, digest: "sha256:" + exeSha, browser_download_url: url(exe) },
+        { name: SLIM_NAME, size: slimBytes.length, digest: "sha256:" + slimSha, browser_download_url: url(slim) },
+        { name: MANIFEST_NAME, size: manifest.length, browser_download_url: url(join(dir, "manifest.json")) },
+      ],
+    },
+    gt: { id: 7, tag: "v1.2.87", body: notes(exeSha) },
+    gtAtt: [
+      { name: MANIFEST_NAME, browser_download_url: url(join(dir, "manifest.json")) },
+      { name: NAME, browser_download_url: url(exe) },
+      { name: SLIM_NAME, browser_download_url: url(slim) },
+    ],
+  }
+  if (edit) edit(s)
+  writeFileSync(join(dir, "gh.json"), JSON.stringify(s.gh))
+  writeFileSync(join(dir, "gt.json"), JSON.stringify(s.gt))
+  writeFileSync(join(dir, "gt_att.json"), JSON.stringify(s.gtAtt))
+  return s
 }
 /** 从 python 的输出里取回它 print("##JSON##…") 的那个对象;没带回来就把 stderr 摊开报错。 */
 function emitted(r: { status: number | null; stdout?: string; stderr?: string }): any {
@@ -581,6 +657,69 @@ print("##JSON##" + json.dumps({
     expect(r.rc).toBe(0)
     expect(count(r.out, "✓ 清单验签")).toBe(2)
   }, T)
+  // ---------------- v1.2.94:程序更新包(瘦身包)核对 ----------------
+  rt("程序更新包(瘦身包):两端精确名唯一、签名清单 slim 项齐全、体积/SHA 与本地基准一致 → 退出码 0", () => {
+    const s = slimScene("slim-good")
+    const r = runCheck(s, { argv: ["--exe", s.exe, "--update-zip", s.slim] })
+    expect(r.err, "stderr 里不该有 Traceback").not.toContain("Traceback")
+    expect(r.rc, r.out).toBe(0)
+    expect(r.out).not.toContain("✗")
+    for (const tag of ["✓ 瘦身包精确名", "✓ 清单 slim 资产名", "✓ 清单 slim 结构", "✓ 瘦身包 SHA256", "✓ 瘦身包体积"]) {
+      expect(count(r.out, tag), tag).toBe(2)
+    }
+    expect(r.out).toContain("结论: 双端与本地一致")
+  }, T)
+  rt("程序更新包:一端缺瘦身包 → 「瘦身包精确名」失败;多出瘦身分卷 → 「瘦身包分卷」失败;退出码 1", () => {
+    const missing = slimScene("slim-missing", (x) => { x.gtAtt = x.gtAtt.filter((a) => a.name !== SLIM_NAME) })
+    const r1 = runCheck(missing, { argv: ["--exe", missing.exe, "--update-zip", missing.slim] })
+    expect(r1.err).not.toContain("Traceback")
+    expect(r1.out).toContain("✗ 瘦身包精确名")
+    expect(r1.rc).toBe(1)
+    const split = slimScene("slim-split", (x) => {
+      x.gtAtt.push({ name: SLIM_NAME + ".part1", browser_download_url: pathToFileURL(x.slim).href })
+    })
+    const r2 = runCheck(split, { argv: ["--exe", split.exe, "--update-zip", split.slim] })
+    expect(r2.out).toContain("✗ 瘦身包分卷")
+    expect(r2.rc).toBe(1)
+  }, T)
+  rt("程序更新包被换过(同体积不同字节):「瘦身包 SHA256」失败并写出清单值与下回实算,退出码 1", () => {
+    const s = slimScene("slim-swapped", (x) => {
+      const p = join(x.dir, "slim-swapped.zip")
+      const b = Buffer.from(readFileSync(x.slim))
+      b[b.length - 3] ^= 0x5a
+      writeFileSync(p, b)
+      x.gh.assets[1].browser_download_url = pathToFileURL(p).href
+      // 接口 digest 仍是旧的也不是新文件实算;下面靠下回实算抓出差异
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe, "--update-zip", s.slim] })
+    expect(r.err).not.toContain("Traceback")
+    expect(r.out).toContain("✗ 瘦身包 SHA256")
+    expect(r.out).toMatch(/下回实算 ≠ /)
+    expect(r.rc).toBe(1)
+  }, T)
+  rt("程序更新包 --no-asset:给了本地基准可核;没给本地基准且码云无摘要 → 记「无从核对」算失败(不静默放过)", () => {
+    const s = slimScene("slim-noasset")
+    const r1 = runCheck(s, { argv: ["--exe", s.exe, "--update-zip", s.slim, "--no-asset"] })
+    expect(r1.err).not.toContain("Traceback")
+    expect(r1.rc, r1.out).toBe(0)
+    expect(count(r1.out, "✓ 瘦身包 SHA256")).toBe(2)
+    const r2 = runCheck(s, { argv: ["--exe", s.exe, "--update-zip", join(s.dir, "no-such-slim.zip"), "--no-asset"] })
+    expect(r2.rc).toBe(1)
+    const gitee = r2.out.slice(r2.out.indexOf("== Gitee =="))
+    expect(count(gitee, "无从核对")).toBe(2)
+    const gh = r2.out.slice(r2.out.indexOf("== GitHub =="), r2.out.indexOf("== Gitee =="))
+    expect(gh).not.toContain("无从核对")
+  }, T)
+  rt("渠道有瘦身包但签名清单没有 slim 项:两端「清单 slim 项」失败,退出码 1", () => {
+    const slim = fakeSlim(join(WORK27, "slim-undeclared-file"), { version: "1.2.87", ref: "v1.2.87", commit: COMMIT })
+    const s = scene("slim-undeclared", (x) => {
+      x.gh.assets.push({ name: SLIM_NAME, size: readFileSync(slim).length, browser_download_url: pathToFileURL(slim).href })
+      x.gtAtt.push({ name: SLIM_NAME, browser_download_url: pathToFileURL(slim).href })
+    })
+    const r = runCheck(s, { argv: ["--exe", s.exe] })
+    expect(r.rc).toBe(1)
+    expect(count(r.out, "✗ 清单 slim 项")).toBe(2)
+  }, T)
 })
 
 // publish_release.py 的 manifest_problems():上传前那道「清单说得对不对、客户端认不认」的闸。
@@ -599,6 +738,13 @@ with open(IN["drill_exe"], "rb") as f:
     drill_blob = f.read()
 def problems(mpath, what, version="v1.2.87", pub=IN["pub"]):
     return pr.manifest_problems(mpath, what, version, pub)
+def problems_slim(mpath, what, slim, pub=IN["pub"], extras=None):
+    return pr.manifest_problems(mpath, what, "v1.2.87", pub, slim_blob=slim, extras=extras)
+with open(IN["slim"], "rb") as f:
+    slim_blob = f.read()
+with open(IN["slim_other"], "rb") as f:
+    slim_other = f.read()
+mixed = dict(IN["extras"]); mixed["forgeTree"] = "0" * 64
 print("##JSON##" + json.dumps({
     "good": problems(IN["good"], blob),
     "other_exe": problems(IN["good"], b"another package"),
@@ -607,6 +753,12 @@ print("##JSON##" + json.dumps({
     "wrong_version": problems(IN["good"], blob, "v1.2.88"),
     "wrong_key": problems(IN["good"], blob, "v1.2.87", ""),
     "unreadable": problems(os.path.join(WORK, "no-such-manifest.json"), blob),
+    "slim_good": problems_slim(IN["good_slim"], blob, slim_blob),
+    "slim_missing_decl": problems_slim(IN["good"], blob, slim_blob),
+    "slim_missing_blob": pr.manifest_problems(IN["good_slim"], blob, "v1.2.87", IN["pub"]),
+    "slim_other_blob": problems_slim(IN["good_slim"], blob, slim_other),
+    "slim_bad_extras": problems_slim(IN["good_slim"], blob, slim_blob, extras=mixed),
+    "repo_extras": pr.repo_extras(ROOT_DIR),
 }, ensure_ascii=True))
 `
 
@@ -623,16 +775,25 @@ if IN["vmax"] > 0:
 _spec = importlib.util.spec_from_file_location("pubrel", os.path.join(ROOT_DIR, "workbench", "publish_release.py"))
 p = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(p)
-# 脚本把签出来的清单写在 <仓库>/build/ 下:把它眼里的「仓库」换成临时目录里的一份(只放它要用的两个文件),
-# 测试就不去动真仓库的 build/
+# 脚本把签出来的清单写在 <仓库>/build/ 下:把它眼里的「仓库」换成临时目录里的一份(只放它要用的几个文件),
+# 测试就不去动真仓库的 build/;v1.2.94 起还要放运行环境登记(sign 的 extras 与 manifest_problems 核对都要读)
 rd = os.path.join(WORK, "repo")
 os.makedirs(os.path.join(rd, "workbench"))
+os.makedirs(os.path.join(rd, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references"))
+os.makedirs(os.path.join(rd, "market-corpus"))
 shutil.copy(os.path.join(ROOT_DIR, "package.json"), rd)
 shutil.copy(os.path.join(ROOT_DIR, "workbench", "update_sign.cjs"), os.path.join(rd, "workbench"))
+shutil.copy(os.path.join(ROOT_DIR, "workbench", "extras_bundle.json"), os.path.join(rd, "workbench"))
+shutil.copy(os.path.join(ROOT_DIR, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references", "forge-pin.json"),
+            os.path.join(rd, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references"))
+shutil.copy(os.path.join(ROOT_DIR, "market-corpus", "corpus.lock.json"), os.path.join(rd, "market-corpus"))
 p.REPO_DIR = rd
 with open(IN["exe"], "rb") as f:
     BLOB = f.read()
+with open(IN["slim"], "rb") as f:
+    SLIM_BLOB = f.read()
 NAME, MANIFEST, VOLUMES_MANIFEST = p.NAME, "N.E.K.O.PluginWorkshop-Manifest.json", tls.VOLUMES_MANIFEST_NAME
+SLIM = p.SLIM_UPDATE_NAME
 state = {"gh_release": None, "gh_assets": [], "gt_release": None, "gt_assets": [], "next_id": 100}
 
 def multipart_file(raw):
@@ -710,7 +871,7 @@ _real_verify = p.verify_manifest
 p.verify_manifest = lambda mpath, repo_dir, pub_file="": _real_verify(mpath, repo_dir, pub_file or IN["pub"])
 
 def run_once():
-    sys.argv = ["publish_release.py", "--exe", IN["exe"], "--notes", IN["notes"]]
+    sys.argv = ["publish_release.py", "--exe", IN["exe"], "--notes", IN["notes"], "--update-zip", IN["slim"]]
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = p.main()
@@ -721,15 +882,23 @@ def snapshot():
         for a in rows:
             if a["name"] == name:
                 m = tls.manifest_claims(a["blob"])
-                return m["sha256"].upper() == hashlib.sha256(BLOB).hexdigest().upper() and m["size"] == len(BLOB)
+                ex = m.get("slim") or {}
+                return (m["sha256"].upper() == hashlib.sha256(BLOB).hexdigest().upper() and m["size"] == len(BLOB)
+                        and ex.get("asset") == SLIM and ex.get("size") == len(SLIM_BLOB)
+                        and str(ex.get("sha256") or "").upper() == hashlib.sha256(SLIM_BLOB).hexdigest().upper()
+                        and isinstance(ex.get("extras"), dict)
+                        and all(len(str(ex["extras"].get(k) or "")) == 64 for k in ("forgeTree", "gitSha256", "engineSha256")))
         return False
     whole = [a["blob"] == BLOB for a in state["gh_assets"] + state["gt_assets"] if a["name"] == NAME]
+    slim_whole = [a["blob"] == SLIM_BLOB for a in state["gh_assets"] + state["gt_assets"] if a["name"] == SLIM]
     merged = b"".join(a["blob"] for a in state["gt_assets"] if tls.volume_no(a["name"], NAME))
     return {"gh": sorted(a["name"] for a in state["gh_assets"]),
             "gt": [a["name"] for a in state["gt_assets"]],
             "volumes": [a["size"] for a in state["gt_assets"] if tls.volume_no(a["name"], NAME)],
+            "slim_sizes": [a["size"] for a in state["gh_assets"] + state["gt_assets"] if a["name"] == SLIM],
             "merged_is_installer": (merged == BLOB) if merged else None,
             "whole_ok": all(whole) if whole else None,
+            "slim_ok": len(slim_whole) == 2 and all(slim_whole),
             "gh_manifest_ok": claims_ok(state["gh_assets"], MANIFEST),
             "gt_manifest_ok": claims_ok(state["gt_assets"], MANIFEST) or claims_ok(state["gt_assets"], VOLUMES_MANIFEST)}
 
@@ -737,6 +906,21 @@ rc1, out1 = run_once()
 first = snapshot()
 rc2, out2 = run_once()
 rerun = snapshot()
+
+# BUILD_INFO.commit 与本地 tag 提交对不上:在 tag 解析后、任何远端 ls-remote/push/上传/签名之前拒发(退出码 2)
+_row_snap = lambda rows: [(a.get("name"), a.get("size"), len(a.get("blob") or b"")) for a in rows]
+_gh_before = _row_snap(state["gh_assets"])
+_gt_before = _row_snap(state["gt_assets"])
+_buf_out, _buf_err = io.StringIO(), io.StringIO()
+_rc_bad = None
+sys.argv = ["publish_release.py", "--exe", IN["exe"], "--notes", IN["notes"], "--update-zip", IN["slim_bad"]]
+try:
+    with contextlib.redirect_stdout(_buf_out), contextlib.redirect_stderr(_buf_err):
+        _rc_bad = p.main()
+except SystemExit as e:
+    _rc_bad = e.code
+bad_commit = {"rc": _rc_bad, "said": (_buf_err.getvalue() + _buf_out.getvalue())[-400:],
+              "untouched": _row_snap(state["gh_assets"]) == _gh_before and _row_snap(state["gt_assets"]) == _gt_before}
 
 def seed_and_run(asset):
     state["gh_assets"] = [dict(asset)]
@@ -755,6 +939,7 @@ stale_size = seed_and_run({"id": 901, "name": NAME, "state": "uploaded", "size":
 good_same = seed_and_run({"id": 902, "name": NAME, "state": "uploaded", "size": len(BLOB), "blob": BLOB})
 print("##JSON##" + json.dumps({"rc": [rc1, rc2], "first": first, "rerun": rerun,
                               "stale_state": stale_state, "stale_size": stale_size, "good_same": good_same,
+                              "bad_commit": bad_commit,
                               "out": out1[-700:] + " || " + out2[-500:]}, ensure_ascii=True))
 `
 
@@ -766,10 +951,13 @@ function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; 
   const exe = fakeSetup(dir)
   const notes = join(dir, "notes.md")
   writeFileSync(notes, "release notes for the main() dry run\n", "utf8")
-  const r = spawnSync(PY.path, [...PY_ARGS, "-X", "utf8", "-", ROOT, dir, Buffer.from(JSON.stringify({ exe, notes, vmax, node: NODE.path, pub: K.pubA })).toString("base64")], {
+  const ver = JSON.parse(read("package.json")).version
+  const slim = fakeSlim(dir, { version: ver, ref: "v" + ver, commit: "0".repeat(40) })
+  const slimBad = fakeSlim(join(dir, "bad-commit"), { version: ver, ref: "v" + ver, commit: "f".repeat(40) })
+  const r = spawnSync(PY.path, [...PY_ARGS, "-X", "utf8", "-", ROOT, dir, Buffer.from(JSON.stringify({ exe, notes, slim, slim_bad: slimBad, vmax, node: NODE.path, pub: K.pubA })).toString("base64")], {
     input: PUBLISH_MAIN_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 180000,
   })
-  return emitted(r) as { rc: number[]; first: any; rerun: any; out: string }
+  return emitted(r) as { rc: number[]; first: any; rerun: any; out: string; bad_commit: any }
 }
 
 describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", () => {
@@ -790,11 +978,56 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     mkdirSync(dir, { recursive: true })
     const exe = join(dir, "Setup.exe")
     writeFileSync(exe, Buffer.alloc(64, 1))
-    const r = runPublish(["--exe", exe, "--notes", join(dir, "notes.md")])
+    const r = runPublish(["--exe", exe, "--notes", join(dir, "notes.md"), "--update-zip", join(dir, SLIM_NAME)])
     expect(r.stderr).not.toContain("Traceback")
     expect(r.status).toBe(2)
     expect(r.stderr).toContain(NAME)
     expect(r.stderr).toContain("Setup.exe")
+  }, T)
+  rt("--update-zip 文件名不对 / 缺失 / 不是 zip / 体积不小于安装包 / BUILD_INFO 不对:退出码 2,不碰 git 与网络", () => {
+    const dir = join(WORK27, "publish-slim-gates")
+    mkdirSync(dir, { recursive: true })
+    const exe = fakeSetup(dir)
+    const notes = join(dir, "notes.md")
+    writeFileSync(notes, "notes without any hash\n", "utf8")
+    // 缺 --update-zip(argparse 退出码 2)
+    const missingArg = runPublish(["--exe", exe, "--notes", notes])
+    expect(missingArg.stderr).not.toContain("Traceback")
+    expect(missingArg.status).toBe(2)
+    // 文件名不对
+    const wrongName = runPublish(["--exe", exe, "--notes", notes, "--update-zip", join(dir, "payload.zip")])
+    expect(wrongName.stderr).not.toContain("Traceback")
+    expect(wrongName.status).toBe(2)
+    expect(wrongName.stderr).toContain(SLIM_NAME)
+    // 不是 zip(缺 PK 头)
+    const notZip = join(dir, SLIM_NAME)
+    writeFileSync(notZip, Buffer.alloc(128, 1))
+    const r2 = runPublish(["--exe", exe, "--notes", notes, "--update-zip", notZip])
+    expect(r2.status).toBe(2)
+    expect(r2.stderr).toContain("PK")
+    // BUILD_INFO 版本/标签不对
+    const ver = JSON.parse(read("package.json")).version
+    const wrongVer = fakeSlim(join(dir, "wrong-ver"), { version: "1.0.0", ref: "v1.0.0", commit: "0".repeat(40) })
+    const r3 = runPublish(["--exe", exe, "--notes", notes, "--update-zip", wrongVer])
+    expect(r3.status).toBe(2)
+    expect(r3.stderr).toContain("BUILD_INFO")
+    // 瘦身包不应大于/等于安装包
+    const fatSlim = fakeSlim(join(dir, "fat"), { version: ver, ref: "v" + ver, commit: "0".repeat(40), pad: 6000 })
+    const r4 = runPublish(["--exe", exe, "--notes", notes, "--update-zip", fatSlim])
+    expect(r4.status).toBe(2)
+    expect(r4.stderr).toContain("应小于安装包")
+  }, T)
+  rt("更新说明里出现 64 位十六进制串(比如把瘦身包哈希写进 notes):直接拒发,退出码 2(老客户端会把它当 Setup.exe 的哈希)", () => {
+    const dir = join(WORK27, "publish-notes-hex")
+    mkdirSync(dir, { recursive: true })
+    const exe = fakeSetup(dir)
+    const badNotes = join(dir, "notes-hex.md")
+    writeFileSync(badNotes, "更新内容\n\n程序更新包 SHA256:" + "ab".repeat(32) + "\n", "utf8")
+    const r = runPublish(["--exe", exe, "--notes", badNotes, "--update-zip", join(dir, SLIM_NAME)])
+    expect(r.stderr).not.toContain("Traceback")
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("64 位十六进制")
+    expect(r.stderr).toContain("notes")
   }, T)
   rt("--exe 名字对,但安装包读不到 / 更新说明读不到或不是 UTF-8:明确报错、退出码 2", () => {
     const dir = join(WORK27, "publish-missing-input")
@@ -802,10 +1035,12 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     // 0xD6D0 0xCEC4 是「中文」两个字的 GBK 编码:记事本默认存成「ANSI」就是这种文件
     const gbkNotes = join(dir, "notes-gbk.md")
     writeFileSync(gbkNotes, Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]))
+    const slimArg = join(dir, SLIM_NAME)
     for (const [args, why] of [
-      [["--exe", join(dir, "missing", NAME), "--notes", gbkNotes], "安装包读不到"],
-      [["--exe", exe, "--notes", join(dir, "nope.md")], "更新说明读不到"],
-      [["--exe", exe, "--notes", gbkNotes], "更新说明不是 UTF-8"],
+      [["--exe", join(dir, "missing", NAME), "--notes", gbkNotes, "--update-zip", slimArg], "安装包读不到"],
+      [["--exe", exe, "--notes", join(dir, "nope.md"), "--update-zip", slimArg], "更新说明读不到"],
+      [["--exe", exe, "--notes", gbkNotes, "--update-zip", slimArg], "更新说明不是 UTF-8"],
+      [["--exe", exe, "--notes", gbkNotes, "--update-zip", join(dir, "missing-slim.zip")], "程序更新包文件名不对"],
     ] as const) {
       const r = runPublish([...args])
       expect(r.stderr, why).not.toContain("Traceback")
@@ -824,18 +1059,35 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     writeFileSync(drillExe, Buffer.alloc(64, 1))
     const drill = join(dir, "drill.json")
     signOk(K.a, K.pubA, drillExe, drill, { cmd: "drill-sign", extra: ["--asset", "Setup.exe"] })
-    const r = spawnSync(PY.path, [...PY_ARGS, "-", ROOT, WORK27, Buffer.from(JSON.stringify({ exe, good, tampered, drill, drill_exe: drillExe, pub: K.pubA })).toString("base64")], {
+    // v1.2.94:带 slim 项的清单与瘦身包基准
+    const extras = repoExtras()
+    const slim = fakeSlim(join(dir, "slim"), { pad: 0 })
+    const slimOther = fakeSlim(join(dir, "slim-other"), { pad: 120 })
+    const goodSlim = join(dir, "good-slim.json")
+    signOk(K.a, K.pubA, exe, goodSlim, { extra: ["--update-zip", slim, "--forge-tree", extras.forgeTree, "--git-sha256", extras.gitSha256, "--engine-sha256", extras.engineSha256] })
+    const r = spawnSync(PY.path, [...PY_ARGS, "-", ROOT, WORK27, Buffer.from(JSON.stringify({
+      exe, good, tampered, drill, drill_exe: drillExe, pub: K.pubA, extra: undefined,
+      good_slim: goodSlim, slim, slim_other: slimOther, extras,
+    })).toString("base64")], {
       input: PUBLISH_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 120000,
     })
-    const got: Record<string, string[]> = emitted(r)
+    const got: Record<string, any> = emitted(r)
     expect(got.good, "签对的清单却被挑出问题").toEqual([])
-    expect(got.other_exe.map((x) => x.split(" ")[0])).toEqual(["SHA256", "体积是"])
+    expect(got.other_exe.map((x: string) => x.split(" ")[0])).toEqual(["SHA256", "体积是"])
     expect(got.tampered.join(" ")).toContain("验签不过")
     expect(got.wrong_asset.join(" ")).toContain("资产名是 Setup.exe")
     expect(got.wrong_version.join(" ")).toContain("版本是 v1.2.87,应为 v1.2.88")
     // 不给测试公钥就是拿仓库里真正的客户端内置公钥验:测试钥匙签的清单必须过不了(发布机的钥匙与内置公钥不是一对时的情形)
     expect(got.wrong_key.join(" ")).toContain("客户端内置公钥验签不过")
     expect(got.unreadable.join(" ")).toContain("读不出来")
+    // v1.2.94:slim 项核对(瘦身包基准、仓库登记实算 extras)
+    expect(got.slim_good, "签对的 slim 清单却被挑出问题").toEqual([])
+    expect(got.slim_missing_decl.join(" ")).toContain("缺少程序更新包(slim)项")
+    expect(got.slim_missing_blob.join(" ")).toContain("没有给出瘦身包基准")
+    expect(got.slim_other_blob.join(" ")).toContain("slim SHA256")
+    expect(got.slim_other_blob.join(" ")).toContain("slim 体积")
+    expect(got.slim_bad_extras.join(" ")).toContain("slim.extras.forgeTree 与仓库登记实算值不一致")
+    expect(got.repo_extras).toEqual(extras)
   }, T)
   // main() 以前完全没有真跑过的用例:只测它的前几道断言和 manifest_problems()。v1.2.90 给码云加分卷上传时就因此漏了一个
   // 局部变量与外层重名的错(建发行版那一步直接抛异常)。这里把网络、git、凭据全换成进程内的假的,真跑 main() 两遍
@@ -844,21 +1096,29 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     const r = runPublishMain(join(WORK27, "publish-main-volumes"), 1000)
     const { first, rerun } = r
     expect(r.rc, r.out).toEqual([0, 0])
-    expect(first.gh).toEqual([MANIFEST_NAME, NAME])
-    expect(first.gt).toEqual([NAME + ".part1", NAME + ".part2", NAME + ".part3", NAME + ".part4", VOLUMES_MANIFEST_NAME])
+    expect(first.gh).toEqual([MANIFEST_NAME, NAME, SLIM_NAME])
+    expect(first.gt).toEqual([NAME + ".part1", NAME + ".part2", NAME + ".part3", NAME + ".part4", SLIM_NAME, VOLUMES_MANIFEST_NAME])
     // 3 KB 的假安装包按 1000 字节的卷上限:4 卷,只有最后一卷短
     expect(first.volumes).toEqual([751, 751, 751, 749])
     expect(first.merged_is_installer).toBe(true)
-    expect(first.gh_manifest_ok, "GitHub 上的清单说的就是这份 exe").toBe(true)
+    expect(first.slim_ok, "两端上传的程序更新包与本地字节一致(码云分卷布局下也整包上传)").toBe(true)
+    expect(first.slim_sizes.length).toBe(2)
+    expect(first.slim_sizes[0]).toBe(first.slim_sizes[1])
+    expect(first.gh_manifest_ok, "GitHub 上的清单说的就是这份 exe 与瘦身包").toBe(true)
     expect(first.gt_manifest_ok, "码云上的分卷清单与标准名的那份一字不差").toBe(true)
     expect(rerun).toEqual(first)
+    // BUILD_INFO.commit 与 tag 提交对不上:退出码 2,且还没碰任何上传/远端
+    expect(r.bad_commit.rc).toBe(2)
+    expect(r.bad_commit.said).toContain("BUILD_INFO.commit")
+    expect(r.bad_commit.untouched).toBe(true)
   }, T)
-  rt("main() 真跑(假的传输层):安装包装得下 → 两端都是整包 + 标准名清单,码云上没有分卷、也没有分卷清单", () => {
+  rt("main() 真跑(假的传输层):安装包装得下 → 两端都是整包 + 程序更新包 + 标准名清单,码云上没有分卷、也没有分卷清单", () => {
     const r = runPublishMain(join(WORK27, "publish-main-single"), 0)
     expect(r.rc, r.out).toEqual([0, 0])
-    expect(r.first.gh).toEqual([MANIFEST_NAME, NAME])
-    expect(r.first.gt).toEqual([NAME, MANIFEST_NAME])
+    expect(r.first.gh).toEqual([MANIFEST_NAME, NAME, SLIM_NAME])
+    expect(r.first.gt).toEqual([NAME, SLIM_NAME, MANIFEST_NAME])
     expect(r.first.whole_ok, "两端上传的字节就是本地这份 exe").toBe(true)
+    expect(r.first.slim_ok, "两端上传的程序更新包就是本地这份字节").toBe(true)
     expect(r.first.merged_is_installer).toBeNull()
     expect(r.first.gh_manifest_ok && r.first.gt_manifest_ok).toBe(true)
     expect(r.rerun).toEqual(r.first)
@@ -985,6 +1245,66 @@ describe("签名工具 update_sign.cjs(issue #27)", () => {
     expect(signer(K.a, "sign", ["--exe", zip, "--version", "9.9.9", "--commit", COMMIT, "--out", join(dir, "no.json"), "--pub", K.pubA]).status).toBe(2)
     expect(existsSync(join(dir, "no.json"))).toBe(false)
   }, T)
+  rt("v1.2.94 sign --update-zip:同一张清单带上 slim 项(资产名/体积/SHA256/extras 小写),verify 也打印 slim;不传时 canonical 字节与以前完全一致", () => {
+    const K = keys()
+    const dir = join(WORK27, "sign-slim")
+    mkdirSync(dir, { recursive: true })
+    const exe = fakeSetup(dir)
+    const slim = fakeSlim(dir, { version: "v1.2.87" })
+    const extras = repoExtras()
+    const mpath = join(dir, "manifest.json")
+    // extras 故意传大写:清单里统一按小写签(与安装器写进 .neko-bundled 的小写哈希同形)
+    const m = claims(signOk(K.a, K.pubA, exe, mpath, {
+      extra: ["--update-zip", slim, "--forge-tree", extras.forgeTree.toUpperCase(), "--git-sha256", extras.gitSha256.toUpperCase(), "--engine-sha256", extras.engineSha256.toUpperCase()],
+    }))
+    const slimBytes = readFileSync(slim)
+    expect(m.asset).toBe(NAME)
+    expect(m.slim).toEqual({ asset: SLIM_NAME, size: slimBytes.length, sha256: sha256(slimBytes).toUpperCase(), extras })
+    const v = signer(K.a, "verify", ["--manifest", mpath, "--pub", K.pubA])
+    expect(v.status, v.stderr).toBe(0)
+    expect(v.stdout).toContain("slim: " + SLIM_NAME)
+    // canonical:没有 slim 时与旧字段顺序逐字节相同;有 slim 时固定在最后
+    const req = createRequire(import.meta.url)
+    const mod = req(SIGNER)
+    const noSlim = { version: "v1.2.87", asset: NAME, size: 1, sha256: "a".repeat(64), publishedAt: "2026-01-01T00:00:00.000Z", sourceCommit: COMMIT }
+    expect(mod.canonical(noSlim).toString("utf8")).toBe(JSON.stringify({
+      v: 1, version: "v1.2.87", asset: NAME, size: 1, sha256: "a".repeat(64), publishedAt: "2026-01-01T00:00:00.000Z", sourceCommit: COMMIT,
+    }))
+    const withSlim = mod.canonical({ ...noSlim, slim: m.slim }).toString("utf8")
+    expect(JSON.parse(withSlim)).toEqual({ ...JSON.parse(mod.canonical(noSlim).toString("utf8")), slim: m.slim })
+    expect(withSlim.endsWith("}")).toBe(true)
+  }, T)
+  rt("v1.2.94 sign --update-zip 拒签:文件名不对 / 不是 zip / 体积不小于安装包 / 缺 extras / BUILD_INFO 与版本/提交对不上 → 退出码 2,不写清单", () => {
+    const K = keys()
+    const dir = join(WORK27, "sign-slim-bad")
+    mkdirSync(dir, { recursive: true })
+    const exe = fakeSetup(dir)
+    const extras = repoExtras()
+    const out = join(dir, "out.json")
+    const goodSlim = fakeSlim(dir, { version: "v1.2.87" })
+    const base = ["--exe", exe, "--version", "v1.2.87", "--commit", COMMIT, "--out", out, "--pub", K.pubA]
+    const allExtras = ["--forge-tree", extras.forgeTree, "--git-sha256", extras.gitSha256, "--engine-sha256", extras.engineSha256]
+    const notZip = join(dir, "notzip", SLIM_NAME)
+    mkdirSync(dirname(notZip), { recursive: true })
+    writeFileSync(notZip, Buffer.from("not a zip at all"))
+    const cases: Array<[string[], string]> = [
+      [["--update-zip", join(dir, "payload.zip"), ...allExtras], "文件名不对"],
+      [["--update-zip", fakeSlim(join(dir, "wrongname"), { version: "v1.2.87", name: "payload.zip" }), ...allExtras], "文件名不对"],
+      [["--update-zip", notZip, ...allExtras], "PK"],
+      [["--update-zip", fakeSlim(join(dir, "fat"), { version: "v1.2.87", pad: 6000 }), ...allExtras], "应小于安装包"],
+      [["--update-zip", goodSlim, "--forge-tree", extras.forgeTree], "forge-tree"],
+      [["--update-zip", goodSlim, "--forge-tree", "nothex", "--git-sha256", extras.gitSha256, "--engine-sha256", extras.engineSha256], "forge-tree"],
+      [["--update-zip", fakeSlim(join(dir, "ver"), { version: "1.0.0", ref: "v1.0.0" }), ...allExtras], "BUILD_INFO"],
+      [["--update-zip", fakeSlim(join(dir, "commit"), { version: "v1.2.87", commit: "f".repeat(40) }), ...allExtras], "BUILD_INFO.commit"],
+    ]
+    for (const [extraArgs, why] of cases) {
+      if (existsSync(out)) rmSync(out)
+      const r = signer(K.a, "sign", [...base, ...extraArgs])
+      expect(r.status, why + ":" + r.stderr).toBe(2)
+      expect(r.stderr, why).toContain(why)
+      expect(existsSync(out), why + " 拒签了却写出清单").toBe(false)
+    }
+  }, T)
 })
 
 describe("文档与口径(issue #27)", () => {
@@ -1057,8 +1377,22 @@ describe("文档与口径(issue #27)", () => {
     }
     const gate = at("if got_name != NAME:")
     for (const later of ["with open(a.exe", "cred(", "git_nocred(", "uploads.github.com"]) expect(gate, "文件名断言要排在 " + later + " 之前").toBeLessThan(at(later))
+    // v1.2.94:--update-zip 的纯本地前置闸(文件名/PK/BUILD_INFO 版本标签/不分卷/notes 十六进制)也都在碰 git 之前
+    for (const g of ["if got_slim_name != SLIM_UPDATE_NAME:", "if len(slim_blob) < 2 or slim_blob[:2] != b\"PK\":",
+                     "binfo = read_zip_build_info(a.update_zip)", "if volume_plan(len(slim_blob)):", "if HEX_ANY_RE.search(notes):"]) {
+      expect(at(g), "程序更新包前置闸找不到:" + g).toBeGreaterThan(gate)
+      expect(at(g), "前置闸要排在 git_nocred/凭据之前:" + g).toBeLessThan(at("git_nocred("))
+      expect(at(g), "前置闸要排在凭据之前:" + g).toBeLessThan(at("cred("))
+    }
+    // tag 解析后、任何远端操作/签名之前要核程序更新包 BUILD_INFO.commit == 本地 tag 提交
+    expect(at('if str(binfo.get("commit") or "") != local_sha:')).toBeGreaterThan(at('local_sha = git_nocred(["rev-parse", tag]'))
+    expect(at('if str(binfo.get("commit") or "") != local_sha:')).toBeLessThan(at('for remote in ("gitee", "origin"):'))
     // 清单的核对(manifest_problems)必须排在清单上传之前
-    expect(at("bad = manifest_problems(mpath, blob, tag)")).toBeLessThan(at("releases/{rid}/assets?name={MANIFEST_NAME}"))
+    expect(at("bad = manifest_problems(mpath, blob, tag, slim_blob=slim_blob, extras=extras)")).toBeLessThan(at("releases/{rid}/assets?name={MANIFEST_NAME}"))
+    // 签清单时同时签 slim 项、提交钉在本地 tag 提交上、三项运行环境登记一并传入
+    expect(src).toContain('"--update-zip", a.update_zip, "--version", tag, "--commit", local_sha,')
+    expect(src).toContain('"--forge-tree", extras["forgeTree"], "--git-sha256", extras["gitSha256"],')
+    expect(src).toContain('"--engine-sha256", extras["engineSha256"], "--out", mpath]')
     // 码云分卷(v1.2.90 起):装得下传整包,装不下按切法切成几卷传(先清掉同一个整包名下的旧卷);
     // 带分卷的发行版上,码云的清单换「分卷清单」的名字放(标准名的那份一并删掉:老客户端会因此整体拒装)
     expect(at("plan = volume_plan(len(blob))")).toBeLessThan(at('if any(x.get("name") == NAME for x in have):'))
@@ -1069,6 +1403,29 @@ describe("文档与口径(issue #27)", () => {
     // 传 GitHub 的那一次要给够时间(整次发送的总预算,不是「多久没动静」)
     expect(src).toContain("EXE_UPLOAD_TIMEOUT = 7200")
     expect(src).toMatch(/ctype="application\/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT\)/)
+    // v1.2.94:Program update package uploaded on both mirrors (GitHub asset + Gitee whole attachment in both layouts)
+    expect(src).toContain("return gh_upload_asset(SLIM_UPDATE_NAME, slim_blob)")
+    expect(src).toContain("if x.get(\"name\") == SLIM_UPDATE_NAME or volume_no(x.get(\"name\"), SLIM_UPDATE_NAME):")
+    expect(src).toContain("multipart(tok, SLIM_UPDATE_NAME, slim_blob)")
+    expect(src).toContain("VOLUMES_MANIFEST_NAME, SLIM_UPDATE_NAME)")
+  })
+  test("v1.2.94 程序更新包的名字只有一个口径:客户端、签名工具、发布/核对脚本、release_tls 说的是同一个", () => {
+    expect(UPDATE_TRUST.slimAsset).toBe(SLIM_NAME)
+    expect(read("workbench/release_tls.py")).toContain('SLIM_UPDATE_NAME = "' + SLIM_NAME + '"')
+    expect(read("workbench/update_sign.cjs")).toContain('const SLIM_NAME = "' + SLIM_NAME + '"')
+    for (const f of ["workbench/publish_release.py", "workbench/check_release_state.py"]) {
+      expect(read(f), f + " 没引用 release_tls.SLIM_UPDATE_NAME").toContain("SLIM_UPDATE_NAME")
+    }
+    expect(read("workbench/check_release_state.py")).toContain("SLIM_NAME = SLIM_UPDATE_NAME")
+    // notes-1.2.94.md 不许含 64 位十六进制串(老客户端会把它当 Setup.exe 的哈希)
+    const notes94 = read("workbench/notes-1.2.94.md")
+    expect(notes94).not.toMatch(/[0-9a-fA-F]{64}/)
+    expect(read("package.json")).toContain('"version": "1.2.94"')
+    // build_payload --update-out:在 verify 全绿后才原样复制,并先删旧产物
+    const bp = read("workbench/build_payload.py")
+    expect(bp).toContain('ap.add_argument("--update-out"')
+    expect(bp).toContain("shutil.copyfile(a.out, upd)")
+    expect(bp.indexOf("shutil.copyfile(a.out, upd)")).toBeGreaterThan(bp.indexOf("count, missing, small, leaked, clobber, outside = verify(a.out)"))
   })
   test("make-setup-iexpress.py 的 --out 帮助与出包提醒都点明精确名;verify-security.cjs 的演练走 drill-sign", () => {
     const mk = read("workbench/make-setup-iexpress.py")

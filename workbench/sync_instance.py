@@ -74,7 +74,18 @@ def main():
         print("读版本失败:", e)
     studio = os.path.join(INST, "wb-studio.mjs")
     lib = os.path.join(INST, "wb-agent-lib.mjs")
-    txt = open(studio, encoding="utf-8").read() + open(lib, encoding="utf-8").read()
+    # 拆分 #23 后页面模板在 src/studio/pages/、更新在 src/studio/update.mjs:标记核对要连 src/studio 下的模块一起读
+    studio_src = open(studio, encoding="utf-8").read()
+    lib_src = open(lib, encoding="utf-8").read()
+    studio_mods_dir = os.path.join(INST, "src", "studio")
+    mod_src = ""
+    for cur, _dirs, files in os.walk(studio_mods_dir):
+        for f in sorted(files):
+            if f.endswith(".mjs"):
+                mod_src += open(os.path.join(cur, f), encoding="utf-8").read()
+    update_path = os.path.join(studio_mods_dir, "update.mjs")
+    update_src = open(update_path, encoding="utf-8").read() if os.path.isfile(update_path) else ""
+    txt = studio_src + lib_src + mod_src
     markers = {
         # 本轮(issue #1-#7)装上去必须能看到这些
         "外发写确认队列": "/api/approvals" in txt,
@@ -85,7 +96,7 @@ def main():
         "引擎随机密码": "engine-auth.json" in txt,
         "老配置启动自愈": "upgradeEnginePermission" in txt,
         "底座页门禁说明": "gateNote" in txt,
-        "更新状态在模块作用域": txt.index("const updateState = {") < txt.index("const srv = createServer"),
+        "更新状态在模块作用域": "const updateState = {" in update_src and "const srv = createServer" in studio_src,
     }
     print("实例内代码标记:", markers)
     if not all(markers.values()) or not ver:

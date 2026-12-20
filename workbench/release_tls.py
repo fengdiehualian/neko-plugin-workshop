@@ -239,6 +239,12 @@ GITEE_ATTACHMENT_MAX = 100 * 1024 * 1024
 # 它平时先核 GitHub 那份、验过就不再看码云这份,要到「GitHub 的清单取不到」时才会撞上,而那种网络下正是码云该顶用的时候。
 # 老客户端不认这个新名字,有分卷的发行版上就不会出这件事。所以同一个码云发行版上分卷与标准名的清单不能并存。
 VOLUMES_MANIFEST_NAME = "N.E.K.O.PluginWorkshop-Manifest-volumes.json"
+# 程序更新包(「瘦身包」,v1.2.94 起):只含程序本体(与 Setup.exe 内嵌的 payload.zip 逐字节相同,约 41 MB),
+# 给已经装好运行时/引擎/语料/便携 git 的新客户端在工坊里更新用,不走 Setup.exe 外壳、也不改用户机器上的那些部分。
+# 名字是硬约束:不能命中已发布老客户端挑绿色包的 /payload|setup|workshop/i,也不能命中平台正则
+# /linux|darwin|macos|arm64|aarch64/i —— 否则老客户端会选中它,再拿清单里 Setup.exe 的资产名去核,整体拒装。
+# 与客户端 wb-agent-lib.mjs 的 UPDATE_TRUST.slimAsset / update_sign.cjs / publish_release.py / check_release_state.py 是同一个名字。
+SLIM_UPDATE_NAME = "N.E.K.O.Workbench-Update.zip"
 
 
 def volume_plan(total, vmax=None):

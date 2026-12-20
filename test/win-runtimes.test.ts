@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { isOtherPlatformAsset, pickReleaseAsset } from "../wb-agent-lib.mjs"
+import { isOtherPlatformAsset, pickReleaseAsset, SLIM_UPDATE_NAME } from "../wb-agent-lib.mjs"
 
 // Windows 首装的运行时包 NEKO-runtimes-win-x64.zip(workbench/build_win_runtimes.py 组装)、把它钉进安装器的
 // make-setup-iexpress.py,以及 start.cmd 的新守卫。
@@ -266,6 +266,23 @@ describe("来源登记 workbench/win_bundle.json(钉死主会话查好的地址�
     expect(oldPick([{ name: "payload.zip" }, setup])?.name).toBe("payload.zip")
     expect(pickReleaseAsset([{ name: "payload.zip" }, rt, setup])?.name).toBe("payload.zip")
   })
+  test("v1.2.94 程序更新包的名字也不许撞上老客户端挑资产的正则:老客户端仍选 Setup.exe/分卷,新客户端按精确名才认它", () => {
+    expect(SLIM_UPDATE_NAME).toBe("N.E.K.O.Workbench-Update.zip")
+    expect(SLIM_UPDATE_NAME).not.toMatch(/payload|setup|workshop/i)
+    expect(isOtherPlatformAsset(SLIM_UPDATE_NAME)).toBe(false)
+    const setup = { name: "N.E.K.O.PluginWorkshop-Setup.exe", browser_download_url: "https://example.invalid/setup.exe", size: 40_000_000 }
+    const slim = { name: SLIM_UPDATE_NAME, browser_download_url: "https://example.invalid/" + SLIM_UPDATE_NAME, size: 41_000_000 }
+    const manifest = { name: "N.E.K.O.PluginWorkshop-Manifest.json" }
+    // ≤v1.2.84 的老客户端(v1.2.84 的 wb-studio.mjs 原样)与 v1.2.87–v1.2.93 的 pickReleaseAsset
+    const oldPick = (assets: { name: string }[]) =>
+      assets.find((a) => /\.zip$/i.test(a.name) && /payload|setup|workshop/i.test(a.name)) || assets.find((a) => /\.exe$/i.test(a.name))
+    for (const order of [[slim, manifest, setup], [setup, manifest, slim], [slim, setup]]) {
+      expect(oldPick(order)?.name, "老客户端必须仍选 Setup.exe").toBe(setup.name)
+      expect(pickReleaseAsset(order)?.name, "pickReleaseAsset 保持旧口径").toBe(setup.name)
+    }
+    expect(oldPick([slim, manifest])).toBeUndefined()
+    expect(pickReleaseAsset([slim, manifest])).toBeUndefined()
+  })
 })
 
 describe("打包口径:新文件该不该进包", () => {
@@ -408,7 +425,8 @@ describe("安装器 make-setup-iexpress.py:运行时包与随包三件是必填�
     expect(bp).toContain('("workbench/unpack_xz.py", 4_000),')
   })
   test("两个发布页的仓库与工坊自己更新用的那两个一致;下载顺序是码云在前、GitHub 在后", () => {
-    const studio = read("wb-studio.mjs")
+    // 拆分 #23:GH_REPO/GITEE_REPO 搬到了 src/studio/update.mjs
+    const studio = read("src/studio/update.mjs")
     expect(studio).toContain('const GH_REPO = "fengdiehualian/neko-plugin-workshop"')
     expect(studio).toContain('const GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"')
     expect(src).toContain('GH_REPO = "fengdiehualian/neko-plugin-workshop"')
@@ -425,8 +443,8 @@ describe("安装器 make-setup-iexpress.py:运行时包与随包三件是必填�
     }
     expect(read("使用说明.txt")).toContain("不接受普通参数")
     expect(src).toContain("IExpress 外壳不接受普通参数")
-    // 工坊自己的内置更新也是不带参数启动安装器的
-    expect(read("wb-studio.mjs")).toContain('`"${sys}\\\\cmd.exe" /c start "" /wait "${filePath}"`')
+    // 工坊自己的内置更新也是不带参数启动安装器的(scheduleApply 拆分 #23 起在 src/studio/update.mjs)
+    expect(read("src/studio/update.mjs")).toContain('`"${sys}\\\\cmd.exe" /c start "" /wait "${filePath}"`')
   })
 })
 

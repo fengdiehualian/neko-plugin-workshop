@@ -35,7 +35,7 @@
 ├── wb-studio.mjs         # 网页服务(对话 UI/多会话/设置/归档/主题)
 ├── wb-agent-lib.mjs      # 无人值守 Agent 驱动(v1/v2 引擎双协议)
 ├── src/index.ts          # 生成→check→build 闭环内核 + 错误解析器
-├── src/studio/           # 网页服务拆出来的运行期模块(配置、工具、试运行沙箱的事件解析与进程管理)
+├── src/studio/           # 网页服务拆出来的运行期模块(配置、工具、页面模板、内置更新、试运行沙箱的事件解析与进程管理)
 ├── packs/                # 模板 + 插件规范 skill(官方文档快照 + 市场写法分析;页数由脚本运行时数,不写死)
 ├── experts/              # 配套专家团(WorkBuddy/CodeBuddy 专家包,可导入自己的 Agent 底座)
 ├── market-corpus/        # 官方市场插件源码 + 本机补采(Agent 的学习语料;数量运行 `node workbench/corpus_stats.cjs`)
@@ -80,16 +80,17 @@ bun cli.mjs scaffold neko-plugin reminder \
 bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 ```
 
-### 四道门禁(改坏了必须当场拦住)
+### 五道门禁(改坏了必须当场拦住)
 
 | 门禁 | 命令 | 抓什么 |
 |---|---|---|
 | 单元测试 | `bun test` | 提示词拼装、底座参数/输出解析、重试与熔断判定、规则编号与文档口径一致性、更新包校验判定、外发写判定 |
 | 静态交叉检查 | `python tools/static_check.py` | 页面元素 id、前端 fetch 有没有对应路由、HTML 标签/面板嵌套(更新页签隐形那类 bug) |
 | 语法门禁 | `python tools/syntax_check.py` | py/json/toml/mjs/sh/yml 语法 + TSX 批量转译 |
+| 插件规范符合性 | `python tools/plugin_conformance.py test/fixtures/conformance_plugin`(CI 另渲染三个模板后一起检查) | C1–C14:清单必填/入口类/SDK 范围/tests/发布工作流/i18n/UI/卫生等 |
 | 页面体检 | `node tools/check-page.mjs --mutate` | 真 Chrome 真点击(用例数以命令输出为准;未配置时的首配页另有一组):更新弹窗进度与 SHA256 校验标记、外发写确认卡能否点拒绝、专家团会诊卡片、引导页「探测可用模型」按钮、403 token 失效自愈 reload… |
 
-前三道在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点;
+单元测试、静态交叉检查、语法门禁与插件规范符合性在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点;
 issue #29 起 ubuntu 与 Windows 两个 runner 各跑一遍,Windows 那份在检出前先关掉 git 的换行转换);
 页面体检要起本地实例,发版前手跑。安全相关的端到端复验(引擎随机密码、确认队列、更新包校验)
 用 `node tools/verify-security.cjs`,对**隔离实例**跑,绝不碰用户真实安装实例。
@@ -100,8 +101,9 @@ issue #29 起 ubuntu 与 Windows 两个 runner 各跑一遍,Windows 那份在检
 ```powershell
 python -I -B workbench/build_win_runtimes.py --out build/NEKO-runtimes-win-x64.zip   # 运行时包:bun + Python + _site(来源与哈希登记在 workbench/win_bundle.json);运行时没变就沿用上一版发布的那一份
 python -I -B workbench/build_extras.py --tag vX.Y.Z --out-dir build/extras            # 随包三件:OpenCode 引擎、市场语料、便携版 git(workbench/extras_bundle.json)
-python workbench/build_payload.py --tag vX.Y.Z                                        # 组装 build\payload.zip(源码+_zcode,缺件当场报错)
+python workbench/build_payload.py --tag vX.Y.Z --out build\payload.zip --update-out build\N.E.K.O.Workbench-Update.zip   # 组装载荷与程序更新包(同一份字节,只含程序本体,缺件当场报错)
 python workbench/make-setup-iexpress.py --zip build/payload.zip --runtimes build/NEKO-runtimes-win-x64.zip --extras build/extras --out build/N.E.K.O.PluginWorkshop-Setup.exe
+python workbench/publish_release.py --notes workbench/notes-vX.Y.Z.md --exe build/N.E.K.O.PluginWorkshop-Setup.exe --update-zip build/N.E.K.O.Workbench-Update.zip
 ```
 
 v1.2.89 起(用户 2026-12-08 定「把所有要用到的全部放进 exe」「码云先不管」)`Setup.exe` 里带着全部五样:载荷、运行时包、OpenCode 引擎、市场语料、
@@ -127,7 +129,17 @@ v1.2.89 及以前的客户端会把 `.partN` 当候选,拿第一卷去核标准�
 老客户端不认这个新名字,所以同一个码云发行版上分卷与标准名的清单不能并存(`publish_release.py` 按这个规矩放,`check_release_state.py` 逐卷下回核对并查这一条)。
 只能访问码云、工坊还是 v1.2.89 或更早的用户要先手动更新一次到 v1.2.90(码云发布页的说明里写了怎么把分卷拼回去),之后就能在工坊里更新。
 发版前拿 v1.2.84 / v1.2.87 / v1.2.88 / v1.2.89 四个版本的**真实更新代码**对着这个布局演练过(能访问两个发布页的照常更新、能从码云下分卷;只通码云的被挡;GitHub 的清单取不到时按双渠道互证放行),做法和结论记在 `workbench/notes-1.2.90.md`。
-工坊的内置更新下的是整包,以后每次更新都下 230 MB 上下。引擎与语料两个 `.tar.xz` 由 `workbench/unpack_xz.py` 用运行时里的 Python 解(Windows 自带的 tar 解不了 xz),
+工坊的内置更新从 v1.2.94 起**瘦身**:发布页上多放一个程序更新包 `N.E.K.O.Workbench-Update.zip`(约 40 MB,只含程序本体,
+与 `Setup.exe` 内嵌的 `payload.zip` 逐字节相同:源码 + `_zcode` 三件 + 两份许可 + 图标 + `unpack_xz.py` + `BUILD_INFO.json`,
+不含 runtime/ workspace/ 配置/ 引擎/ 语料/ 便携 git)。新客户端在运行环境对得上(运行时齐全、引擎不小于 100 MB、语料在、
+便携 git 与 plugin-forge 标记与签名清单 `slim.extras` 一致)时优先下这个整包(码云上也是整包附件、不分卷),用 `tar.exe -xf`
+覆盖程序文件,不碰 `runtime/`、`workspace/`、`wb-studio.config.json`;首次安装、老客户端和需要补随包三件/刷新 plugin-forge 时
+仍走 230 MB 上下的 `Setup.exe`(GitHub 整包 / 码云分卷)。瘦身包的名字不命中已发布老客户端挑绿色包的正则
+`/payload|setup|workshop/i`(也不命中平台正则),老客户端看不到它、仍按原规则选 `Setup.exe` 或分卷。
+签名清单的 `slim` 项(资产名/体积/SHA256 与三项运行环境登记)与顶层 Setup.exe 字段一起被 ed25519 签名;不传 `--update-zip` 时
+清单字节与以前完全一致,老客户端忽略多出的 `slim` 键。清单里没有 `slim` 项或渠道上的瘦身包对不上时,新客户端只让瘦身轨道不可用、
+回退同一张签名清单顶层的完整包;签名错/版本不符/清单结构坏仍整体拒装。发布说明正文里仍只有 `Setup.exe` 的唯一 SHA256,
+`publish_release.py` 会拒绝 notes 文件里出现任何 64 位十六进制串。引擎与语料两个 `.tar.xz` 由 `workbench/unpack_xz.py` 用运行时里的 Python 解(Windows 自带的 tar 解不了 xz),
 所以安装顺序是先装运行时。语料 129 个目录的许可情况逐个列在 `THIRD_PARTY_NOTICES.md`(其中 84 个没有可识别的许可证文件),分发它是用户在知悉后定的。
 
 (旧 `make-exe.ps1` 依赖 csc.exe,新版环境里被安全策略拦,已改用 Windows 自带的 IExpress 打 SFX。
@@ -143,9 +155,12 @@ IExpress 外壳不接受普通参数:把文件夹拖到 `Setup.exe` 上只会报
 `publish_release.py` 和 `update_sign.cjs` 遇到别的名字直接拒绝、退出码 2。
 
 发布端自己的核对也都用这把内置公钥,不拿发布机本地的 `.pub` 自圆其说:`publish_release.py` 签完清单、上传之前,会核清单里的
-哈希、体积、资产名与手里的安装包一致,并用内置公钥验一遍签;发完再跑 `python -I workbench/check_release_state.py`(需要 node),
-它会把两端的资产下回来核:清单都在、都验得过签,清单里的哈希和体积等于那一端的安装包(有本地安装包时也等于本地的)。
-哪一条没过都单独列一行,并以退出码 1 结束。
+哈希、体积、资产名与手里的安装包一致(以及 `slim` 项与瘦身包、仓库里的 `extras_bundle.json` / `forge-pin.json` / `corpus.lock.json`
+登记一致),并用内置公钥验一遍签;发完再跑 `python -I workbench/check_release_state.py --update-zip build\N.E.K.O.Workbench-Update.zip`
+(需要 node),它会把两端的资产下回来核:清单都在、都验得过签,清单里的哈希和体积等于那一端的安装包(有本地安装包时也等于本地的),
+瘦身包精确名唯一、没有瘦身分卷、体积/SHA 与清单 `slim` 项和本地基准一致。哪一条没过都单独列一行,并以退出码 1 结束。
+发布后发现瘦身包有问题时,从两端发布页删掉 `N.E.K.O.Workbench-Update.zip` 即可:新客户端看不到它就会回退同一张签名清单顶层的
+`Setup.exe`(整包或分卷),老客户端不受影响,不用重签清单,也不要移动已发布的 tag。
 
 #### 安装包本身的 Authenticode 签名
 

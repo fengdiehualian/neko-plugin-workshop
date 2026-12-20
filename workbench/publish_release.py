@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys  # 结尾要 sys.exit(main()):GitHub 抖动时不再装作发布成功
@@ -22,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 
 GH = ("fengdiehualian", "neko-plugin-workshop")
 GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
@@ -46,7 +48,7 @@ from release_tls import run_git as git_tls_run  # noqa: E402
 from release_tls import manifest_claims, verify_manifest  # noqa: E402
 # 码云分卷(v1.2.90 起):切法、卷名、上限都只在 release_tls 定义一份 —— 这里照它切,check_release_state.py 照它核
 from release_tls import (volume_plan, volume_name, volume_no,  # noqa: E402
-                         GITEE_ATTACHMENT_MAX, VOLUME_MAX, VOLUMES_MANIFEST_NAME)
+                         GITEE_ATTACHMENT_MAX, VOLUME_MAX, VOLUMES_MANIFEST_NAME, SLIM_UPDATE_NAME)
 
 _opener_ctx = make_context()
 op = urllib.request.build_opener(
@@ -77,13 +79,66 @@ def refuse(code, text):
     raise SystemExit(code)
 
 
-def manifest_problems(mpath, blob, version, pub_file=""):
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+HEX_ANY_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+
+
+def norm_ver(v):
+    return re.sub(r"^v", "", str(v or ""), flags=re.I)
+
+
+def read_zip_build_info(zip_path):
+    """读程序更新包里的 BUILD_INFO.json;读不到/不是 JSON 就抛 ValueError。"""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            raw = z.read("BUILD_INFO.json")
+        info = json.loads(raw.decode("utf-8"))
+        if not isinstance(info, dict):
+            raise ValueError("BUILD_INFO.json 不是对象")
+        return info
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("读不到程序更新包里的 BUILD_INFO.json:%s" % str(e)[:140])
+
+
+def repo_extras(repo_dir=None):
+    """从仓库登记读三项运行环境哈希(签进清单 slim.extras;客户端据此核本机运行时/引擎/语料/便携 git 能否走瘦身包)。
+    口径与 make-setup-iexpress.py extras_names() 相同:extras_bundle.json 的 git.sha256 与 engine.files 里 .exe 的 sha256,
+    forge 树哈希取 forge-pin.json 的 computedHash 并与 corpus.lock.json 的 plugin-forge 条目交叉核对;统一小写。"""
+    rd = repo_dir or REPO_DIR
+    ex_path = os.path.join(rd, "workbench", "extras_bundle.json")
+    pin_path = os.path.join(rd, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references", "forge-pin.json")
+    lock_path = os.path.join(rd, "market-corpus", "corpus.lock.json")
+    try:
+        with open(ex_path, encoding="utf-8") as f:
+            items = json.load(f)["items"]
+        engine_exe = [x for x in items["engine"]["files"] if str(x.get("path") or "").endswith(".exe")]
+        if len(engine_exe) != 1:
+            raise ValueError("extras_bundle.json 的 items.engine.files 里应正好有一个 .exe,现在 %d 个" % len(engine_exe))
+        engine_sha = str(engine_exe[0].get("sha256") or "").lower()
+        git_sha = str(items["git"].get("sha256") or "").lower()
+        with open(pin_path, encoding="utf-8") as f:
+            pin = json.load(f)
+        with open(lock_path, encoding="utf-8") as f:
+            fentry = json.load(f)["entries"]["plugin-forge"]
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("读不到运行环境登记(extras_bundle.json / forge-pin.json / corpus.lock.json):%s" % str(e)[:140])
+    forge = str(pin.get("computedHash") or "").lower()
+    if not (HEX64_RE.match(forge) and HEX64_RE.match(git_sha) and HEX64_RE.match(engine_sha)):
+        raise ValueError("运行环境登记里的哈希不是 64 位十六进制(forge=%r git=%r engine=%r)" % (forge[:12], git_sha[:12], engine_sha[:12]))
+    if str(fentry.get("computedHash") or "").lower() != forge or fentry.get("commit") != pin.get("commit"):
+        raise ValueError("forge 钉版(forge-pin.json)与语料锁的 plugin-forge 条目对不上(哈希 %s / 锁 %s,提交 %s / 锁 %s)" % (
+            forge[:12], str(fentry.get("computedHash") or "")[:12], str(pin.get("commit") or "")[:12], str(fentry.get("commit") or "")[:12]))
+    return {"forgeTree": forge, "gitSha256": git_sha, "engineSha256": engine_sha}
+
+
+def manifest_problems(mpath, blob, version, pub_file="", slim_blob=None, extras=None, repo_dir=None):
     """签出来的清单能不能发(issue #27)。返回不过的条目,空列表 = 可以发。
 
     以前签完只看上传的 HTTP 码:清单里写的是不是手里这份 exe、签它的钥匙客户端认不认,全链没有一处断言。
     这里在上传前补两道:
       · 内容:清单里的 sha256 / size 必须等于手里这份 exe 的实算值,asset 必须是 NAME,版本必须是这次的 tag
         (客户端 wb-agent-lib.mjs verifyUpdateManifest 逐项都比这几样,任何一样对不上都按「清单不可信」拒装);
+        v1.2.94 起瘦身包项 slim 同理:asset/size/sha256 必须对得上手里的瘦身包,extras 三项必须等于仓库登记实算值;
       · 签名:再用客户端内置公钥独立验一遍 —— 发布机的钥匙与内置公钥不是一对时,清单发出去所有客户端都会拒签。
     pub_file 只有单测(临时钥匙)才给;发布时留空,验的就是客户端内置的那把。"""
     try:
@@ -101,6 +156,34 @@ def manifest_problems(mpath, blob, version, pub_file=""):
         bad.append("SHA256 是 %s,exe 实算是 %s" % (str(m.get("sha256"))[:16], want[:16]))
     if m.get("size") != len(blob):
         bad.append("体积是 %r,exe 实际 %d 字节" % (m.get("size"), len(blob)))
+    slim = m.get("slim")
+    if slim_blob is not None:
+        if not isinstance(slim, dict):
+            bad.append("清单里缺少程序更新包(slim)项")
+        else:
+            if str(slim.get("asset") or "") != SLIM_UPDATE_NAME:
+                bad.append("slim 资产名是 %s,应为 %s" % (slim.get("asset"), SLIM_UPDATE_NAME))
+            want_slim = hashlib.sha256(slim_blob).hexdigest().upper()
+            if str(slim.get("sha256") or "").upper() != want_slim:
+                bad.append("slim SHA256 是 %s,瘦身包实算是 %s" % (str(slim.get("sha256"))[:16], want_slim[:16]))
+            if slim.get("size") != len(slim_blob):
+                bad.append("slim 体积是 %r,瘦身包实际 %d 字节" % (slim.get("size"), len(slim_blob)))
+            ex = slim.get("extras") if isinstance(slim.get("extras"), dict) else {}
+            reg = extras
+            if reg is None:
+                try:
+                    reg = repo_extras(repo_dir)
+                except ValueError as e:
+                    bad.append("运行环境登记读不到:%s" % str(e)[:120])
+                    reg = None
+            for k in ("forgeTree", "gitSha256", "engineSha256"):
+                v = str(ex.get(k) or "").lower()
+                if not HEX64_RE.match(v):
+                    bad.append("slim.extras.%s 不是 64 位十六进制" % k)
+                elif reg is not None and v != str(reg.get(k) or "").lower():
+                    bad.append("slim.extras.%s 与仓库登记实算值不一致(%s… vs %s…)" % (k, v[:12], str(reg.get(k) or "")[:12]))
+    elif isinstance(slim, dict):
+        bad.append("清单含 slim 项,却没有给出瘦身包基准,无从核对")
     ok, said = verify_manifest(mpath, REPO_DIR, pub_file)
     if not ok:
         bad.append("%s验签不过:%s" % ("指定公钥 " + pub_file if pub_file else "客户端内置公钥", said))
@@ -131,6 +214,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--notes", required=True, help="更新说明 markdown")
+    ap.add_argument("--update-zip", required=True, dest="update_zip",
+                    help="程序更新包(只含程序本体,约 40 MB):文件名必须是 %s" % SLIM_UPDATE_NAME)
     ap.add_argument("--title", default="")
     ap.add_argument("--allow-tag-move", action="store_true", dest="allow_tag_move",
                     help="允许把 tag 挪到新提交:仅当**两端都没有引用该 tag 的 release** 时才生效"
@@ -145,6 +230,10 @@ def main():
         refuse(2, "!! --exe 的文件名必须是 %s,现在是 %s\n"
                   "   上传名、签名清单里的资产名和客户端认的都是这个精确名,别的名字发出去所有客户端都会拒装。\n"
                   "   请用 make-setup-iexpress.py --out build\\%s 重新出包再发。" % (NAME, got_name, NAME))
+    got_slim_name = os.path.basename(a.update_zip)
+    if got_slim_name != SLIM_UPDATE_NAME:
+        refuse(2, "!! --update-zip 的文件名必须是 %s,现在是 %s\n"
+                  "   客户端按这个精确名找程序更新包(瘦身包);请用 build_payload.py --update-out build\\%s 生成。" % (SLIM_UPDATE_NAME, got_slim_name, SLIM_UPDATE_NAME))
     try:
         with open(a.exe, "rb") as f:
             blob = f.read()
@@ -157,14 +246,50 @@ def main():
         refuse(2, "!! 读不到更新说明 %s:%s" % (a.notes, e))
     except UnicodeDecodeError:
         refuse(2, "!! 更新说明 %s 不是 UTF-8 编码:用编辑器「另存为 → UTF-8」重存一份再发" % a.notes)
+    # 老客户端在拿不到资产摘要时取发布正文里第一个 64 位十六进制串当 Setup.exe 的 SHA256。
+    # 正文只许有脚本末尾追加的那一个(Setup.exe 的);notes 里出现任何 64 位串(哪怕是瘦身包的哈希)直接拒发。
+    if HEX_ANY_RE.search(notes):
+        refuse(2, "!! 更新说明里出现了 64 位十六进制串(哈希)。\n"
+                  "   老客户端会取正文第一个 SHA256 当安装包哈希;正文里只由脚本在末尾追加 Setup.exe 的那一个,\n"
+                  "   notes 文件里不许写任何哈希(程序更新包的哈希也不要写)。删掉后重发。")
+    try:
+        with open(a.update_zip, "rb") as f:
+            slim_blob = f.read()
+    except OSError as e:
+        refuse(2, "!! 读不到程序更新包 %s:%s" % (a.update_zip, e))
+    if len(slim_blob) < 2 or slim_blob[:2] != b"PK":
+        refuse(2, "!! 程序更新包不是 zip(缺 PK 头):%s" % a.update_zip)
+    if not (len(slim_blob) < len(blob)):
+        refuse(2, "!! 程序更新包(%d 字节)应小于安装包(%d 字节):它只含程序本体,不是完整安装包" % (len(slim_blob), len(blob)))
     ver = json.load(open(os.path.join(REPO_DIR, "package.json"), encoding="utf-8"))["version"]
     tag = f"v{ver}"
+    # 程序更新包与本次发布同源的前置闸(纯 zip 内字符串,还没碰 git / 凭据 / 网络):版本与标签
+    try:
+        binfo = read_zip_build_info(a.update_zip)
+    except ValueError as e:
+        refuse(2, "!! " + str(e))
+    if norm_ver(binfo.get("version")) != norm_ver(ver) or str(binfo.get("ref") or "") != tag:
+        refuse(2, "!! 程序更新包里的 BUILD_INFO 与本次发布对不上:包内 version=%s ref=%s,期望 v%s / %s\n"
+                  "   先用 build_payload.py --tag %s 重出载荷与程序更新包再发(别拿旧包凑数)。"
+                  % (binfo.get("version"), binfo.get("ref"), ver, tag, tag))
+    # 瘦身包约 40 MB,远小于码云单个附件上限:必须整包上传、不分卷;万一超了直接拒发而不是悄悄切 .partN
+    if volume_plan(len(slim_blob)):
+        refuse(2, "!! 程序更新包 %s 字节超过码云单个附件分卷上限(%s 字节):瘦身包必须整包上传、不分卷,拒绝发布"
+                  % (format(len(slim_blob), ","), format(VOLUME_MAX, ",")))
+    try:
+        extras = repo_extras()
+    except ValueError as e:
+        refuse(2, "!! 运行环境登记读不到,无法签 slim.extras:%s" % str(e)[:200])
     # 大小与哈希都从同一份字节里算:发布说明、上传的资产、后面核对清单,说的必须是同一份东西
     size = len(blob)
     sha = hashlib.sha256(blob).hexdigest().upper()
+    slim_size = len(slim_blob)
+    slim_sha = hashlib.sha256(slim_blob).hexdigest().upper()
     body = notes + f"\n\n## 校验\n\n- 大小:{size:,} 字节\n- SHA256:`{sha}`\n"
+    if len(HEX_ANY_RE.findall(body)) != 1:
+        refuse(2, "!! 发布正文里的 64 位十六进制串不是恰好一个(Setup.exe 的 SHA256),拒绝发布")
     title = a.title or f"{tag} 安装包"
-    print(f"发布 {tag}  {size:,} 字节  {sha}")
+    print(f"发布 {tag}  {size:,} 字节  {sha}  程序更新包 {slim_size:,} 字节  {slim_sha}")
 
     # 1) tag —— issue #11:不再 `tag -f` + `push -f` 重写已发布的 tag。
     #    已装好的客户端按同名 tag 比对内容,tag 被挪动就等于「同一个版本号换了包」,
@@ -181,6 +306,12 @@ def main():
         # GitHub 遇到不存在的 tag_name 会拿默认分支的 HEAD 替它建一个,发出去的包和 tag 指的提交就对不上了。
         refuse(2, "!! 在本地打不出 tag %s:%s" % (tag, last_line(made.stderr) or last_line(made.stdout) or "git 没有输出"))
     print(f"  本仓库 {tag} → {local_sha[:7]}")
+    # 程序更新包必须出自 tag 指向的那个提交(防止旧载荷/别处构建的包混进来):在 tag 解析(必要时创建)之后、
+    # 任何远端 ls-remote / push / 上传 / 签名之前核。
+    if str(binfo.get("commit") or "") != local_sha:
+        refuse(2, "!! 程序更新包 BUILD_INFO.commit(%s)与本地 tag %s 指向的提交(%s)不一致,拒绝发布\n"
+                  "   先确保 tag 指向包含本版本的提交,再用 build_payload.py --tag %s 重出载荷与程序更新包。"
+                  % (str(binfo.get("commit") or "")[:12], tag, local_sha[:12], tag))
 
     def remote_tag_sha(remote):
         # ls-remote 输出是 "<sha>\trefs/tags/<tag>"[annotated 还会多一行 ^{}]:
@@ -257,30 +388,37 @@ def main():
             if code not in (200, 201) or not isinstance(rel, dict) or not rel.get("id"):
                 return "建 release 失败 HTTP %s %s" % (code, str(rel)[:160])
             rid = rel["id"]
-        code, assets = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets", headers=H)
-        same = [a for a in (assets if isinstance(assets, list) else []) if isinstance(a, dict) and a.get("name") == NAME]
-        # 同名资产不算数:必须是 state == "uploaded" 且 size 与本地文件一致。上传中断留下的 starter / 旧版本留下的
-        # 不同字节的同名文件,不删掉就会让重跑以为「已存在」而跳过,发布页上挂着坏包。
-        good = [a for a in same if a.get("state") == "uploaded" and a.get("size") == len(blob)]
-        if good:
-            print("  GitHub 资产已存在(state=uploaded,size=%s 字节一致)" % format(len(blob), ","))
-        else:
+
+        def gh_upload_asset(name, data):
+            code, assets = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets", headers=H)
+            same = [a for a in (assets if isinstance(assets, list) else []) if isinstance(a, dict) and a.get("name") == name]
+            # 同名资产不算数:必须是 state == "uploaded" 且 size 与本地文件一致。上传中断留下的 starter / 旧版本留下的
+            # 不同字节的同名文件,不删掉就会让重跑以为「已存在」而跳过,发布页上挂着坏包。
+            good = [a for a in same if a.get("state") == "uploaded" and a.get("size") == len(data)]
+            if good:
+                print("  GitHub 资产已存在(state=uploaded,size=%s 字节一致):%s" % (format(len(data), ","), name))
+                return ""
             if same:
-                print("  GitHub 同名资产不可用,先删再传:", "; ".join(
+                print("  GitHub 同名资产 %s 不可用,先删再传:" % name, "; ".join(
                     "id=%s state=%s size=%s" % (a.get("id"), a.get("state"), a.get("size")) for a in same))
                 for a in same:
                     dc, dres = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/assets/{a.get('id')}",
                                     method="DELETE", headers=H)
                     if dc not in (200, 204):
                         return "删除不可用的同名资产失败 HTTP %s %s" % (dc, str(dres)[:120])
-            c, res = call(f"https://uploads.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets?name={NAME}",
-                          raw=blob, method="POST", ctype="application/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT)
-            print("  GitHub 上传:", c, (res or {}).get("size") if isinstance(res, dict) else str(res)[:80])
+            c, res = call(f"https://uploads.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets?name={name}", raw=data, method="POST", ctype="application/octet-stream", headers=H, timeout=EXE_UPLOAD_TIMEOUT)
+            print("  GitHub 上传 %s:" % name, c, (res or {}).get("size") if isinstance(res, dict) else str(res)[:80])
             if c not in (200, 201):
-                return "资产上传失败 HTTP %s %s" % (c, str(res)[:160])
-            if not isinstance(res, dict) or res.get("state") != "uploaded" or res.get("size") != len(blob):
-                return "资产上传后核对未通过 HTTP %s %s" % (c, str(res)[:160])
-        return ""
+                return "资产 %s 上传失败 HTTP %s %s" % (name, c, str(res)[:160])
+            if not isinstance(res, dict) or res.get("state") != "uploaded" or res.get("size") != len(data):
+                return "资产 %s 上传后核对未通过 HTTP %s %s" % (name, c, str(res)[:160])
+            return ""
+
+        # 顺序:先两资产(Setup.exe 整包、程序更新包),签名清单最后传(do_manifest 里做)
+        err = gh_upload_asset(NAME, blob)
+        if err:
+            return err
+        return gh_upload_asset(SLIM_UPDATE_NAME, slim_blob)
 
     fails = []
     for attempt in range(1, 7):
@@ -350,17 +488,27 @@ def main():
                 print("  Gitee 上传 %s(%s 字节):" % (vname, format(ln, ",")), c)
                 if c not in (200, 201):
                     return "分卷 %s 上传失败 HTTP %s %s" % (vname, c, str(res)[:160])
-            return ""
-        if any(x.get("name") == NAME for x in have):
-            print("  Gitee 附件已存在(先删后传)")
-            for x in have:
-                if x.get("name") == NAME:
-                    gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
-        form, form_type = multipart(tok, NAME, blob)
+        else:
+            if any(x.get("name") == NAME for x in have):
+                print("  Gitee 附件已存在(先删后传)")
+                for x in have:
+                    if x.get("name") == NAME:
+                        gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
+            form, form_type = multipart(tok, NAME, blob)
+            c, res = gitee(f"releases/{gid}/attach_files", raw=form, method="POST", ctype=form_type)
+            print("  Gitee 上传:", c, str(res)[:90])
+            if c not in (200, 201):
+                return "附件上传失败 HTTP %s %s" % (c, str(res)[:160])
+        # v1.2.94:程序更新包(瘦身包)在分卷与整包两种布局下都整包上传(约 40 MB,远小于码云单个附件上限,不分卷)。
+        # 先清掉同名旧附件和可能的 SLIM_NAME.partN 残留(瘦身包必须是整包;旧的坏分卷会让发布页出现同名别件)。
+        for x in have:
+            if x.get("name") == SLIM_UPDATE_NAME or volume_no(x.get("name"), SLIM_UPDATE_NAME):
+                gitee(f"releases/{gid}/attach_files/{x['id']}", method="DELETE")
+        form, form_type = multipart(tok, SLIM_UPDATE_NAME, slim_blob)
         c, res = gitee(f"releases/{gid}/attach_files", raw=form, method="POST", ctype=form_type)
-        print("  Gitee 上传:", c, str(res)[:90])
+        print("  Gitee 上传 %s(%s 字节):" % (SLIM_UPDATE_NAME, format(len(slim_blob), ",")), c, str(res)[:80])
         if c not in (200, 201):
-            return "附件上传失败 HTTP %s %s" % (c, str(res)[:160])
+            return "程序更新包上传失败 HTTP %s %s" % (c, str(res)[:160])
         return ""
 
     for attempt in range(1, 5):
@@ -387,22 +535,24 @@ def main():
             return "找不到 node,无法签清单(设 NODE_BIN)"
         mpath = os.path.join(REPO_DIR, "build", MANIFEST_NAME)
         r = subprocess.run([node, os.path.join(REPO_DIR, "workbench", "update_sign.cjs"), "sign",
-                            "--exe", a.exe, "--version", tag, "--out", mpath],
+                            "--exe", a.exe, "--update-zip", a.update_zip, "--version", tag, "--commit", local_sha,
+                            "--forge-tree", extras["forgeTree"], "--git-sha256", extras["gitSha256"],
+                            "--engine-sha256", extras["engineSha256"], "--out", mpath],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=REPO_DIR)
         print("  签清单:", (r.stdout or "").strip().replace("\n", " | ")[:220] or (r.stderr or "").strip()[:200])
         if r.returncode != 0:
             return "签清单失败:" + " ".join((r.stderr or r.stdout or "").split())[:300]
         if not os.path.isfile(mpath):
             return "签清单退出码 0,却没有写出清单文件:" + mpath
-        # issue #27:签完不等于签对。上传前把清单内容与手里这份 exe 逐项对一遍,
+        # issue #27:签完不等于签对。上传前把清单内容与手里这份 exe、程序更新包逐项对一遍,
         # 再用客户端内置公钥独立验一遍签(不信 update_sign.cjs 单方面的退出码);任何一条不过都不传。
-        bad = manifest_problems(mpath, blob, tag)
+        bad = manifest_problems(mpath, blob, tag, slim_blob=slim_blob, extras=extras)
         if bad:
             return "清单核对不过,没有上传:" + "; ".join(bad)
         with open(mpath, "rb") as f:
             mblob = f.read()
         errs = []
-        # GitHub:作为 release 资产
+        # GitHub:作为 release 资产(签名清单最后传,放在两个资产之后)
         H = {"authorization": "token " + cred("github.com"), "user-agent": "neko", "accept": "application/vnd.github+json"}
         code, rel = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/tags/{tag}", headers=H)
         rid = (rel or {}).get("id") if isinstance(rel, dict) else None
@@ -418,6 +568,14 @@ def main():
             print("  GitHub 清单上传:", c)
             if c not in (200, 201):
                 errs.append("GitHub 清单上传 HTTP %s %s" % (c, str(res)[:120]))
+            elif isinstance(res, dict) and ((res.get("state") not in (None, "uploaded")) or (res.get("size") not in (None, len(mblob)))):
+                errs.append("GitHub 清单上传后核对不一致 HTTP %s state=%s size=%s" % (c, res.get("state"), res.get("size")))
+            else:
+                # 回读资产列表确认清单真的挂上去了、体积一致
+                code, assets2 = call(f"https://api.github.com/repos/{GH[0]}/{GH[1]}/releases/{rid}/assets", headers=H)
+                row = next((x for x in (assets2 if isinstance(assets2, list) else []) if isinstance(x, dict) and x.get("name") == MANIFEST_NAME), None)
+                if not row or (row.get("size") is not None and row.get("size") != len(mblob)) or row.get("state") not in (None, "uploaded"):
+                    errs.append("GitHub 清单回读不一致:%s" % (str(row)[:120] if row else "找不到 " + MANIFEST_NAME))
         # 码云:作为附件。发行版上是分卷时改用「分卷清单」的名字:老客户端(v1.2.89 及以前)会把 .partN 当候选,
         # GitHub 那份清单取不到时会拿第一卷去核码云这份标准名的清单,核不上就整体拒装 ——
         # 所以带分卷的发行版上不能留标准名的清单(两份内容一字不差,只是文件名不同;为什么见 release_tls.VOLUMES_MANIFEST_NAME)
@@ -436,6 +594,15 @@ def main():
             print("  码云清单上传(%s):" % gname, c, str(res)[:80])
             if c not in (200, 201):
                 errs.append("码云清单上传 HTTP %s %s" % (c, str(res)[:120]))
+            else:
+                code, att2 = gitee(f"releases/{gid}/attach_files")
+                hits = [x for x in (att2 if isinstance(att2, list) else []) if isinstance(x, dict) and x.get("name") == gname]
+                if not hits:
+                    errs.append("码云清单回读找不到 %s" % gname)
+                else:
+                    sz = hits[-1].get("size")
+                    if isinstance(sz, int) and sz not in (0, len(mblob)):
+                        errs.append("码云清单回读体积不一致:%s ≠ %d" % (sz, len(mblob)))
         return "; ".join(errs)
 
     try:
@@ -455,7 +622,7 @@ def main():
         print("\n!! 发布未全部完成:%s" % "; ".join(uniq[-2:]))
         print("   两端都是「已存在就改、缺附件就传」的幂等写法,重跑本脚本即可补齐。")
         return 1
-    print("\n双端发布完成:%s(%s 字节)" % (tag, format(size, ",")))
+    print("\n双端发布完成:%s(%s 字节;程序更新包 %s 字节)" % (tag, format(size, ","), format(slim_size, ",")))
     return 0
 
 
