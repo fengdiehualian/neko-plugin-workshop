@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
 import {
@@ -219,5 +219,37 @@ describe("src/studio/projects.mjs", () => {
     expect(b.item.linkId).not.toBe(a.item.linkId)
 
     expect(resolvePresetPluginRef(file, "ext:same_name")).toEqual({ ok: true, pluginRef: `ext:${b.item.linkId}` })
+  })
+
+  test("符号链接别名指向已关联目录时按真实目录去重,只关联一次", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    const realDir = makePlugin(root, "real_plugin", `[plugin]\nid = "real_plugin"\nname = "真实目录"\nversion = "0.1.0"\n`)
+    const aliasDir = join(root, "alias_plugin")
+    symlinkSync(realDir, aliasDir, process.platform === "win32" ? "junction" : "dir")
+
+    const r1 = addLinkedProject(file, realDir)
+    expect(r1.ok).toBe(true)
+    expect(r1.alreadyLinked).toBe(false)
+
+    const r2 = addLinkedProject(file, aliasDir)
+    expect(r2.ok).toBe(true)
+    expect(r2.alreadyLinked).toBe(true)
+    expect(r2.item.slug).toBe(r1.item.slug)
+    expect(loadLinkedProjects(file).items.length).toBe(1)
+  })
+
+  test("关联后 plugin.toml 的 id 被改成非法值时 inspectLinkedProjects 标 validId=false", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    const p = makePlugin(root, "edit_id", `[plugin]\nid = "edit_id"\nname = "可变"\nversion = "0.1.0"\n`)
+    expect(addLinkedProject(file, p).ok).toBe(true)
+
+    writeFileSync(join(p, "plugin.toml"), `[plugin]\nid = "demo-v2"\nname = "可变"\nversion = "0.1.0"\n`, "utf8")
+    const ins = inspectLinkedProjects(file)
+    expect(ins.items.length).toBe(1)
+    expect(ins.items[0].missing).toBe(false)
+    expect(ins.items[0].validId).toBe(false)
+    expect(ins.items[0].warnings.some((w) => w.includes("[plugin].id"))).toBe(true)
   })
 })

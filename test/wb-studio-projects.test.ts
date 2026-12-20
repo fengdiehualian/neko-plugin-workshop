@@ -235,6 +235,13 @@ describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
       expect(listB.items).toEqual([])
       const rawPresets = readFileSync(join(st.dir, "runtime", "sandbox-presets.json"), "utf8")
       expect(rawPresets).toContain(`"ext:${rA.item.linkId}"`)
+
+      // 4. 把 B 的 plugin.toml id 改为非法值 demo-v2:/api/projects 仍显示并标 validId=false,/api/sandbox/targets 不列为可运行目标
+      writeFileSync(join(dirB, "plugin.toml"), `[plugin]\nid = "demo-v2"\nname = "项目B"\nversion = "0.2.0"\n`, "utf8")
+      const projBad = await (await fetch(st.base + "/api/projects")).json() as any
+      expect(projBad.linked[0].validId).toBe(false)
+      const tgBad = await (await fetch(st.base + "/api/sandbox/targets")).json() as any
+      expect(tgBad.items.some((x: any) => x.ref === "ext:demo_same")).toBe(false)
     } finally {
       await st.stop()
       try { rmSync(extRoot, { recursive: true, force: true }) } catch {}

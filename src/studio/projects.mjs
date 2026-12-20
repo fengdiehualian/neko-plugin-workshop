@@ -6,7 +6,7 @@
 
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path"
 import { PLUGIN_ID_RE, readPluginToml } from "./sandbox-runner.mjs"
@@ -33,6 +33,7 @@ const REAL_IO = {
   write: (p, text) => writeFileSync(p, text, "utf8"),
   rename: (from, to) => renameSync(from, to),
   remove: (p) => rmSync(p, { force: true }),
+  realpath: (p) => { try { return realpathSync.native(p) } catch { return resolve(p) } },
   nowIso: () => new Date().toISOString(),
   homeDir: () => homedir(),
   platform: process.platform,
@@ -50,10 +51,10 @@ function stripBom(text) {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
 }
 
-/** 规范化路径用于去重比对:Windows 上忽略大小写。 */
-function pathKey(dir, platform) {
-  const norm = resolve(dir)
-  return platform === "win32" ? norm.toLowerCase() : norm
+/** 规范化路径用于去重比对:按文件系统解析真实目录(realpath)避免符号链接别名重复关联,Windows 上忽略大小写。 */
+function pathKey(dir, ops) {
+  const norm = ops.realpath(dir)
+  return ops.platform === "win32" ? norm.toLowerCase() : norm
 }
 
 /** 清理用户输入路径:去首尾空白,兼容 Windows「复制文件地址」带的一对双引号。 */
@@ -230,15 +231,15 @@ export function addLinkedProject(filePath, rawDir, opts = {}, io) {
   if (parse(dir).root === dir) {
     return { ok: false, status: 400, error: "不能直接关联磁盘根目录,请选择具体的插件文件夹" }
   }
-  const key = pathKey(dir, ops.platform)
+  const key = pathKey(dir, ops)
   const home = ops.homeDir()
-  if (home && pathKey(home, ops.platform) === key) {
+  if (home && pathKey(home, ops) === key) {
     return { ok: false, status: 400, error: "不能直接关联用户主目录,请选择具体的插件文件夹" }
   }
-  if (opts.workspace && pathKey(opts.workspace, ops.platform) === key) {
+  if (opts.workspace && pathKey(opts.workspace, ops) === key) {
     return { ok: false, status: 400, error: "不能直接关联工坊 workspace 根目录,请选择具体的插件文件夹" }
   }
-  if (opts.studioRoot && pathKey(opts.studioRoot, ops.platform) === key) {
+  if (opts.studioRoot && pathKey(opts.studioRoot, ops) === key) {
     return { ok: false, status: 400, error: "不能直接关联插件工坊安装目录,请选择具体的插件文件夹" }
   }
 
@@ -265,8 +266,8 @@ export function addLinkedProject(filePath, rawDir, opts = {}, io) {
   const items = loaded.doc.items
   const warnings = collectProjectWarnings(dir, meta)
 
-  // 去重:已关联同一目录时直接返回既有项
-  const existing = items.find((x) => pathKey(x.dir, ops.platform) === key)
+  // 去重:按真实目录比对(符号链接别名指向同一源码目录时只关联一次)
+  const existing = items.find((x) => pathKey(x.dir, ops) === key)
   if (existing) {
     return { ok: true, alreadyLinked: true, item: existing, meta, warnings }
   }
@@ -362,6 +363,7 @@ export function inspectLinkedProjects(filePath, io) {
         dir: rec.dir,
         addedAt: rec.addedAt,
         missing: true,
+        validId: false,
         id: "",
         name: "",
         version: "",
@@ -372,7 +374,8 @@ export function inspectLinkedProjects(filePath, io) {
     }
     const meta = readPluginToml(rec.dir)
     const warnings = collectProjectWarnings(rec.dir, meta)
-    if (!meta || !PLUGIN_ID_RE.test(meta.id)) {
+    const validId = !!(meta && PLUGIN_ID_RE.test(meta.id))
+    if (!validId) {
       warnings.unshift("plugin.toml 缺少合法的 [plugin].id")
     }
     out.push({
@@ -382,6 +385,7 @@ export function inspectLinkedProjects(filePath, io) {
       dir: rec.dir,
       addedAt: rec.addedAt,
       missing: false,
+      validId,
       id: (meta && meta.id) || "",
       name: (meta && meta.name) || "",
       version: (meta && meta.version) || "",

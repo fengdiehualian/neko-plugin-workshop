@@ -1472,7 +1472,15 @@ const projChip=document.getElementById('projChip');
 let projState={linked:[],workspace:[],broken:''};
 let projChecks={};
 let projCheckGen={};
+let projTriggerEl=null;
 function projKeyOf(item){return (item&&item.linkId)||item.ref}
+function projSetBgInert(on){
+  [document.querySelector('header'),document.getElementById('wrap'),document.getElementById('setpanel')].forEach(function(el){
+    if(!el)return;
+    if(on)el.setAttribute('inert','');
+    else el.removeAttribute('inert');
+  });
+}
 function projSay(text,bad){
   if(!projMsg)return;
   projMsg.textContent=text||'';
@@ -1512,16 +1520,16 @@ function projBringToChat(item){
   const block=lines.join('\\n');
   const cur=String(box.value||'').replace(/[\\r\\n]+$/,'');
   box.value=cur===''?block:(cur+'\\n\\n'+block);
-  closeProjects();
+  closeProjects(true);
   box.focus();
 }
 function projOpenSandbox(ref){
-  closeProjects();
+  closeProjects(true);
   sbPendingRef=ref||'';
   const sp=document.getElementById('setpanel');
   if(sp)sp.classList.add('open');
   const sbTab=document.querySelector('.sptab[data-tab="sandbox"]');
-  if(sbTab)sbTab.click();
+  if(sbTab){sbTab.click();if(typeof sbTab.focus==='function')sbTab.focus();}
 }
 function renderProjects(){
   projSyncChips();
@@ -1601,7 +1609,9 @@ function renderProjects(){
     const bRun=document.createElement('button');
     bRun.type='button';
     bRun.textContent='🐾 去试运行';
-    bRun.disabled=!!item.missing;
+    const cantRun=!!item.missing||item.validId===false;
+    bRun.disabled=cantRun;
+    if(!item.missing&&item.validId===false)bRun.title='plugin.toml 缺少合法的 [plugin].id,请修复后再试运行';
     bRun.onclick=function(){projOpenSandbox(item.ref)};
     acts.appendChild(bRun);
     const bDel=document.createElement('button');
@@ -1618,8 +1628,12 @@ function renderProjects(){
         const key=projKeyOf(item);
         delete projChecks[key];
         projCheckGen[key]=(projCheckGen[key]||0)+1;
+        // 解绑写盘成功后先立即更新本地列表与角标,再异步同步;刷新失败只提示未同步,不报解绑失败
+        projState.linked=(projState.linked||[]).filter(function(x){return projKeyOf(x)!==key});
+        renderProjects();
         projSay('已取消关联(原目录文件未改动):'+item.dir);
-        await loadProjects(true);
+        const synced=await loadProjects(true);
+        if(!synced)projSay('已取消关联(原目录文件未改动),但列表未同步,请稍后重开弹窗刷新',true);
       }catch(e){projSay('取消关联失败:'+(e&&e.message?e.message:e),true);bDel.disabled=false}
     };
     acts.appendChild(bDel);
@@ -1653,22 +1667,32 @@ async function loadProjects(silent){
     if(j&&j.ok){
       projState={linked:j.linked||[],workspace:j.workspace||[],broken:j.broken||''};
       renderProjects();
+      return true;
     }else if(!silent){
       projSay('读取已有插件列表失败:'+((j&&j.error)||'未知错误'),true);
     }
+    return false;
   }catch(e){
     if(!silent)projSay('无法连接工坊服务',true);
+    return false;
   }
 }
-function openProjects(){
+function openProjects(trigger){
   if(!projModal)return;
+  projTriggerEl=(trigger&&trigger.currentTarget)||document.activeElement||null;
   projModal.classList.add('open');
+  projSetBgInert(true);
   projSay('');
   loadProjects(false);
   if(projDirInput)projDirInput.focus();
 }
-function closeProjects(){
-  if(projModal)projModal.classList.remove('open');
+function closeProjects(skipRestore){
+  if(!projModal)return;
+  projModal.classList.remove('open');
+  projSetBgInert(false);
+  const back=projTriggerEl;
+  projTriggerEl=null;
+  if(!skipRestore&&back&&typeof back.focus==='function')back.focus();
 }
 async function doLinkProject(){
   if(!projDirInput||!projLinkBtn)return;
@@ -1693,8 +1717,16 @@ async function doLinkProject(){
 }
 if(document.getElementById('projectsbtn'))document.getElementById('projectsbtn').onclick=openProjects;
 if(projChip)projChip.onclick=openProjects;
-if(document.getElementById('projClose'))document.getElementById('projClose').onclick=closeProjects;
+if(document.getElementById('projClose'))document.getElementById('projClose').onclick=function(){closeProjects()};
 if(projModal)projModal.onclick=function(e){if(e.target===projModal)closeProjects()};
+if(projModal)projModal.addEventListener('keydown',function(e){
+  if(e.key!=='Tab'||!projModal.classList.contains('open'))return;
+  const focusables=Array.prototype.slice.call(projModal.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex]:not([tabindex="-1"])'));
+  if(!focusables.length)return;
+  const first=focusables[0],last=focusables[focusables.length-1];
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+});
 if(projLinkBtn)projLinkBtn.onclick=doLinkProject;
 if(projDirInput)projDirInput.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doLinkProject()}});
 if(projPickBtn)projPickBtn.onclick=async function(){
@@ -2899,11 +2931,12 @@ async function sbOpen(wantRef){
     const t=await(await fetch('/api/sandbox/targets')).json();
     sbTg=(t&&t.ok)?t:{ok:true,external:!!sbSt.external,items:[],errors:['插件清单没读到:'+((t&&t.error)||'未知错误')]};
     sbRenderTargets();
-    if(targetRef&&((sbTg&&sbTg.items)||[]).some(function(x){return x.ref===targetRef})){
+    const pickedExplicit=!!(targetRef&&((sbTg&&sbTg.items)||[]).some(function(x){return x.ref===targetRef}));
+    if(pickedExplicit){
       sbPlugin.value=targetRef;
       sbOnPlugin();
     }
-    if(sbRun&&!sbFormReq)sbFillFormFromRun();
+    if(!pickedExplicit&&sbRun&&!sbFormReq)sbFillFormFromRun();
     // 刚接上的那一次这里先不画:它的事件行要等第一次轮询才回来,现在画等于拿「零行 + 已结束」去判,
     // 会先闪一帧「事件流没走完就断了」(刷新页面接上一次已经跑完的试运行时就是这样)
     if(!attach)sbRender();

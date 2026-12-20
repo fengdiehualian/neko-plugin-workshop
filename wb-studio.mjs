@@ -1686,7 +1686,7 @@ function sandboxTargets() {
     const linked = inspectLinkedProjects(PROJECTS_FILE)
     if (linked.broken) errors.push(`读不到已关联项目列表:${linked.broken}`)
     for (const it of linked.items) {
-      if (it.missing || !it.id) continue
+      if (it.missing || !it.validId) continue
       items.push(decorate({ ref: `ext:${it.slug}`, source: "linked", id: it.id, name: it.name, version: it.version, dir: it.dir, autoStart: it.autoStart, entries: sandboxScanEntries(it.dir) }))
     }
   }
