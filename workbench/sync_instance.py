@@ -97,6 +97,8 @@ def main():
         "老配置启动自愈": "upgradeEnginePermission" in txt,
         "底座页门禁说明": "gateNote" in txt,
         "更新状态在模块作用域": "const updateState = {" in update_src and "const srv = createServer" in studio_src,
+        # 已有半成品插件目录原位关联(Issue #55 / PR #56):路由在 wb-studio.mjs,模块在 src/studio/projects.mjs
+        "已有插件原位关联": "/api/projects/link" in studio_src and "inspectLinkedProjects" in mod_src,
     }
     print("实例内代码标记:", markers)
     if not all(markers.values()) or not ver:
