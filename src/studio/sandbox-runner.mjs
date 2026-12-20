@@ -556,6 +556,7 @@ function safeRealpath(d) {
 
 /** 把路径解析成真实路径(目标尚不存在时沿最近已有祖先目录 realpath 再拼回剩余段),用于精确比较目录是否相同或重叠。 */
 function canonicalPath(p) {
+  if (typeof p !== "string" || !p.trim()) return ""
   const abs = resolve(p)
   const direct = safeRealpath(abs)
   if (direct) return realDirKey(direct)
@@ -573,7 +574,7 @@ function canonicalPath(p) {
 }
 
 /** 两个目录(按真实路径)是否相同或相互包含(父子重叠)。 */
-function pathsOverlap(a, b) {
+export function pathsOverlap(a, b) {
   const ca = canonicalPath(a)
   const cb = canonicalPath(b)
   if (!ca || !cb) return false
