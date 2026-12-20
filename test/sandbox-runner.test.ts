@@ -5,9 +5,10 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { addLinkedProject, removeLinkedProject } from "../src/studio/projects.mjs"
 import {
   ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, killSandboxTreeSync,
-  locateSandboxScript, normalizeSandboxArgs, probeSandboxEnv, publicSandboxRun, quoteCmdArg, readForgePin, readPluginToml,
+  locateSandboxScript, normalizeSandboxArgs, pathsOverlap, probeSandboxEnv, publicSandboxRun, quoteCmdArg, readForgePin, readPluginToml,
   readSandboxConfig, resolveSandboxPaths, sandboxArgKeys, sandboxChildEnv, sandboxCommandLines, sandboxRunSnapshot,
   startSandboxRun, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
 } from "../src/studio/sandbox-runner.mjs"
@@ -2336,6 +2337,147 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
     const bad = start(shop, createSandboxState(), { pluginRef: "ws:bad" })
     expect(bad.status).toBe(400)
     expect(bad.error).toContain("[plugin] id")
+  })
+
+  test("pluginRef:ext:<slug> 只从 projectsFile 白名单解析,不信任任意路径,走完整 stop → plugin-add → run", async () => {
+    const shop = shopWithPlugin()
+    const extParent = mkdtempSync(join(tmpdir(), "neko-ext-"))
+    try {
+      const extDir = makePlugin(extParent, "ext-folder", "ext_real_id")
+      const projectsFile = join(shop.workshopRoot, "runtime", "projects.json")
+      const linked = addLinkedProject(projectsFile, extDir, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
+      expect(linked.ok).toBe(true)
+
+      // 未传 projectsFile / 不合法 slug / 不在白名单里 → 400
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:ext-folder" }).status).toBe(400)
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:../evil" }, { projectsFile }).status).toBe(400)
+      expect(start(shop, createSandboxState(), { pluginRef: "ext:not_registered" }, { projectsFile }).status).toBe(400)
+
+      // 正常解析并通过 plugin-add --src <extDir> 与 run <id> 执行,且运行快照保留当次运行的 pluginDir(供修复流程用)
+      const state = createSandboxState()
+      const r = start(shop, state, { pluginRef: `ext:${linked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
+      try {
+        expect(r.ok).toBe(true)
+        expect(r.run.pluginId).toBe("ext_real_id")
+        expect(r.run.pluginDir).toBe(extDir)
+        await waitEnd(state)
+        expect(argvOf(state, "plugin-add")).toContain(extDir)
+        expect(argvOf(state, "run").slice(0, 3)).toEqual(["run", "ext_real_id", "case.ok"])
+      } finally {
+        await settle(state)
+      }
+    } finally {
+      try { rmSync(extParent, { recursive: true, force: true }) } catch {}
+    }
+  })
+
+  test("plugin-add 拒绝源目录与沙箱目标目录相同或重叠,防止 rmtree(dest) 误删源文件(含符号链接别名、父目录、同前缀不误杀)", () => {
+    const shop = shopWithPlugin()
+    mkdirSync(shop.root, { recursive: true })
+    writeFileSync(join(shop.root, "config.json"), JSON.stringify({ mode: "cloned" }), "utf8")
+    const pluginsRoot = join(shop.root, "repo", "plugin", "plugins")
+    const sbPluginDir = makePlugin(pluginsRoot, "demo", "demo")
+    const sbPluginDir2 = makePlugin(pluginsRoot, "demo2", "demo2")
+    const projectsFile = join(shop.workshopRoot, "runtime", "projects.json")
+
+    // 空值保护:不抛 TypeError
+    expect(pathsOverlap(undefined as any, sbPluginDir)).toBe(false)
+    expect(pathsOverlap(sbPluginDir, "")).toBe(false)
+    // 同前缀目录 plugins/demo 与 plugins/demo2 不算重叠
+    expect(pathsOverlap(sbPluginDir, sbPluginDir2)).toBe(false)
+    // src 是 dest 的父目录 → 重叠
+    expect(pathsOverlap(pluginsRoot, sbPluginDir)).toBe(true)
+
+    // 1. 源目录与目标目录完全相同 → 400
+    const linked = addLinkedProject(projectsFile, sbPluginDir, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
+    expect(linked.ok).toBe(true)
+    const r = start(shop, createSandboxState(), { pluginRef: `ext:${linked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
+    expect(r.ok).toBe(false)
+    expect(r.status).toBe(400)
+    expect(r.error).toContain("相同或重叠")
+    expect(existsSync(join(sbPluginDir, "plugin.toml"))).toBe(true)
+
+    // 2. 符号链接别名指向 dest → 同样判为重叠并拒绝(Windows 用 junction 免管理员权限)
+    const linkParent = mkdtempSync(join(tmpdir(), "neko-sym-"))
+    try {
+      const aliasDir = join(linkParent, "demo_alias")
+      symlinkSync(sbPluginDir, aliasDir, process.platform === "win32" ? "junction" : "dir")
+      expect(pathsOverlap(aliasDir, sbPluginDir)).toBe(true)
+      const aliasLinked = addLinkedProject(projectsFile, aliasDir, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
+      if (aliasLinked.ok && aliasLinked.item.slug !== linked.item.slug) {
+        const rAlias = start(shop, createSandboxState(), { pluginRef: `ext:${aliasLinked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
+        expect(rAlias.ok).toBe(false)
+        expect(rAlias.status).toBe(400)
+        expect(rAlias.error).toContain("相同或重叠")
+      }
+    } finally {
+      try { rmSync(linkParent, { recursive: true, force: true }) } catch {}
+    }
+
+    // 3. src 是 dest 的父目录(例如把带 plugin.toml 的 plugins 根目录关联进来) → 400
+    writeFileSync(join(pluginsRoot, "plugin.toml"), `[plugin]\nid = "demo"\nname = "父目录"\nversion = "0.1.0"\n`, "utf8")
+    const parentLinked = addLinkedProject(projectsFile, pluginsRoot, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
+    expect(parentLinked.ok).toBe(true)
+    const rParent = start(shop, createSandboxState(), { pluginRef: `ext:${parentLinked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
+    expect(rParent.ok).toBe(false)
+    expect(rParent.status).toBe(400)
+    expect(rParent.error).toContain("相同或重叠")
+  })
+
+  test("confirmFor 绑定解析目录:解绑并重绑同名目录 B 后,绝不用目录 A 的摘要确认目录 B", async () => {
+    const shop = shopWithPlugin()
+    const parentA = mkdtempSync(join(tmpdir(), "neko-ext-a-"))
+    const parentB = mkdtempSync(join(tmpdir(), "neko-ext-b-"))
+    try {
+      const dirA = makePlugin(parentA, "same_slug", "same_id")
+      const dirB = makePlugin(parentB, "same_slug", "same_id")
+      const projectsFile = join(shop.workshopRoot, "runtime", "projects.json")
+      expect(addLinkedProject(projectsFile, dirA, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot }).ok).toBe(true)
+
+      // 1. 目录 A 跑 case.exit20 拿到一次性确认许可
+      const state = createSandboxState()
+      const r1 = start(shop, state, { pluginRef: "ext:same_slug", entry: "case.exit20", stages: FULL_STAGES }, { projectsFile })
+      expect(r1.ok).toBe(true)
+      await waitEnd(state)
+      if (state.cur && state.cur._digest) await state.cur._digest
+      const grant = state.grant
+      expect(grant).toBeTruthy()
+      expect(grant.forRunId).toBe(r1.run.id)
+
+      // 2. 解绑 A 并重绑同名目录 B(复用了 same_slug)
+      expect(removeLinkedProject(projectsFile, "same_slug").ok).toBe(true)
+      expect(addLinkedProject(projectsFile, dirB, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot }).ok).toBe(true)
+
+      // 3a. 模拟异步入口算完 A 的摘要后同步入口解析出 B(ctx.pluginDigestDir 与当前 target.dir 不一致):必须拒掉并清掉许可
+      const r2 = start(shop, state, { pluginRef: "ext:same_slug", entry: "case.exit20", confirmFor: r1.run.id, stages: FULL_STAGES }, {
+        projectsFile,
+        pluginDigest: grant.pluginDigest,
+        pluginDigestDir: dirA,
+      })
+      expect(r2.ok).toBe(false)
+      expect(r2.status).toBe(400)
+      expect(r2.error).toContain("目录已变化")
+      expect(state.grant).toBeNull()
+
+      // 3b. 经 startSandboxRunAsync(会传 pluginDigestDir=dirB)消费绑定 A 的许可 → 命中 consumeGrant 的 grant.pluginDir 校验
+      state.grant = grant
+      const r3 = await startSandboxRunAsync(state, { pluginRef: "ext:same_slug", entry: "case.exit20", confirmFor: r1.run.id, stages: FULL_STAGES }, shop.ctx({ projectsFile })) as Rec
+      expect(r3.ok).toBe(false)
+      expect(r3.status).toBe(400)
+      expect(r3.error).toContain("目录已变化")
+      expect(state.grant).toBeNull()
+
+      // 3c. 直接同步调用 start() 且不传 pluginDigestDir → 同样由 consumeGrant 的 grant.pluginDir 拦截
+      state.grant = grant
+      const r4 = start(shop, state, { pluginRef: "ext:same_slug", entry: "case.exit20", confirmFor: r1.run.id, stages: FULL_STAGES }, { projectsFile })
+      expect(r4.ok).toBe(false)
+      expect(r4.status).toBe(400)
+      expect(r4.error).toContain("目录已变化")
+      expect(state.grant).toBeNull()
+    } finally {
+      try { rmSync(parentA, { recursive: true, force: true }) } catch {}
+      try { rmSync(parentB, { recursive: true, force: true }) } catch {}
+    }
   })
 
   test("阶段链:run 恒为最后一个且只出现一次,stop 只在 plugin-add 之前", () => {

@@ -55,7 +55,7 @@ const RECORD_KEYS = ["id", "pluginRef", "pluginId", "entry", "name", "argsText",
 /** 给页面的那一条的键,先后钉住:只有这六个 */
 const ITEM_KEYS = ["id", "name", "argsText", "argsOk", "createdAt", "updatedAt"]
 
-const REF_USAGE = "插件要写成 ws:<工作区目录名> 或 sb:<插件 id>。"
+const REF_USAGE = "插件要写成 ws:<工作区目录名>、ext:<已关联项目标识> 或 sb:<插件 id>。"
 const ENTRY_BAD = "入口 id 不合法:只能用文字、数字、下划线、点和短横线,最长 128 个字符,开头不能是短横线。"
 const NO_SUCH = "没有这套预设(可能已经被删了)。刷新页面再看。"
 const ARGS_BAD = "参数不合规则:要是 JSON 对象(最外层是花括号,不能是数组或 null),UTF-8 不超过 8 KiB。"

@@ -48,7 +48,7 @@ import {
 import { promises as fsp } from "node:fs"
 import { createRequire } from "node:module"
 import { constants as osConstants } from "node:os"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 // 共享模块的 createSandboxState 是「一次试运行的事件状态」;本模块自己也导出一个同名函数(调用方持有的那份状态),
 // 所以引进来时换个名字
 import {
@@ -56,6 +56,7 @@ import {
   SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, applySandboxLine, createSandboxLineSplitter,
   createSandboxState as createSandboxEventState, extractSandboxRunSummary, judgeSandboxRun, maskSandboxReasonLabel, pushSandboxHistory,
 } from "./sandbox-events.mjs"
+import { resolveLinkedProject } from "./projects.mjs"
 
 // forge 的脚本与钉版清单在哪。语料根的口径与 workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 一致,
 // 不另加配置键;清单路径与 pull_forge.cjs 自己取的是同一个。
@@ -445,9 +446,9 @@ function validateStageOrder(stages) {
 /** 插件在哪、run 的第一个参数用什么。
  *  id 不信页面传来的:工作区插件重新读 plugin.toml 的 [plugin] id(plugin-add 也是按这个 id 决定复制到哪个目录,
  *  sandbox.py:427、:440);沙箱里已有的插件按目录名(run 找的就是 plugin/plugins/<id>/plugin.toml,sandbox.py:1788)。 */
-function resolvePluginTarget(pluginRef, config, root) {
+function resolvePluginTarget(pluginRef, config, root, projectsFile) {
   const bad = (error) => ({ ok: false, error })
-  const usage = "插件要写成 ws:<工作区目录名> 或 sb:<插件 id>。"
+  const usage = "插件要写成 ws:<工作区目录名>、ext:<已关联项目标识> 或 sb:<插件 id>。"
   if (typeof pluginRef !== "string") return bad(usage)
   const at = pluginRef.indexOf(":")
   if (at < 0) return bad(usage)
@@ -464,6 +465,11 @@ function resolvePluginTarget(pluginRef, config, root) {
     if (!meta) return bad(`工作区里没有这个插件:${key} 下没有 plugin.toml。`)
     if (!PLUGIN_ID_RE.test(meta.id)) return bad(`工作区插件 ${key} 的 plugin.toml 里没解析到合法的 [plugin] id。`)
     return { ok: true, kind, dir, id: meta.id }
+  }
+  if (kind === "ext") {
+    const resolved = resolveLinkedProject(projectsFile, key)
+    if (!resolved.ok) return bad(resolved.error)
+    return { ok: true, kind, dir: resolved.dir, id: resolved.meta.id }
   }
   if (kind === "sb") {
     if (!PLUGIN_ID_RE.test(key)) return bad(`插件 id 不合法:${key || "(空)"}。`)
@@ -546,6 +552,38 @@ export function digestPluginDir(dir) {
 
 function safeRealpath(d) {
   try { return realpathSync.native(d) } catch { return "" }
+}
+
+/** 把路径解析成真实路径(目标尚不存在时沿最近已有祖先目录 realpath 再拼回剩余段),用于精确比较目录是否相同或重叠。 */
+function canonicalPath(p) {
+  if (typeof p !== "string" || !p.trim()) return ""
+  const abs = resolve(p)
+  const direct = safeRealpath(abs)
+  if (direct) return realDirKey(direct)
+  const tail = []
+  let cur = abs
+  for (;;) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    tail.push(basename(cur))
+    cur = parent
+    const rp = safeRealpath(cur)
+    if (rp) return realDirKey(join(rp, ...tail.reverse()))
+  }
+  return realDirKey(abs)
+}
+
+/** 两个目录(按真实路径)是否相同或相互包含(父子重叠)。 */
+export function pathsOverlap(a, b) {
+  const ca = canonicalPath(a)
+  const cb = canonicalPath(b)
+  if (!ca || !cb) return false
+  if (ca === cb) return true
+  const relAB = relative(ca, cb)
+  if (relAB && relAB !== ".." && !relAB.startsWith(`..${sep}`) && !isAbsolute(relAB)) return true
+  const relBA = relative(cb, ca)
+  if (relBA && relBA !== ".." && !relBA.startsWith(`..${sep}`) && !isAbsolute(relBA)) return true
+  return false
 }
 
 function hashFileHead(file) {
@@ -799,7 +837,7 @@ const CONFIRM_USED = "确认已失效:这次确认已经用过了 —— 确认�
 const USED_GRANT_KEEP = 16
 
 /** 许可对不对得上这次请求。对得上返回空串;对不上返回给页面的人话,并把许可清掉(用掉即没,失效也算没)。 */
-function consumeGrant(state, input, argsHash, pluginDigest, now) {
+function consumeGrant(state, input, argsHash, pluginDigest, pluginDirKey, now) {
   const g = state.grant
   let why = ""
   if (!g || g.forRunId !== input.confirmFor || g.pluginRef !== input.pluginRef || g.entry !== input.entry ||
@@ -807,6 +845,9 @@ function consumeGrant(state, input, argsHash, pluginDigest, now) {
     // 这个 confirmFor 之前换到过 --yes:就是同一个确认再用一次,不是换了参数或超时。一次退 20 只发一张许可,
     // 用过的 runId 不会再有第二张,所以不用管手里现在有没有别的许可
     why = grantWasUsed(state, input.confirmFor) ? CONFIRM_USED : CONFIRM_EXPIRED
+  } else if (g.pluginDir && g.pluginDir !== pluginDirKey) {
+    // 关联的插件目录变了(例如解绑后重绑同名目录):带 --yes 的那次会执行另一个目录的代码
+    why = "确认已失效:关联的插件目录已变化,要重新确认。请先不带确认再跑一次。"
   } else if (g.pluginDigest !== pluginDigest) {
     // 确认之后代码改了:带 --yes 的那次会执行没被确认过的代码
     why = "确认已失效:插件代码变了,要重新确认。请先不带确认再跑一次。"
@@ -853,10 +894,18 @@ export function startSandboxRun(state, input, ctx) {
   const timeout = normalizeTimeout(req.timeoutSec)
   if (!timeout.ok) return reject(400, timeout.error)
   const paths = resolveSandboxPaths(ctx.workshopRoot, config)
-  const target = resolvePluginTarget(req.pluginRef, config, paths.root)
+  const target = resolvePluginTarget(req.pluginRef, config, paths.root, ctx.projectsFile)
   if (!target.ok) return reject(400, target.error)
-  if (req.stages.includes("plugin-add") && target.kind !== "ws") {
-    return reject(400, "只有工作区里的插件才要放进沙箱;沙箱里已有的插件直接试运行。")
+  if (req.stages.includes("plugin-add") && target.kind !== "ws" && target.kind !== "ext") {
+    return reject(400, "只有工作区或已关联的外部插件才要放进沙箱;沙箱里已有的插件直接试运行。")
+  }
+  if (req.stages.includes("plugin-add")) {
+    // forge 的 plugin-add 会先 rmtree(dest) 再 copytree(src, dest):源与目标相同或相互包含时会先删掉源目录再失败
+    const sb = readSandboxConfig(paths.root)
+    const destDir = join(sb.repoDir || join(paths.root, "repo"), "plugin", "plugins", target.id)
+    if (pathsOverlap(target.dir, destDir)) {
+      return reject(400, "插件源目录与沙箱目标目录相同或重叠,为避免 plugin-add 清理目标目录时误删源文件,已拒绝执行;沙箱里已有的插件请直接从「沙箱里已有的插件」中选择。")
+    }
   }
 
   // 2. 同一时刻只允许一次试运行(方案 6.7):forge 的状态文件、端口挑选、产物清理都不是为并发设计的。
@@ -875,9 +924,15 @@ export function startSandboxRun(state, input, ctx) {
   const argsHash = argsFingerprint(args.argsText)
   if (req.confirmFor !== undefined && req.confirmFor !== null && req.confirmFor !== "") {
     if (typeof req.confirmFor !== "string") return reject(400, CONFIRM_EXPIRED)
+    const targetDirKey = canonicalPath(target.dir)
+    // 异步入口算完摘要到此处同步重新解析之间,若 ext:<slug> 被解绑并重绑到另一个目录,绝不用旧目录的摘要确认新目录
+    if (typeof ctx.pluginDigestDir === "string" && ctx.pluginDigestDir && canonicalPath(ctx.pluginDigestDir) !== targetDirKey) {
+      state.grant = null
+      return reject(400, "确认已失效:关联的插件目录已变化,要重新确认。请先不带确认再跑一次。")
+    }
     // 摘要:调用方传了就用传的(哪怕是空串 —— 路由那边已经算过,或者上一次的许可已经没了);没传才在这儿同步算
     pluginDigest = typeof ctx.pluginDigest === "string" ? ctx.pluginDigest : digestPluginDir(target.dir)
-    const g = consumeGrant(state, req, argsHash, pluginDigest, Date.now())
+    const g = consumeGrant(state, req, argsHash, pluginDigest, targetDirKey, Date.now())
     if (g.why) return reject(400, g.why)
     yesUsed = true
   }
@@ -926,13 +981,13 @@ export async function startSandboxRunAsync(state, input, ctx) {
   if (!state || typeof state !== "object") throw new TypeError("startSandboxRunAsync:state 要由调用方持有并传入(createSandboxState())")
   if (!ctx || !ctx.workshopRoot) throw new TypeError("startSandboxRunAsync:ctx.workshopRoot(工坊根目录)必填")
   const config = ctx.config || {}
-  const target = resolvePluginTarget(req.pluginRef, config, resolveSandboxPaths(ctx.workshopRoot, config).root)
+  const target = resolvePluginTarget(req.pluginRef, config, resolveSandboxPaths(ctx.workshopRoot, config).root, ctx.projectsFile)
   if (!target.ok) return startSandboxRun(state, input, ctx)
   const prev = state.cur
   if (prev && prev._digest) await prev._digest
   const g = state.grant
   const pluginDigest = g && g.forRunId === req.confirmFor ? await digestPluginDirAsync(target.dir) : ""
-  return startSandboxRun(state, input, { ...ctx, pluginDigest })
+  return startSandboxRun(state, input, { ...ctx, pluginDigest, pluginDigestDir: target.dir })
 }
 
 /** 给人看的「动作原值」:字符串原样,别的按 JSON 写;最多 40 个字。这句话会原样显示在页面上,不把一个超长的值回显出来。 */
@@ -1036,8 +1091,8 @@ function settleGrant(run) {
 function registerGrant(run) {
   if (!run.pluginDigest) return
   run._state.grant = {
-    forRunId: run.id, pluginRef: run.pluginRef, entry: run.entry,
-    argsHash: run.argsHash, pluginDigest: run.pluginDigest,
+    forRunId: run.id, pluginRef: run.pluginRef, pluginDir: canonicalPath(run._src),
+    entry: run.entry, argsHash: run.argsHash, pluginDigest: run.pluginDigest,
     expiresAt: Date.now() + run._limits.yesGrantMs,
   }
 }
@@ -1556,6 +1611,8 @@ export function publicSandboxRun(state, run) {
     stageAborted: run.stageAborted,
     pluginRef: run.pluginRef,
     pluginId: run.pluginId,
+    // 仅外部关联插件的试运行带出本次运行的真实源码目录(来自 _src),供「让 AI 帮我修」定位源码;不进运行历史与公开复现包
+    pluginDir: typeof run.pluginRef === "string" && run.pluginRef.startsWith("ext:") ? run._src : undefined,
     entry: run.entry,
     timeoutSec: run.timeoutSec,
     // 「沙箱脚本没起来」的人话里要写解释器路径:它读自这里,不是事件

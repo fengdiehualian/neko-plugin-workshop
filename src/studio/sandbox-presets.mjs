@@ -24,6 +24,7 @@ import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname } from "node:path"
 import { ENTRY_ID_RE, PLUGIN_ID_RE, WS_DIR_RE, normalizeSandboxArgs } from "./sandbox-runner.mjs"
+import { PROJECT_SLUG_RE } from "./projects.mjs"
 
 /** 预设名字去掉首尾空白后最多几个字(页面上名字框的 maxlength 是同一个数)。方案没给,是拆解定的。 */
 export const PRESET_NAME_MAX = 40
@@ -50,7 +51,7 @@ const REAL_IO = {
 const ioOf = (io) => ({ ...REAL_IO, ...(io || {}) })
 const KB = PRESETS_FILE_MAX_BYTES / 1024
 
-const REF_USAGE = "插件要写成 ws:<工作区目录名> 或 sb:<插件 id>。"
+const REF_USAGE = "插件要写成 ws:<工作区目录名>、ext:<已关联项目标识> 或 sb:<插件 id>。"
 const ENTRY_BAD = "入口 id 不合法:只能用文字、数字、下划线、点和短横线,最长 128 个字符,开头不能是短横线。"
 const NO_SUCH = "没有这套预设(可能已经被删了)。刷新页面再看。"
 const TOO_BIG = `预设文件要超过 ${KB} KB 了,这一套存不下:先删几套不用的再存。`
@@ -85,6 +86,7 @@ function pluginRefError(raw) {
   const kind = raw.slice(0, at), key = raw.slice(at + 1)
   const shown = key.length > 64 ? `${key.slice(0, 64)}…` : (key || "(空)")
   if (kind === "ws") return (WS_DIR_RE.test(key) && key !== "." && key !== "..") ? "" : `工作区目录名不合法:${shown}。`
+  if (kind === "ext") return PROJECT_SLUG_RE.test(key) ? "" : `已关联项目标识不合法:${shown}。`
   if (kind === "sb") return PLUGIN_ID_RE.test(key) ? "" : `插件 id 不合法:${shown}。`
   return REF_USAGE
 }

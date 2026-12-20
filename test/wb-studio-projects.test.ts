@@ -1,0 +1,250 @@
+import { describe, expect, test } from "bun:test"
+import { spawn } from "node:child_process"
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.once("error", reject)
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address()
+      const port = typeof addr === "object" && addr ? addr.port : 0
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+async function startStudio() {
+  const dir = mkdtempSync(join(tmpdir(), "wbstudio-proj-"))
+  let child: ReturnType<typeof spawn> | null = null
+  let buf = ""
+  const cleanupDir = () => { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
+  const waitExit = (proc: ReturnType<typeof spawn>) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true)
+    return Promise.race([
+      new Promise((r) => proc.once("exit", () => r(true))),
+      new Promise((r) => setTimeout(() => r(false), 2000)),
+    ])
+  }
+  try {
+    copyFileSync(join(ROOT, "wb-studio.mjs"), join(dir, "wb-studio.mjs"))
+    copyFileSync(join(ROOT, "wb-agent-lib.mjs"), join(dir, "wb-agent-lib.mjs"))
+    cpSync(join(ROOT, "src"), join(dir, "src"), { recursive: true })
+    mkdirSync(join(dir, "workspace"), { recursive: true })
+
+    const port = await freePort()
+    writeFileSync(join(dir, "wb-studio.config.json"), JSON.stringify({
+      port,
+      engineMode: "cli",
+      engineCmd: [],
+      openBrowser: false,
+      openMode: "browser",
+      workspace: "./workspace",
+      timeoutSec: 120,
+    }, null, 2) + "\n", "utf8")
+
+    const proc = spawn(process.execPath, [join(dir, "wb-studio.mjs")], {
+      cwd: dir,
+      env: { ...process.env, WB_STUDIO_NOWINDOW: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    child = proc
+    proc.stdout?.on("data", (b) => { buf += String(b) })
+    proc.stderr?.on("data", (b) => { buf += String(b) })
+
+    const base = `http://127.0.0.1:${port}`
+    const deadline = Date.now() + 25_000
+    let ready = false
+    for (;;) {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        throw new Error("实例启动即退出:\n" + buf.slice(-2000))
+      }
+      try {
+        const r = await fetch(base + "/api/health", { signal: AbortSignal.timeout(1200) })
+        if (r.ok) { ready = true; break }
+      } catch {}
+      if (Date.now() > deadline) break
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    if (!ready) throw new Error("实例启动超时:\n" + buf.slice(-2000))
+
+    const token = readFileSync(join(dir, "runtime", "studio-token.txt"), "utf8").trim()
+    return {
+      dir,
+      base,
+      token,
+      stop: async () => {
+        if (child && child.exitCode === null) {
+          try { child.kill() } catch {}
+          await waitExit(child)
+        }
+        cleanupDir()
+      },
+    }
+  } catch (e) {
+    if (child && child.exitCode === null) {
+      try { child.kill() } catch {}
+      await waitExit(child)
+    }
+    cleanupDir()
+    throw e
+  }
+}
+
+describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
+  test("缺 token 返回 403;link → projects/targets 可见 → 外部沙箱模式拒绝自动复制 → unlink 不删磁盘文件", async () => {
+    const st = await startStudio()
+    const extRoot = mkdtempSync(join(tmpdir(), "neko-ext-e2e-"))
+    const extDir = join(extRoot, "demo_wip")
+    mkdirSync(extDir, { recursive: true })
+    writeFileSync(join(extDir, "plugin.toml"), `[plugin]\nid = "demo_wip"\nname = "半成品演示"\nversion = "0.1.0"\n\n[plugin_runtime]\nauto_start = true\n`, "utf8")
+    writeFileSync(join(extDir, "__init__.py"), `@plugin_entry(id="ping")\ndef ping(): pass\n`, "utf8")
+
+    try {
+      const headers = { "content-type": "application/json", "x-wb-token": st.token }
+
+      // 1. 缺 token 的所有写接口(含 pick-dir)一律 403
+      for (const path of ["/api/projects/link", "/api/projects/unlink", "/api/projects/pick-dir", "/api/projects/check"]) {
+        const r = await fetch(st.base + path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        })
+        expect(r.status, `${path} 缺 token 应回 403`).toBe(403)
+      }
+
+      // 2. 关联外部目录
+      const linkRes = await fetch(st.base + "/api/projects/link", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ dir: extDir }),
+      })
+      expect(linkRes.status).toBe(200)
+      const linkJson = await linkRes.json() as any
+      expect(linkJson.ok).toBe(true)
+      expect(linkJson.item.slug).toBe("demo_wip")
+
+      // 3. GET /api/projects 与 GET /api/sandbox/targets 都能看到 ext:demo_wip
+      const projJson = await (await fetch(st.base + "/api/projects")).json() as any
+      expect(projJson.ok).toBe(true)
+      expect(projJson.linked.some((x: any) => x.ref === "ext:demo_wip" && x.id === "demo_wip")).toBe(true)
+
+      const tgJson = await (await fetch(st.base + "/api/sandbox/targets")).json() as any
+      expect(tgJson.ok).toBe(true)
+      const extTarget = tgJson.items.find((x: any) => x.ref === "ext:demo_wip")
+      expect(extTarget).toBeTruthy()
+      expect(extTarget.source).toBe("linked")
+      expect(extTarget.entries.some((e: any) => e.id === "ping")).toBe(true)
+      expect(extTarget.addCmd).toContain("plugin-add")
+
+      // 4. POST /api/projects/check 拒绝原始路径与未登记 slug
+      const badCheck = await fetch(st.base + "/api/projects/check", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ref: extDir }),
+      })
+      expect(badCheck.status).toBe(400)
+      const missingCheck = await fetch(st.base + "/api/projects/check", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ref: "ext:no_such_slug" }),
+      })
+      expect(missingCheck.status).toBe(400)
+
+      // 5. 外部沙箱模式(mode === "external"):不列出 ext: 也不自动 plugin-add
+      const sbDir = join(st.dir, "runtime", "sandbox")
+      mkdirSync(sbDir, { recursive: true })
+      writeFileSync(join(sbDir, "config.json"), JSON.stringify({ mode: "external", repo: join(extRoot, "fake_neko") }), "utf8")
+
+      const tgExtMode = await (await fetch(st.base + "/api/sandbox/targets")).json() as any
+      expect(tgExtMode.external).toBe(true)
+      expect(tgExtMode.items.some((x: any) => x.ref === "ext:demo_wip")).toBe(false)
+
+      const runExtMode = await fetch(st.base + "/api/sandbox/run", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ pluginRef: "ext:demo_wip", entry: "ping" }),
+      })
+      expect(runExtMode.status).toBe(400)
+      const runExtJson = await runExtMode.json() as any
+      expect(runExtJson.error).toContain("外部模式")
+
+      // 6. 取消关联:从列表移除,但磁盘上的原插件目录完全保留
+      const unlinkRes = await fetch(st.base + "/api/projects/unlink", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ slug: "demo_wip" }),
+      })
+      expect(unlinkRes.status).toBe(200)
+      expect(existsSync(join(extDir, "plugin.toml"))).toBe(true)
+      expect(existsSync(join(extDir, "__init__.py"))).toBe(true)
+
+      const projAfter = await (await fetch(st.base + "/api/projects")).json() as any
+      expect(projAfter.linked).toEqual([])
+    } finally {
+      await st.stop()
+      try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
+    }
+  }, 45_000)
+
+  test("slug 复用端到端:关联 A → 存预设 → 解绑 → 关联同名 B,预设与 linkId 不串(且不删旧预设)", async () => {
+    const st = await startStudio()
+    const extRoot = mkdtempSync(join(tmpdir(), "neko-slug-reuse-"))
+    const dirA = join(extRoot, "a", "demo_same")
+    const dirB = join(extRoot, "b", "demo_same")
+    mkdirSync(dirA, { recursive: true })
+    mkdirSync(dirB, { recursive: true })
+    writeFileSync(join(dirA, "plugin.toml"), `[plugin]\nid = "demo_same"\nname = "项目A"\nversion = "0.1.0"\n\n[plugin_runtime]\nauto_start = true\n`, "utf8")
+    writeFileSync(join(dirB, "plugin.toml"), `[plugin]\nid = "demo_same"\nname = "项目B"\nversion = "0.2.0"\n\n[plugin_runtime]\nauto_start = true\n`, "utf8")
+
+    try {
+      const headers = { "content-type": "application/json", "x-wb-token": st.token }
+
+      // 1. 关联 A 并保存一套参数预设
+      const rA = await (await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: dirA }) })).json() as any
+      expect(rA.ok).toBe(true)
+      expect(rA.item.slug).toBe("demo_same")
+      expect(rA.item.linkId).toMatch(/^lnk_/)
+
+      const saveA = await fetch(st.base + "/api/sandbox/presets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "save", pluginRef: "ext:demo_same", pluginId: "demo_same", entry: "ping", name: "A 的参数", argsText: '{"from":"A"}' }),
+      })
+      expect(saveA.status).toBe(200)
+      const listA = await (await fetch(st.base + "/api/sandbox/presets?pluginRef=ext:demo_same&entry=ping", { headers })).json() as any
+      expect(listA.items.length).toBe(1)
+      expect(listA.items[0].name).toBe("A 的参数")
+
+      // 2. 解绑 A 并关联同名目录 B
+      expect((await fetch(st.base + "/api/projects/unlink", { method: "POST", headers, body: JSON.stringify({ slug: "demo_same" }) })).status).toBe(200)
+      const rB = await (await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: dirB }) })).json() as any
+      expect(rB.ok).toBe(true)
+      expect(rB.item.slug).toBe("demo_same")
+      expect(rB.item.linkId).not.toBe(rA.item.linkId)
+
+      // 3. B 查预设为空(不串出 A 的参数),但磁盘上 A 的旧预设并未被删除
+      const listB = await (await fetch(st.base + "/api/sandbox/presets?pluginRef=ext:demo_same&entry=ping", { headers })).json() as any
+      expect(listB.ok).toBe(true)
+      expect(listB.items).toEqual([])
+      const rawPresets = readFileSync(join(st.dir, "runtime", "sandbox-presets.json"), "utf8")
+      expect(rawPresets).toContain(`"ext:${rA.item.linkId}"`)
+
+      // 4. 把 B 的 plugin.toml id 改为非法值 demo-v2:/api/projects 仍显示并标 validId=false,/api/sandbox/targets 不列为可运行目标
+      writeFileSync(join(dirB, "plugin.toml"), `[plugin]\nid = "demo-v2"\nname = "项目B"\nversion = "0.2.0"\n`, "utf8")
+      const projBad = await (await fetch(st.base + "/api/projects")).json() as any
+      expect(projBad.linked[0].validId).toBe(false)
+      const tgBad = await (await fetch(st.base + "/api/sandbox/targets")).json() as any
+      expect(tgBad.items.some((x: any) => x.ref === "ext:demo_same")).toBe(false)
+    } finally {
+      await st.stop()
+      try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
+    }
+  }, 45_000)
+})
