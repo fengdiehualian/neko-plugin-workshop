@@ -1,11 +1,16 @@
 /**
  * thinkshot - 验证思考过程折叠块渲染:切黑主题 → 展开思考 → 截图
+ * 目标:默认是 tools/probes/paths.cjs 的隔离测试实例(WB_TEST_URL 或 http://127.0.0.1:5199);
+ *       真实工坊端口 5099 会被 P.guardTarget() 直接拒绝(退出码 2)。
  */
 import { spawn } from "node:child_process"
 import { existsSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { setTimeout as sleep } from "node:timers/promises"
 
-const URL_TARGET = "http://127.0.0.1:5099"
+const require = createRequire(import.meta.url)
+const P = require("./paths.cjs")
+const URL_TARGET = P.guardTarget()
 const CDP_PORT = 9338
 const browser = ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find((p) => existsSync(p))
 const proc = spawn(browser, [

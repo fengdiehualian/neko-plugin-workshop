@@ -284,4 +284,75 @@ describe("wb-studio 首次配置页", () => {
     expect(html, "版本行应紧接在 <body> 之后、卡片之前").toMatch(/<body>\s*<div class="ver">插件工坊 版本 __WB_VERSION__<\/div>\s*<div class="card">/)
     expect(html, "body 应是纵向 flex 且水平居中(版本行才会排在卡片正上方)").toMatch(/body\{[^}]*flex-direction:column;align-items:center;justify-content:center\}/)
   })
+
+  test("首次配置页保存带 warning 后仍可再保存(K21):保存按钮保留「重新保存」语义(不把 onclick 换成 location.reload),「仍要进入工坊」是单独的按钮", async () => {
+    // 以前 warning 分支把 #go 的 onclick 直接换成 location.reload:用户按提示改完模型名后按钮只会刷新页面,
+    // 再也 POST 不了 /api/setup(页面没有 <form>、回车不提交、也没有第二个保存按钮)。这里在替身 DOM 里真跑一遍页面脚本。
+    const html = setupPageHtml()
+    const marker = '<button id="go">保存并进入工坊 →</button>'
+    expect(html, "保存按钮文案不变").toContain(marker)
+    expect(html, "「仍要进入工坊」是单独一个按钮").toContain('<button id="enterAnyway" class="ghost" style="display:none">仍要进入工坊 →</button>')
+    const script = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((s) => s.trim()).at(-1) || ""
+    expect(script.length, "引导页脚本没解析到").toBeGreaterThan(1000)
+    type El = {
+      tagName: string; id: string; className: string; style: Record<string, string>; value: string; placeholder: string
+      disabled: boolean; textContent: string; innerHTML: string; children: El[]; onclick: null | ((ev?: unknown) => unknown); onchange: null | (() => unknown)
+      appendChild: (n: El) => El; focus: () => void; dispatchEvent: () => void
+    }
+    const mkEl = (tag: string): El => ({
+      tagName: tag, id: "", className: "", style: {}, value: "", placeholder: "", disabled: false, textContent: "", innerHTML: "",
+      children: [], onclick: null, onchange: null,
+      appendChild(n: El) { this.children.push(n); return n }, focus() {}, dispatchEvent() {},
+    })
+    const els: Record<string, El> = {}
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) { const el = mkEl("div"); el.id = m[1]; els[m[1]] = el }
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+    let reloads = 0
+    const timers: Array<() => void> = []
+    const replies = [{ ok: true, warning: "⚠ 连接测试提示:模型名可能不对(404)" }, { ok: true }]
+    const fakeFetch = async (url: string, init?: { body?: string }) => {
+      const body = JSON.parse(String((init && init.body) || "{}")) as Record<string, unknown>
+      requests.push({ url: String(url), body })
+      const reply = replies[Math.min(requests.length - 1, replies.length - 1)]
+      return { ok: true, status: 200, json: async () => reply }
+    }
+    const doc = { getElementById: (id: string) => els[id] || null, createElement: (tag: string) => mkEl(tag), body: mkEl("body") }
+    const win = { fetch: fakeFetch }
+    const loc = { reload: () => { reloads++ } }
+    new Function("document", "window", "fetch", "location", "setTimeout", "clearTimeout", script)(
+      doc, win, fakeFetch, loc,
+      (fn: () => void) => { timers.push(fn); return timers.length }, () => {},
+    )
+    const go = els.go
+    expect(typeof go.onclick, "保存按钮应绑定了保存处理器").toBe("function")
+    els.u.value = "http://127.0.0.1:1/v1"; els.k.value = "sk-setup-test"; els.m.value = "wrong-model"
+    // 1) 第一次保存:服务端软失败(ok:true + warning)
+    await go.onclick!(null)
+    expect(requests).toHaveLength(1)
+    expect(requests[0].url).toBe("/api/setup")
+    expect(requests[0].body.model).toBe("wrong-model")
+    expect(els.msg.textContent).toContain("连接测试提示")
+    expect(reloads, "warning 时不能自动刷新把警告吞掉").toBe(0)
+    // 保存按钮仍是保存(文案改成「重新保存并测试」,onclick 没被换掉);「仍要进入工坊」单独露出来
+    expect(go.disabled).toBe(false)
+    expect(go.textContent).toBe("重新保存并测试 →")
+    expect(typeof go.onclick).toBe("function")
+    expect(els.enterAnyway.style.display, "单独的「仍要进入工坊」按钮露出来").toBe("")
+    expect(els.enterAnyway.disabled).toBe(false)
+    // 2) 用户按提示改完模型名,再点同一个保存按钮:必须真的再发一次 POST /api/setup(旧实现在这里点的是 location.reload)
+    els.m.value = "good-model"
+    await go.onclick!(null)
+    expect(requests, "改完模型名后能再次保存").toHaveLength(2)
+    expect(requests[1].url).toBe("/api/setup")
+    expect(requests[1].body.model).toBe("good-model")
+    expect(els.msg.textContent).toContain("配置成功")
+    expect(els.msg.textContent).not.toContain("连接测试提示")
+    expect(reloads, "成功后再走 1.2 秒自动刷新").toBe(0)
+    timers.forEach((fn) => fn())
+    expect(reloads).toBe(1)
+    // 3) 单独的「仍要进入工坊」按钮点了就刷新(带着已落盘的配置进入工坊)
+    expect(typeof els.enterAnyway.onclick).toBe("function")
+    els.enterAnyway.onclick!(null)
+    expect(reloads).toBe(2)
+  })
 })

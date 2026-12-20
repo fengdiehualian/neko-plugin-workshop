@@ -1,10 +1,14 @@
 /**
  * tokbartest - 验证底部 token 状态栏:显示当前会话累计 + 随会话切换变化 + 记忆文案移除
+ * 目标:默认隔离实例(tools/probes/paths.cjs 的 5199),真实端口 5099 会被直接拒绝。
  */
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
+import { createRequire } from "node:module"
 import { setTimeout as sleep } from "node:timers/promises"
 
+const P = createRequire(import.meta.url)("./paths.cjs")
+const TARGET = P.guardTarget()
 const CDP_PORT = 9347
 const browser = ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find((p) => existsSync(p))
 const proc = spawn(browser, [
@@ -13,7 +17,7 @@ const proc = spawn(browser, [
 ], { stdio: "ignore" })
 let v = null
 for (let i = 0; i < 40; i++) { try { v = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json(); break } catch { await sleep(500) } }
-const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent("http://127.0.0.1:5099")}`, { method: "PUT" })).json()
+const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(TARGET)}`, { method: "PUT" })).json()
 const ws = new WebSocket(created.webSocketDebuggerUrl)
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 let msgId = 0

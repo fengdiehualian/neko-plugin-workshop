@@ -9,7 +9,9 @@
 """
 import argparse
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,21 +19,133 @@ import zipfile
 
 INST = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", "NEKOWorkshop")
 PY = sys.executable
+DEFAULT_PORT = 5099
 
 
-def kill_instance():
-    """按端口找 pid 杀掉实例(连同它拉起的引擎),避免残留进程让「改了没生效」"""
-    for port in ("5099", "4096"):
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _pid_from_file(inst):
+    """runtime/studio.pid 的内容:'<pid>' 或 '<pid> <启动时间毫秒>'。返回 (pid 字符串, 启动时间字符串);
+    文件不在/内容不是进程号返回 ("","")。"""
+    txt = _read_text(os.path.join(inst, "runtime", "studio.pid")).strip()
+    m = re.match(r"^([0-9]+)(?:\s+([0-9]+))?$", txt)
+    if not m:
+        return "", ""
+    return m.group(1), m.group(2) or ""
+
+
+def _config_port(inst):
+    """目标安装目录配置的端口(wb-studio.config.json 的 port,有效 1..65535),没有/非法就 5099。"""
+    try:
+        j = json.loads(_read_text(os.path.join(inst, "wb-studio.config.json")) or "{}")
+        p = j.get("port") if isinstance(j, dict) else None
+        if isinstance(p, bool):
+            p = None
+        if isinstance(p, str) and p.strip().isdigit():
+            p = int(p.strip())
+        if isinstance(p, (int, float)) and not isinstance(p, bool) and 1 <= int(p) <= 65535:
+            return int(p)
+    except Exception:
+        pass
+    return DEFAULT_PORT
+
+
+def _port_owner_pid(port, netstat_text):
+    """从 netstat -ano 输出里取本机监听 port 的进程号;没有返回 0。"""
+    pat = re.compile(r"\sTCP\s+\S+:%d\s+\S+\s+LISTENING\s+(\d+)\s*$" % int(port))
+    for line in (netstat_text or "").splitlines():
+        m = pat.search(line)
+        if m and int(m.group(1)) > 4:
+            return int(m.group(1))
+    return 0
+
+
+def _netstat_owner(port):
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, encoding="latin1").stdout
+    except Exception:
+        return 0
+    return _port_owner_pid(port, out or "")
+
+
+def _process_info(pid):
+    """查进程的 (镜像名, 可执行文件路径, 启动时间 Unix 毫秒或 0);查不到返回 ("", "", 0)。
+    用 CIM,与安装器 install.cmd :stop_workshop 同一口径。"""
+    ps = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+          "$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%d';"
+          "if($p){$ms=0;try{$g=Get-Process -Id %d;$ms=[long](($g.StartTime.ToUniversalTime().Ticks-621355968000000000)/10000)}catch{};"
+          "[Console]::Out.WriteLine(([string]$p.Name)+'|'+([string]$p.ExecutablePath)+'|'+[string]$ms)}" % (int(pid), int(pid)))
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    except Exception:
+        return "", "", 0
+    for line in (r.stdout or "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) >= 2 and parts[0]:
+            try:
+                ms = int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else 0
+            except Exception:
+                ms = 0
+            return parts[0], parts[1], ms
+    return "", "", 0
+
+
+def _taskkill(pid):
+    subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True)
+
+
+def _verify_workshop_process(inst, pid, start_ms=""):
+    """只认目标安装目录自己的工坊:进程名必须是 bun.exe,可执行文件路径必须在 inst 目录之内;
+    pid 文件里记了启动时间(毫秒)时还要相差不超过 5 秒。返回 (ok, 原因)。"""
+    name, exe, actual_ms = _process_info(pid)
+    if not name and not exe:
+        return False, "进程不存在或查不到进程信息"
+    if name.lower() != "bun.exe":
+        return False, "进程名是 %s,不是 bun.exe" % (name or "?")
+    root = os.path.normcase(os.path.abspath(inst).rstrip("\\/") + os.sep)
+    if not exe or not os.path.normcase(os.path.abspath(exe)).startswith(root):
+        return False, "可执行文件不在目标安装目录内(%s)" % exe
+    if start_ms:
         try:
-            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, encoding="latin1").stdout
+            want = int(start_ms)
         except Exception:
-            continue
-        for line in out.splitlines():
-            if (":%s " % port) in line and "LISTENING" in line:
-                pid = line.split()[-1]
-                if pid.isdigit() and int(pid) > 4:
-                    subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True)
-                    print("  已停 pid %s(端口 %s)" % (pid, port))
+            want = 0
+        if want > 0 and actual_ms > 0 and abs(actual_ms - want) > 5000:
+            return False, "启动时间对不上(记录 %s,实际 %s)" % (want, actual_ms)
+    return True, ""
+
+
+def kill_instance(inst=None):
+    """只停目标安装目录(默认 INST)自己的工坊进程(与安装器 :stop_workshop 同一口径):
+    优先读 runtime/studio.pid(带启动时间就核对启动时间差 <=5 秒);没有 pid 文件时按该目录配置的端口
+    (wb-studio.config.json,默认 5099)找监听者,但无论哪条路都必须先核对进程名是 bun.exe、可执行文件
+    位于该安装目录之内才 taskkill。绝不按端口盲杀:别的安装实例、真实例或占用端口的无关程序一律不动。"""
+    inst = inst or INST
+    pid_s, start_ms = _pid_from_file(inst)
+    how = "pid 文件"
+    if not pid_s:
+        port = _config_port(inst)
+        owner = _netstat_owner(port)
+        pid_s = str(owner) if owner else ""
+        how = "端口 %s" % port
+    if not pid_s:
+        print("  没有找到本安装目录(%s)的工坊进程,无需停止" % inst)
+        return False
+    pid = int(pid_s)
+    ok, why = _verify_workshop_process(inst, pid, start_ms)
+    if not ok:
+        print("  跳过 pid %s(来源:%s):%s" % (pid, how, why))
+        return False
+    _taskkill(pid)
+    print("  已停 pid %s(来源:%s)" % (pid, how))
+    return True
 
 
 def main():

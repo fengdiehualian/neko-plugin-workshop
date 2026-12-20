@@ -53,9 +53,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 // 所以引进来时换个名字
 import {
   SANDBOX_EVENT_SCHEMA, SANDBOX_HISTORY_MAX, SANDBOX_HISTORY_REASON_HELD, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS,
-  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, applySandboxLine, createSandboxLineSplitter,
+  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_LABELS, applySandboxLine, createSandboxLineSplitter,
   createSandboxState as createSandboxEventState, extractSandboxRunSummary, judgeSandboxRun, maskSandboxReasonLabel, pushSandboxHistory,
 } from "./sandbox-events.mjs"
+import { planSandboxSetup, publicSetupPlan, validateSetupInput } from "./sandbox-setup.mjs"
 import { resolveLinkedProject } from "./projects.mjs"
 
 // forge 的脚本与钉版清单在哪。语料根的口径与 workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 一致,
@@ -83,6 +84,13 @@ const DEFAULT_LIMITS = {
   // 单独启动沙箱服务(启停):forge 等就绪默认 300 秒(sandbox.py:3048 的 --timeout),留 30 秒给解释器启动和收尾。
   // 到点之前让 forge 自己报「未就绪」退 2,比被工坊杀掉说得清
   startMs: 330_000,
+  // 一键安装部署的五个步骤(取 forge → doctor → prepare → sync → install)。远端拉取/装依赖都可能慢,
+  // 取值是建议值(uv 约 2 分钟/pip 十几分钟、克隆几百 MB);测试用 ctx.timeouts 缩短
+  pullForgeMs: 15 * 60_000,
+  doctorMs: 120_000,
+  prepareMs: 30 * 60_000,
+  syncMs: 15 * 60_000,
+  installMs: 45 * 60_000,
   stopWaitMs: 5_000,        // 杀树之后等 close,最多这么久;还没结束就记 stopFailed
   yesGrantMs: 15 * 60_000,  // 一次性 --yes 许可的有效期
 }
@@ -91,6 +99,10 @@ const TASKKILL_TIMEOUT_MS = 10_000
 const MAX_CHARS = 2_000_000
 /** stderr 只留最后这么多字(与引擎输出尾巴同量,wb-studio.mjs 的 eat())。 */
 const STDERR_TAIL_CHARS = 4000
+/** 一键安装部署的 stderr 尾巴放大到 32K 字:pip / uv / git 的报错比一次试运行长得多。 */
+const SETUP_STDERR_TAIL_CHARS = 32768
+/** 工坊更新正在进行的相位(update.mjs 的 updateState.phase):这些相位里一键部署要回 429(更新会退出本进程)。 */
+const UPDATE_ACTIVE_PHASES = ["checking", "testing", "downloading", "merging", "verifying", "extracting", "applying"]
 
 // 这三条也导出给参数预设用(sandbox-presets.mjs):预设按「插件 + 入口」存,形状的规则和试运行是同一个,不另抄一份
 export const PLUGIN_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/ // 与 forge 的 plugin-add 同规则(sandbox.py:430)
@@ -726,6 +738,23 @@ export function bundledGitDir(workshopRoot) {
   return isFile(join(dir, "git.exe")) ? dir : ""
 }
 
+/** 「取 forge」那一行要用的两个程序(工坊探测,不是事件):从 wb-studio.mjs 的状态接口抽出来共用。
+ *  git 有两处可找:PATH 上的(用户自己装的;没有的话是启动时接在 PATH 末尾的随包便携版,见 boot),再不行是随包那一份
+ *  (fetch_corpus.cjs 在 PATH 上找不到 git 时自己退到它)。gitOnPath 说的是这一行找得到 git,
+ *  gitBundled 说的是找到的是不是随包那一份(v1.2.89 起 Windows 安装器带;Linux 首装包不带)。 */
+export function sandboxPullTools(workshopRoot, env = process.env) {
+  const bundled = bundledGitDir(workshopRoot)
+  const git = findOnPath("git", env) || (bundled ? join(bundled, "git.exe") : "")
+  const sameDir = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b)
+  return { git, gitBundled: !!bundled && sameDir(dirname(git), bundled), tar: findOnPath("tar", env) }
+}
+
+/** 沙箱配置指向的源码目录完不完整:配置在、读得动、plugin/user_plugin_server.py 与 requirements.txt 都是普通文件。 */
+export function sandboxRepoReady(cfg) {
+  if (!cfg || cfg.exists !== true || cfg.broken || !cfg.repoDir) return false
+  return isFile(join(cfg.repoDir, "plugin", "user_plugin_server.py")) && isFile(join(cfg.repoDir, "requirements.txt"))
+}
+
 /** 这台机器准备不准备得了沙箱(方案 6.1 的三项探测;界面标「工坊探测」,不是事件)。
  *  pythonHasVenv:起进程的那个解释器自己有没有 venv —— forge 的 install 没有 uv 时走 `python -m venv`
  *  (sandbox.py:361-376),建环境要 venv 和 ensurepip 两个模块都在。只 import 不写盘:-B 不写字节码,
@@ -737,6 +766,34 @@ export async function probeSandboxEnv(python, root, env = process.env) {
     uvOnPath: !!findOnPath("uv", env),
     venvExists: isFile(venvPython(root)),
   }
+}
+
+/** probeSandboxEnv 的同步版(一键安装部署的预检用):多返回 pythonRuns —— 解释器本身起不起得来。
+ *  子进程环境显式用 sandboxChildEnv(env)(白名单,丢掉 PYTHONPATH 与密钥),-I -B 不写字节码、不读用户 site。
+ *  判法:spawnSync 报错或 status===null(超时/被信号收掉)→ 解释器起不来(pythonRuns=false,pythonHasVenv=false);
+ *  status===0 → 两者都是 true;status 是其它整数(解释器起来了,但 import venv, ensurepip 失败)→ pythonRuns=true,pythonHasVenv=false。 */
+export function probeSandboxEnvSync(python, root, env = process.env) {
+  const r = canImportVenvSync(python, env)
+  return {
+    pythonRuns: r.pythonRuns,
+    pythonHasVenv: r.pythonHasVenv,
+    uvOnPath: !!findOnPath("uv", env),
+    venvExists: isFile(venvPython(root)),
+  }
+}
+
+function canImportVenvSync(python, env) {
+  let r
+  try {
+    r = spawnSync(python, ["-I", "-B", "-c", "import venv, ensurepip"], {
+      stdio: "ignore", timeout: 10_000, windowsHide: true, env: sandboxChildEnv(env),
+    })
+  } catch {
+    return { pythonRuns: false, pythonHasVenv: false }
+  }
+  if (!r || r.error || r.status === null) return { pythonRuns: false, pythonHasVenv: false }
+  if (r.status === 0) return { pythonRuns: true, pythonHasVenv: true }
+  return { pythonRuns: true, pythonHasVenv: false }
 }
 
 function venvPython(root) {
@@ -824,9 +881,11 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
  *  最多留 SANDBOX_HISTORY_MAX 条,只收白名单字段(共享模块的 extractSandboxRunSummary)—— 没有事件行、export、
  *  detail、stderr、参数值。svc 是最近一次启停沙箱服务的记录(二期,方案 9.4:启动 / 停止 / 重启;下一次启停开始就整体替换),
  *  和 cur 分开放,不顶掉上一次试运行的事件行;启停不进运行历史。
- *  几样都只在内存里:不进配置、不落盘,工坊重启即清空。 */
+ *  几样都只在内存里:不进配置、不落盘,工坊重启即清空。
+ *  setup 是一键安装部署的记录(二期,同一条起进程/切行/杀树的路;下一次安装部署开始就整体替换),和 cur / svc 分开放,
+ *  不顶掉试运行与启停的事件行;同样不进运行历史、不落盘。 */
 export function createSandboxState() {
-  return { cur: null, grant: null, usedGrants: [], history: [], svc: null }
+  return { cur: null, grant: null, usedGrants: [], history: [], svc: null, setup: null }
 }
 
 const CONFIRM_EXPIRED = "确认已失效(换了插件、入口或参数,或者超过 15 分钟):请先不带确认再跑一次。"
@@ -913,6 +972,7 @@ export function startSandboxRun(state, input, ctx) {
   //    429 多带一个机器能读的 code:页面按它说不同的话(这两种原因各有一句)
   if (state.cur && state.cur.alive) return reject(429, "已有一次试运行在进行,等它结束或者先停止它", { code: "trial_running" })
   if (state.svc && state.svc.alive) return reject(429, "沙箱服务正在启动或停止,等它完成再试运行", { code: "service_busy" })
+  if (state.setup && state.setup.alive) return reject(429, "沙箱正在安装部署,等它完成或者先停止它再试运行", { code: "setup_busy" })
 
   // 3. forge 核对:三道都过、版本正好,才往下走
   const forge = checkSandboxForge(ctx.workshopRoot, env, limits)
@@ -1036,6 +1096,7 @@ export function startSandboxServiceOp(state, action, ctx) {
   // 2. 同一时刻只许一个在跑(两个方向都拦):启停和试运行链里的「先停服务」会同时动同一个 sandbox.json 和同一个端口
   if (state.cur && state.cur.alive) return reject(429, "试运行进行中,完成后再启停沙箱服务", { code: "trial_running" })
   if (state.svc && state.svc.alive) return reject(429, "已有一次启停在进行,等它结束或者先停止它", { code: "service_busy" })
+  if (state.setup && state.setup.alive) return reject(429, "沙箱正在安装部署,等它完成或者先停止它再启停沙箱服务", { code: "setup_busy" })
 
   // 3. forge 核对:三道都过、版本正好,才往下走
   const forge = checkSandboxForge(ctx.workshopRoot, env, limits)
@@ -1067,6 +1128,283 @@ export function startSandboxServiceOp(state, action, ctx) {
   log(op, `启停开始 动作=${action}`)
   startNextStage(op)
   return { ok: true, op: publicSandboxRun(state, op) }
+}
+
+// ---------------------------------------------------------------- 一键安装部署(二期)
+
+/** 取 forge 那一步的环境:白名单 + 父环境里有的 NEKO_CORPUS_DIR(workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 都读它,
+ *  自定义语料根/测试里 check 与 pull 必须看同一个目录)+ 可选的 WB_GIT_STRICT_TLS / WB_GIT_SSL_BACKEND(非密钥,fetch_corpus.cjs:239-244 读)。
+ *  GITHUB_TOKEN / GH_TOKEN(fetch_corpus.cjs:66 会读)、代理、PIP_CERT、UV_* 与各种密钥一律不传。 */
+function setupPullEnv(env) {
+  const e = sandboxChildEnv(env)
+  const src = env && typeof env === "object" ? env : {}
+  const pick = (name) => {
+    for (const [k, v] of Object.entries(src)) {
+      if (k.toUpperCase() === name && v !== undefined) return String(v)
+    }
+    return ""
+  }
+  const corpus = pick("NEKO_CORPUS_DIR")
+  if (corpus) e.NEKO_CORPUS_DIR = corpus
+  const strict = pick("WB_GIT_STRICT_TLS")
+  if (strict) e.WB_GIT_STRICT_TLS = strict
+  const backend = pick("WB_GIT_SSL_BACKEND")
+  if (backend) e.WB_GIT_SSL_BACKEND = backend
+  return e
+}
+
+/** forge 子命令(doctor / prepare / sync / install)的环境:白名单 + 关掉进度条与交互提示(非密钥)。
+ *  pip / uv 的进度条用 \r 不换行,不关掉时单行会无限增长;GIT_TERMINAL_PROMPT=0 不让 git 弹凭据窗口。 */
+function setupForgeEnv(env) {
+  const e = sandboxChildEnv(env)
+  e.PIP_PROGRESS_BAR = "off"
+  e.PIP_DISABLE_PIP_VERSION_CHECK = "1"
+  e.UV_NO_PROGRESS = "1"
+  e.GIT_TERMINAL_PROMPT = "0"
+  return e
+}
+
+function readUpdateSnapshot(update) {
+  let v = update
+  if (typeof v === "function") {
+    try { v = v() } catch { v = null }
+  }
+  return v && typeof v === "object" ? v : null
+}
+
+function setupReject(reject, planned) {
+  const extra = {}
+  if (planned && planned.code) extra.code = planned.code
+  if (planned && planned.forge) extra.forge = planned.forge
+  return reject(planned.status, planned.error, Object.keys(extra).length ? extra : undefined)
+}
+
+/** 错误只留错误的 code 或类名(截断、只认字母数字),不把异常对象/消息原文写进记录或日志。 */
+function safeReasonName(e) {
+  const code = e && typeof e.code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(e.code) ? e.code : ""
+  const name = e && typeof e.name === "string" && /^[A-Za-z0-9_]{1,40}$/.test(e.name) ? e.name : "Error"
+  return code || name
+}
+
+function setupTools(ctx, workshopRoot, env) {
+  const o = ctx ? ctx.tools : undefined
+  if (o && typeof o === "object") {
+    if (typeof o.gitOk === "boolean" || typeof o.tarOk === "boolean") return { gitOk: o.gitOk === true, tarOk: o.tarOk === true }
+    if ("git" in o || "tar" in o) return { gitOk: !!o.git, tarOk: !!o.tar }
+  }
+  const t = sandboxPullTools(workshopRoot, env)
+  return { gitOk: !!t.git, tarOk: !!t.tar }
+}
+
+function setupProbe(ctx, python, root, env) {
+  const ov = ctx ? ctx.probe : undefined
+  if (ov !== undefined && ov !== null) {
+    let raw = ov
+    if (typeof ov === "function") {
+      try { raw = ov(python, root, env) } catch {
+        return { pythonRuns: false, pythonHasVenv: false, uvOnPath: false, venvExists: false }
+      }
+    }
+    if (raw && typeof raw === "object") {
+      return {
+        pythonRuns: raw.pythonRuns === undefined ? true : raw.pythonRuns === true,
+        pythonHasVenv: raw.pythonHasVenv === true,
+        uvOnPath: raw.uvOnPath === true,
+        venvExists: raw.venvExists === true,
+      }
+    }
+  }
+  return probeSandboxEnvSync(python, root, env)
+}
+
+/** 克隆模式:仓库等于沙箱根、或者包含沙箱根(仓库是沙箱的祖先)才拒;默认的 <root>/repo 在沙箱根里面,是正常布局。 */
+function rootInsideOrSame(repoDir, root) {
+  const cr = canonicalPath(repoDir)
+  const cs = canonicalPath(root)
+  if (!cr || !cs) return false
+  if (cr === cs) return true
+  const rel = relative(cr, cs)
+  return !!rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** 只读文件系统得到的事实(不 spawn):配置、模式冲突、repo 完整性/重叠、sandbox.json。 */
+function setupFacts(req, paths, located, sbcfg, env) {
+  const root = paths.root
+  const configExists = !!sbcfg.exists
+  const configBroken = sbcfg.broken || ""
+  const configMode = configExists && !configBroken && typeof sbcfg.mode === "string" ? sbcfg.mode : ""
+  const reqMode = req && typeof req.mode === "string" ? req.mode : ""
+  const reqRepo = req && typeof req.repo === "string" ? req.repo.trim() : ""
+  const mode = configExists && !configBroken ? configMode : (reqMode || "cloned")
+  const configRepoEmpty = configExists && !configBroken && configMode === "external" && !(typeof sbcfg.repo === "string" && sbcfg.repo)
+  let effectiveRepoDir = ""
+  if (configExists && !configBroken) {
+    if (configMode === "external") effectiveRepoDir = configRepoEmpty ? "" : String(sbcfg.repoDir || "")
+    else effectiveRepoDir = String(sbcfg.repoDir || join(root, "repo"))
+  } else if (mode === "external") {
+    effectiveRepoDir = reqRepo ? resolve(reqRepo) : ""
+  } else {
+    effectiveRepoDir = join(root, "repo")
+  }
+  const repoExists = !!effectiveRepoDir && existsSync(effectiveRepoDir)
+  const repoIsDir = !!effectiveRepoDir && isDir(effectiveRepoDir)
+  const repoHasEntry = repoIsDir && isFile(join(effectiveRepoDir, "plugin", "user_plugin_server.py"))
+  const repoHasRequirements = repoIsDir && isFile(join(effectiveRepoDir, "requirements.txt"))
+  const repoReady = repoExists && repoIsDir && repoHasEntry && repoHasRequirements
+  const repoHasGit = repoIsDir && existsSync(join(effectiveRepoDir, ".git"))
+  let repoOverlap = false
+  if (effectiveRepoDir) {
+    if (mode === "external") repoOverlap = pathsOverlap(effectiveRepoDir, root)
+    else repoOverlap = rootInsideOrSame(effectiveRepoDir, root)
+  }
+  const conflict = { modeMismatch: false, repoMismatch: false }
+  if (configExists && !configBroken) {
+    if (reqMode && configMode && reqMode !== configMode) conflict.modeMismatch = true
+    if (configMode === "external" && reqRepo) {
+      const a = canonicalPath(resolve(reqRepo))
+      const b = canonicalPath(sbcfg.repoDir || "")
+      conflict.repoMismatch = !a || !b || a !== b
+    }
+  }
+  return {
+    paths: {
+      workshopRoot: paths.workshopRoot, root, python: paths.python, script: located.script, execPath: process.execPath,
+      pullForgeScript: join(paths.workshopRoot, FORGE_CHECK_SCRIPT), sandboxJson: join(root, "sandbox.json"),
+    },
+    mode, configExists, configMode, configBroken, configRepoEmpty,
+    configRepo: configExists && !configBroken ? String(sbcfg.repo || "") : "",
+    effectiveRepoDir, repoExists, repoIsDir, repoHasEntry, repoHasRequirements, repoHasGit, repoReady, repoOverlap,
+    serviceStateExists: existsSync(join(root, "sandbox.json")),
+    conflict, tools: { gitOk: true, tarOk: true }, forge: null, probe: null,
+  }
+}
+
+/**
+ * 一键安装部署(取 forge → 环境检查 doctor → 取源码 prepare → 同步源码 sync → 装依赖 install)。
+ * 只有用户在面板上点按钮并确认后,工坊的路由才调它;同步返回 { ok: true, op } 或 { ok: false, status, error, code?, forge? }。
+ * 严格按这个顺序预检,任何一步不过都在建 state.setup 与 spawn 阶段进程之前返回:
+ *   1. 入参(纯):validateSetupInput(只认 mode / repo;未知键忽略)
+ *   2. 忙与更新互斥(纯):trial_running / service_busy / setup_busy / update_running(ctx.update 传 updater.snapshot())
+ *   3. 只读文件系统(无 spawn):配置读不动 400、sandbox.json 存在 409、模式冲突/未知 400、repo 不存在/不完整/重叠 400
+ *   4. 工具(只 findOnPath):pull-forge 要 git+tar;克隆 prepare/sync 要 git;外部新 prepare 且 repo 有 .git 要 git → 缺 400
+ *      第 1-4 步的错误不触发任何探测子进程(forge --check / Python 探测都不跑)。
+ *   5. forge 核对(checkSandboxForge,可能 spawnSync --check 最长 60 秒;脚本缺失时不 spawn):
+ *      ok → 跳过 pull-forge;missing 且 srcDir 已存在 → 503 说明先清理;missing 且 pull_forge.cjs 缺失 → 503;
+ *      其它(对不上/多文件/冲突/版本不对/error)→ 503 { error: forge.error, forge };绝不自动删改 forge 目录。
+ *   6. Python 能力探测(probeSandboxEnvSync,spawnSync 上限 10 秒):解释器起不来 400;pythonRuns 且 (venvExists||pythonHasVenv||uvOnPath) 才放行。
+ *   7. 再用完整 facts 调 planSandboxSetup,建 state.setup、起第一步(startNextStage 外层 try/catch,异常也收尾、不留在 alive)。
+ * 记录放 state.setup(下一次安装部署整体替换),不进运行历史、不落盘、不写 studio.log;事件行与 stderr 只在内存里,
+ * 只经要 token 的 GET /api/sandbox/run 下发。日志钩子只收 id、模式、阶段名、pid、退出码、耗时、spawnError code。
+ * ctx 的可选测试钩子(正式路由不传):tools、probe、timeouts、env、log、update、makeSplitter、recheckForge、recheckPrepare。
+ */
+export function startSandboxSetup(state, input, ctx) {
+  if (!state || typeof state !== "object") throw new TypeError("startSandboxSetup:state 要由调用方持有并传入(createSandboxState())")
+  if (!ctx || !ctx.workshopRoot) throw new TypeError("startSandboxSetup:ctx.workshopRoot(工坊根目录)必填")
+  const config = ctx.config || {}
+  const env = ctx.env || process.env
+  const limits = { ...DEFAULT_LIMITS, ...(ctx.timeouts || {}) }
+  const reject = (status, error, extra) => ({ ok: false, status, error, ...(extra || {}) })
+
+  // 1. 入参(纯)
+  const v = validateSetupInput(input)
+  if (!v.ok) return reject(400, v.error, v.code ? { code: v.code } : undefined)
+  const req = { mode: v.mode, repo: v.repo }
+
+  // 2. 忙与更新互斥(纯,只读内存 / snapshot)
+  if (state.cur && state.cur.alive) return reject(429, "已有一次试运行在进行,等它结束或者先停止它", { code: "trial_running" })
+  if (state.svc && state.svc.alive) return reject(429, "沙箱服务正在启动或停止,等它完成再安装部署", { code: "service_busy" })
+  if (state.setup && state.setup.alive) return reject(429, "已有一次安装部署在进行,等它结束或者先停止它", { code: "setup_busy" })
+  const upd = readUpdateSnapshot(ctx.update)
+  if (upd && (upd.running === true || UPDATE_ACTIVE_PHASES.includes(upd.phase))) {
+    return reject(429, "工坊正在检查或安装更新,等它完成再安装部署", { code: "update_running" })
+  }
+
+  // 3. 只读文件系统(无 spawn)+ 4. 工具(只 findOnPath)
+  const paths = resolveSandboxPaths(ctx.workshopRoot, config)
+  const located = locateSandboxScript(ctx.workshopRoot, env)
+  const sbcfg = readSandboxConfig(paths.root)
+  const pullForgeScript = join(ctx.workshopRoot, FORGE_CHECK_SCRIPT)
+  const facts = setupFacts(req, { ...paths, workshopRoot: ctx.workshopRoot }, located, sbcfg, env)
+  facts.tools = setupTools(ctx, ctx.workshopRoot, env)
+  const pre = planSandboxSetup(req, { ...facts, forge: null, probe: null })
+  if (!pre.ok) return setupReject(reject, pre)
+
+  // 5. forge 核对(可能 spawnSync --check;脚本缺失时不 spawn)
+  let forge
+  try {
+    forge = checkSandboxForge(ctx.workshopRoot, env, limits)
+  } catch (e) {
+    const why = safeReasonName(e)
+    forge = {
+      ok: false, reason: "error", error: `😢 没法核对 forge:工坊不会运行它。${why}`, note: why,
+      script: located.script, srcDir: located.srcDir, exists: false, eventVersion: "", versionState: "", check: "error",
+      extraFiles: [], pin: null,
+    }
+  }
+  facts.forge = { ...forge, srcExists: existsSync(forge.srcDir), pullScriptExists: isFile(pullForgeScript) }
+
+  // 6. Python 能力探测(spawnSync,上限 10 秒)
+  facts.probe = setupProbe(ctx, paths.python, paths.root, env)
+
+  // 7. 完整 facts 再算一次计划(503/400 时把原始 forge 核对结果带回去)
+  const planned = planSandboxSetup(req, facts)
+  if (!planned.ok) {
+    const extra = {}
+    if (planned.code) extra.code = planned.code
+    if (planned.forge) extra.forge = forge
+    return reject(planned.status, planned.error, Object.keys(extra).length ? extra : undefined)
+  }
+
+  // 8. 建记录、起第一步
+  const plan = planned.plan.map((s) => ({ ...s, label: SANDBOX_SETUP_LABELS[s.name] || s.label }))
+  const specs = {}
+  for (const s of plan) specs[s.name] = s.spec || null
+  const op = {
+    id: `sb_${randomBytes(9).toString("base64url")}`,
+    kind: "setup",
+    mode: planned.mode,
+    repoDir: planned.repoDir,
+    warnings: planned.warnings,
+    plan,
+    yesUsed: false,
+    pid: null, startedAt: Date.now(), endedAt: null, alive: true,
+    exitCode: null, spawnError: "", stopped: false, timedOut: false, stopFailed: "",
+    stage: "", stageAborted: "", stages: [],
+    overflow: false, droppedLines: 0, lines: [], stderrTail: "",
+    // 以下都是内部字段,publicSandboxRun() 不会带出去
+    _state: state, _queue: plan.map((s) => s.name), _cur: null, _chars: 0, _chunks: 0, _specs: specs,
+    _python: paths.python, _script: located.script, _root: paths.root, _workshopRoot: ctx.workshopRoot,
+    _env: setupForgeEnv(env), _envPull: setupPullEnv(env), _checkEnv: setupPullEnv(env), _limits: limits,
+    _log: typeof ctx.log === "function" ? ctx.log : null,
+    _makeSplitter: typeof ctx.makeSplitter === "function" ? ctx.makeSplitter : createSandboxLineSplitter,
+    _recheckForge: typeof ctx.recheckForge === "function" ? ctx.recheckForge : null,
+    _recheckPrepare: typeof ctx.recheckPrepare === "function" ? ctx.recheckPrepare : null,
+  }
+  state.setup = op
+  log(op, `安装部署开始 模式=${planned.mode}`)
+  startNextStage(op)
+  return { ok: true, op: publicSandboxRun(state, op) }
+}
+
+/** GET /api/sandbox/setup 的应答(不要 token,只读内存、不调探测、不写盘):
+ *  { ok, busy, op, trialRunning, serviceBusy, setupRunning };busy 时 op 只给接上轮询要用的元信息 + 公开计划
+ *  (不带 spec/argv/detail/lines/stderr/repoDir;warnings 是固定文案不含路径)。 */
+export function sandboxSetupStatus(state) {
+  const op = state && state.setup ? state.setup : null
+  const busy = !!(op && op.alive)
+  return {
+    ok: true,
+    busy,
+    op: busy ? {
+      id: op.id, kind: "setup", stage: op.stage, pid: typeof op.pid === "number" ? op.pid : null,
+      startedAt: op.startedAt, alive: true, mode: op.mode,
+      warnings: Array.isArray(op.warnings) ? op.warnings.slice() : [],
+      plan: publicSetupPlan(op.plan),
+    } : null,
+    trialRunning: !!(state && state.cur && state.cur.alive),
+    serviceBusy: !!(state && state.svc && state.svc.alive),
+    setupRunning: busy,
+  }
 }
 
 /** 不带 --yes 的那一次:插件源码摘要和进程同时在后台算,算完记到这次试运行上。
@@ -1114,32 +1452,127 @@ function stageArgv(run, name) {
   return argv
 }
 
+function setupStepOf(run, name) {
+  if (!run || !Array.isArray(run.plan)) return null
+  for (const s of run.plan) if (s && s.name === name) return s
+  return null
+}
+
+/** 这一阶段的时限键:试运行/启停按阶段名,一键部署按五个固定的键。startNextStage 与 onStageTimeout 必须共用,
+ *  免得 pull-forge 取 `${name}Ms` 拿到 undefined 立即超时。 */
+const STAGE_LIMIT_KEYS = {
+  stop: "stopMs", "plugin-add": "pluginAddMs", start: "startMs", run: "runMs",
+  "pull-forge": "pullForgeMs", doctor: "doctorMs", prepare: "prepareMs", sync: "syncMs", install: "installMs",
+}
+function stageLimitMs(run, name) {
+  const key = STAGE_LIMIT_KEYS[name]
+  if (key) return run && run._limits ? run._limits[key] : undefined
+  return run && run._limits && run.kind !== "setup" ? run._limits[`${name}Ms`] : undefined
+}
+
+function stageLabelOf(run, name) {
+  if (run && run.kind === "setup") return SANDBOX_SETUP_LABELS[name] || name
+  return SANDBOX_PREP_LABELS[name] || name
+}
+
+function stderrTailLimit(run) {
+  return run && run.kind === "setup" ? SETUP_STDERR_TAIL_CHARS : STDERR_TAIL_CHARS
+}
+
+/** 一键部署一步的完整 spawn 参数。口径唯一:
+ *   · exec === "python" → file 是解释器,argv = [脚本, ...spec.args](spec.args 不含脚本,从子命令开始);
+ *   · exec === "self"   → file 是当前运行时(process.execPath),argv = spec.args(不含可执行文件)。
+ *  cwd 用 spec.cwd(工坊根;doctor 时沙箱根可能还没建),env 按 envKind 取白名单那一份。 */
+function setupSpawnOf(run, name, spec) {
+  if (!spec || typeof spec !== "object") return null
+  const env = spec.envKind === "pull-forge" ? run._envPull : run._env
+  const cwd = typeof spec.cwd === "string" && spec.cwd ? spec.cwd : run._workshopRoot
+  if (spec.exec === "self") {
+    const args = Array.isArray(spec.args) ? spec.args.map(String) : []
+    return { file: process.execPath, argv: args, cwd, env }
+  }
+  if (spec.exec === "python") {
+    const args = Array.isArray(spec.args) ? spec.args.map(String) : []
+    return { file: run._python, argv: [run._script, ...args], cwd, env }
+  }
+  return null
+}
+
 function startNextStage(run) {
-  if (!run._queue.length) return finishRun(run)
-  const name = run._queue.shift()
-  // 没有状态文件 = 没有沙箱服务在跑的记录:这一步不用做,也不记进 stages(第一次试运行、或服务早就停了)。
-  // 重启(启停)走的是同一句:服务没在跑时跳过停止、直接启动。「停止」那一个动作到不了这儿 —— 没有状态文件时
-  // startSandboxServiceOp 在起进程之前就回了 400
-  if (name === "stop" && !existsSync(join(run._root, "sandbox.json"))) return startNextStage(run)
-  const st = { name, startedAt: Date.now(), endedAt: null, exitCode: null }
+  try {
+    startNextStageInner(run)
+  } catch (e) {
+    // 任何异常(切行器构造失败、命令行组装出错、事件挂接抛错……)都不能让记录永久留在 alive=true:
+    // 当前步标 fail、写 stageAborted、后续步 not_run、alive 置假
+    abortRunOnException(run, e)
+  }
+}
+
+function startNextStageInner(run) {
+  let name = ""
+  let step = null
+  for (;;) {
+    if (!run._queue.length) return finishRun(run)
+    const next = run._queue.shift()
+    if (run.kind === "setup") {
+      // 跳过计划里已跳过的步骤(不 spawn、不记进 stages);只执行 pending 的
+      const s = setupStepOf(run, next)
+      if (!s || s.state !== "pending") continue
+      name = next
+      step = s
+      break
+    }
+    // 没有状态文件 = 没有沙箱服务在跑的记录:这一步不用做,也不记进 stages(第一次试运行、或服务早就停了)。
+    // 重启(启停)走的是同一句:服务没在跑时跳过停止、直接启动。「停止」那一个动作到不了这儿 —— 没有状态文件时
+    // startSandboxServiceOp 在起进程之前就回了 400
+    if (next === "stop" && !existsSync(join(run._root, "sandbox.json"))) continue
+    name = next
+    break
+  }
+  const startedAt = Date.now()
+  const st = { name, startedAt, endedAt: null, exitCode: null }
   run.stages.push(st)
   run.stage = name
+  if (run.kind === "setup") {
+    run.pid = null
+    if (step) {
+      step.state = "running"
+      step.startedAt = startedAt
+      step.endedAt = null
+      step.exitCode = null
+    }
+  }
   // 切行器先建好再起进程:它要是建不出来(共享模块没接上),宁可这一步抛错,也不要起一个没人读流的进程
+  const mkSplitter = typeof run._makeSplitter === "function" ? run._makeSplitter : createSandboxLineSplitter
   const cur = {
     st, child: null, decoder: new TextDecoder("utf-8"), errDecoder: new TextDecoder("utf-8"),
-    splitter: createSandboxLineSplitter(), done: false, stopRequested: false, waiters: [], timer: null, waitTimer: null,
+    splitter: mkSplitter(), done: false, stopRequested: false, waiters: [], timer: null, waitTimer: null,
   }
   run._cur = cur
   log(run, `阶段 ${name} 开始`)
   let child
   try {
-    child = spawn(run._python, stageArgv(run, name), {
-      cwd: run._root, stdio: ["ignore", "pipe", "pipe"], env: run._env, windowsHide: true,
-      // 非 Windows 上让阶段进程自己当一个进程组的组长:杀树时它和没换过组的子进程(宿主)按 -pid 整组一起收,
-      // 换了组的后代另按 /proc 的父子关系收(见 killTree)。
-      // Windows 的进程树靠 taskkill /T 按父子关系收,不分离(那里恒为 false,行为不变)
-      detached: process.platform !== "win32",
-    })
+    if (run.kind === "setup") {
+      const spec = (run._specs && run._specs[name]) || (step && step.spec) || null
+      const sp = setupSpawnOf(run, name, spec)
+      if (!sp) {
+        const err = new Error("安装部署这一步没有命令行")
+        err.code = "NOSPEC"
+        throw err
+      }
+      child = spawn(sp.file, sp.argv, {
+        cwd: sp.cwd, stdio: ["ignore", "pipe", "pipe"], env: sp.env, windowsHide: true,
+        detached: process.platform !== "win32",
+      })
+    } else {
+      child = spawn(run._python, stageArgv(run, name), {
+        cwd: run._root, stdio: ["ignore", "pipe", "pipe"], env: run._env, windowsHide: true,
+        // 非 Windows 上让阶段进程自己当一个进程组的组长:杀树时它和没换过组的子进程(宿主)按 -pid 整组一起收,
+        // 换了组的后代另按 /proc 的父子关系收(见 killTree)。
+        // Windows 的进程树靠 taskkill /T 按父子关系收,不分离(那里恒为 false,行为不变)
+        detached: process.platform !== "win32",
+      })
+    }
   } catch (e) {
     // 命令行过长时 spawn() 当场抛出(ENAMETOOLONG),后面不会有 error 事件
     return closeStage(run, cur, null, (e && e.code) || "ERROR")
@@ -1149,14 +1582,14 @@ function startNextStage(run) {
   log(run, `阶段 ${name} 已起 pid=${run.pid}`)
   child.stdout.on("data", (chunk) => onStdout(run, cur, chunk))
   child.stderr.on("data", (chunk) => {
-    run.stderrTail = (run.stderrTail + cur.errDecoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS)
+    run.stderrTail = (run.stderrTail + cur.errDecoder.decode(chunk, { stream: true })).slice(-stderrTailLimit(run))
   })
   child.on("error", (e) => onChildError(run, cur, e))
   // 以 close 收尾,不以 exit:close 要等进程结束且 stdio 都关了,exit 时流里可能还有没读完的行。
   // 非 Windows 上被信号结束的进程 code 是 null、信号名在第二个参数上:折算成 128+信号号(见 exitStatusOf)
   child.on("close", (code, signal) => onStageClose(run, cur, exitStatusOf(code, signal)))
-  const ms = name === "plugin-add" ? run._limits.pluginAddMs : run._limits[`${name}Ms`]
-  cur.timer = setTimeout(() => onStageTimeout(run, cur), ms)
+  const ms = stageLimitMs(run, name)
+  cur.timer = setTimeout(() => onStageTimeout(run, cur), typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 60_000)
   cur.timer.unref?.()
 }
 
@@ -1198,12 +1631,47 @@ function onChildError(run, cur, e) {
 
 function onStageClose(run, cur, code) {
   if (cur.done) return
-  run.stderrTail = (run.stderrTail + cur.errDecoder.decode()).slice(-STDERR_TAIL_CHARS)
+  run.stderrTail = (run.stderrTail + cur.errDecoder.decode()).slice(-stderrTailLimit(run))
   // close 之后先把解码器里剩的字节冲出来,再取最后一行(没有结尾换行的那一行)
   for (const line of cur.splitter.push(cur.decoder.decode())) pushLine(run, cur.st.name, line)
   const last = cur.splitter.flush()
   if (last) pushLine(run, cur.st.name, last)
   closeStage(run, cur, code, "")
+}
+
+function normalizeReview(r, fallback) {
+  if (r === undefined || r === null || r === true) return { ok: true, error: "" }
+  if (r === false) return { ok: false, error: fallback }
+  if (typeof r === "string") return { ok: false, error: r || fallback }
+  if (typeof r === "object") {
+    if (r.ok === true) return { ok: true, error: "" }
+    return { ok: false, error: typeof r.error === "string" && r.error ? r.error : fallback }
+  }
+  return { ok: true, error: "" }
+}
+
+/** 取完 forge 退 0 后的复核:三道重新核对(checkSandboxForge 只读、离线;环境补回 NEKO_CORPUS_DIR 才看对语料根)。 */
+function reviewRecheckForge(run) {
+  if (typeof run._recheckForge === "function") return run._recheckForge(run._workshopRoot, run._checkEnv, run._limits)
+  return checkSandboxForge(run._workshopRoot, run._checkEnv, run._limits)
+}
+
+/** 取完源码退 0 后的默认复核:配置必须写出来、模式与这次一致、repoDir 按真实路径(canonicalPath)与这次一致;外部/克隆都要求源码目录完整。 */
+function defaultRecheckPrepare(run) {
+  const cfg = readSandboxConfig(run._root)
+  if (!cfg.exists) return { ok: false, error: "😢 取源码之后没找到沙箱配置(config.json 没写出来)。" }
+  if (cfg.broken) return { ok: false, error: `读不到沙箱配置:${cfg.broken}` }
+  if (cfg.mode !== run.mode) {
+    return { ok: false, error: `沙箱配置里的模式和这次要的不一样(配置:${cfg.mode || "空"},这次:${run.mode})。` }
+  }
+  if (!cfg.repoDir || canonicalPath(cfg.repoDir) !== canonicalPath(run.repoDir)) {
+    return { ok: false, error: "沙箱配置里登记的源码目录和这次准备的不一致。" }
+  }
+  const missing = []
+  if (!isFile(join(cfg.repoDir, "plugin", "user_plugin_server.py"))) missing.push("plugin/user_plugin_server.py")
+  if (!isFile(join(cfg.repoDir, "requirements.txt"))) missing.push("requirements.txt")
+  if (missing.length) return { ok: false, error: `沙箱里的源码仓库不完整:缺 ${missing.join(" 和 ")}。` }
+  return { ok: true }
 }
 
 /** 一个阶段结束(正常退出、被杀、没起来都走这里):记结果,决定链往哪走。 */
@@ -1224,7 +1692,42 @@ function closeStage(run, cur, code, spawnError) {
   // 「杀了但没等到结束」的提示只在它真的还没结束时才挂着;现在流关了,它就是结束了
   if (!failed && (cur.stopRequested || run.timedOut)) run.stopFailed = ""
   log(run, `阶段 ${st.name} 结束 exit=${st.exitCode} 耗时=${st.endedAt - st.startedAt}ms${failed ? ` 没起来(${spawnError})` : ""}`)
-  for (const f of cur.waiters.splice(0)) f()
+  for (const f of cur.waiters.splice(0)) { try { f() } catch { /* 等结束的回调出错不影响收尾 */ } }
+
+  if (run.kind === "setup") {
+    const step = setupStepOf(run, st.name)
+    if (step) {
+      step.endedAt = st.endedAt
+      step.exitCode = st.exitCode
+    }
+    if (failed || run.timedOut || cur.stopRequested || code !== 0) {
+      if (step) step.state = cur.stopRequested && !run.timedOut ? "cancelled" : "fail"
+      return finishRun(run)
+    }
+    // 退 0 之后的复核:取 forge 后三道重新核对,取源码后配置的 mode / repoDir(按真实路径)与这次一致且源码完整。
+    // 复核抛错也只让这一步失败:不让异常跑出去把工坊或 state.setup 留在 alive。
+    let reviewError = ""
+    try {
+      if (st.name === "pull-forge") {
+        const f = reviewRecheckForge(run)
+        if (!f || f.ok !== true) reviewError = f && typeof f.error === "string" && f.error ? f.error : "😢 取完 forge 后复核没过。"
+      } else if (st.name === "prepare") {
+        const r = typeof run._recheckPrepare === "function" ? run._recheckPrepare(run) : defaultRecheckPrepare(run)
+        const norm = normalizeReview(r, "😢 取完源码后复核没过。")
+        if (!norm.ok) reviewError = norm.error
+      }
+    } catch (e) {
+      reviewError = `复核时出错(${safeReasonName(e)})`
+    }
+    if (reviewError) {
+      if (step) step.state = "fail"
+      run.stageAborted = reviewError
+      log(run, `阶段 ${st.name} 复核没过`)
+      return finishRun(run)
+    }
+    if (step) step.state = "ok"
+    return startNextStage(run)
+  }
 
   if (st.name !== "run") {
     // 准备阶段没成功就不往下走,不起后面的阶段(方案 6.2)。
@@ -1243,7 +1746,56 @@ function closeStage(run, cur, code, spawnError) {
   return startNextStage(run)
 }
 
+/** 起进程/组装阶段时抛了异常:当前步标 fail(计划里没有就补一条阶段记录)、写 stageAborted、杀掉已起的进程、
+ *  后续步由 finishRun 标 not_run、alive 置假。全程兜底,任何情况下不让记录留在 alive=true。 */
+function abortRunOnException(run, e) {
+  const reason = safeReasonName(e)
+  try {
+    const cur = run._cur
+    const ts = Date.now()
+    if (cur) {
+      cur.done = true
+      clearTimeout(cur.timer)
+      clearTimeout(cur.waitTimer)
+    }
+    const st = cur && cur.st ? cur.st : (run.stages[run.stages.length - 1] || null)
+    if (st && st.endedAt == null) {
+      st.endedAt = ts
+      st.exitCode = null
+    }
+    if (run.kind === "setup") {
+      let step = st ? setupStepOf(run, st.name) : null
+      if (!step) step = (run.plan || []).find((s) => s && (s.state === "pending" || s.state === "running")) || null
+      if (step && (step.state === "pending" || step.state === "running")) {
+        if (step.startedAt == null) step.startedAt = ts
+        step.state = "fail"
+        step.endedAt = ts
+        step.exitCode = null
+      }
+    }
+    if (cur && isLive(cur)) {
+      try { killTree(cur.child) } catch { /* 杀不动由后面的兜底收尾 */ }
+    }
+    if (!run.stageAborted) run.stageAborted = `工坊起这一步时出错(${reason})`
+    log(run, `阶段 ${run.stage || "?"} 出错:${reason}`)
+    for (const f of cur ? cur.waiters.splice(0) : []) { try { f() } catch { /* 收尾 */ } }
+    finishRun(run)
+  } catch {
+    run.alive = false
+    run.endedAt = run.endedAt || Date.now()
+    if (run.kind === "setup" && Array.isArray(run.plan)) {
+      for (const s of run.plan) {
+        if (!s) continue
+        if (s.state === "running") s.state = "fail"
+        else if (s.state === "pending") s.state = "not_run"
+      }
+    }
+  }
+}
+
 function finishRun(run) {
+  // 幂等:已经收尾过(endedAt 记下且 alive 已假)就直接返回,重复的 close/异常收尾不会把记录改坏
+  if (run.endedAt && !run.alive) return
   const last = run.stages[run.stages.length - 1]
   // forge 用退出码 20 说「试运行保护要求先确认」:从退出码登记一张一次性许可,不解析事件流(方案 6.9)。
   // 启停的记录走不到这儿(它最后一个阶段不会是 run),kind 上再拦一道
@@ -1252,9 +1804,13 @@ function finishRun(run) {
     if (run._digest) run._grantPending = true
     else registerGrant(run)
   }
+  if (run.kind === "setup" && Array.isArray(run.plan)) {
+    // 没轮到的步骤标未执行;计划里已跳过的保持 skipped
+    for (const s of run.plan) if (s && s.state === "pending") s.state = "not_run"
+  }
   run.alive = false
   run.endedAt = Date.now()
-  // 运行历史只记试运行:启停不是试运行,不进历史
+  // 运行历史只记试运行:启停与一键安装部署不是试运行,不进历史
   if (run.kind === "trial") recordHistory(run)
 }
 
@@ -1345,9 +1901,10 @@ function onStageTimeout(run, cur) {
   if (cur.done) return
   run.timedOut = true
   const name = cur.st.name
-  if (name !== "run") {
-    const sec = Math.round((name === "plugin-add" ? run._limits.pluginAddMs : run._limits[`${name}Ms`]) / 1000)
-    run.stageAborted = `${SANDBOX_PREP_LABELS[name]}等太久,工坊把它停了(超过 ${sec} 秒)`
+  if (run.kind === "setup" || name !== "run") {
+    const ms = stageLimitMs(run, name)
+    const sec = Math.round((typeof ms === "number" && Number.isFinite(ms) ? ms : 0) / 1000)
+    run.stageAborted = `${stageLabelOf(run, name)}等太久,工坊把它停了(超过 ${sec} 秒)`
   }
   log(run, `阶段 ${name} 超时,按 PID 杀树 pid=${cur.child ? cur.child.pid : null}`)
   killTree(cur.child)
@@ -1504,17 +2061,25 @@ function isLive(cur) {
   return !!c && !cur.done && typeof c.pid === "number" && c.exitCode === null && c.signalCode === null
 }
 
-/** 按 id 找记录:先在最近一次试运行里找,找不到再在最近一次启停里找。轮询和按 PID 停止两条路共用。 */
+/** 按 id 找记录:先在最近一次试运行里找,找不到再在最近一次启停里找,最后在最近一次安装部署里找。轮询和按 PID 停止两条路共用。 */
 function recordById(state, id) {
   const cur = state ? state.cur : null
   if (cur && cur.id === id) return cur
   const svc = state ? state.svc : null
-  return svc && svc.id === id ? svc : null
+  if (svc && svc.id === id) return svc
+  const setup = state ? state.setup : null
+  return setup && setup.id === id ? setup : null
 }
 
-/** 按 id 找不到记录时那句 404。实例里只做过启停、没跑过试运行时,说启停的那句;其余照旧说试运行的那句(调用方多半在停一次试运行)。 */
+/** 按 id 找不到记录时那句 404。实例里只做过安装部署、没跑过试运行或启停时,说安装部署的那句;
+ *  只做过启停、没跑过试运行且没有试运行记录时说启停的那句;其余照旧说试运行的那句(调用方多半在停一次试运行)。 */
 function recordGoneError(state) {
-  return state && !state.cur && state.svc ? "这次启停的记录已经没了" : "这次试运行的记录已经没了"
+  const hasCur = !!(state && state.cur)
+  const hasSvc = !!(state && state.svc)
+  const hasSetup = !!(state && state.setup)
+  if (!hasCur && !hasSvc && hasSetup) return "这次安装部署的记录已经没了"
+  if (!hasCur && hasSvc) return "这次启停的记录已经没了"
+  return "这次试运行的记录已经没了"
 }
 
 /**
@@ -1572,7 +2137,7 @@ export function stopSandboxRun(state, runId) {
  */
 export function killSandboxTreeSync(state) {
   const pids = []
-  for (const run of [state ? state.cur : null, state ? state.svc : null]) {
+  for (const run of [state ? state.cur : null, state ? state.svc : null, state ? state.setup : null]) {
     if (!run || !run.alive) continue
     const cur = run._cur
     if (!isLive(cur)) continue
@@ -1588,13 +2153,37 @@ export function killSandboxTreeSync(state) {
   return pids
 }
 
-/** 给页面的进程状态(轮询应答里的 run 对象;启停的操作对象也是它)。内部字段一律不带出去。 */
+/** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。 */
+function setupStepDetail(run, name) {
+  if (!run || !Array.isArray(run.lines) || !name) return null
+  for (let i = run.lines.length - 1; i >= 0; i--) {
+    const line = run.lines[i]
+    if (!line || typeof line.text !== "string") continue
+    let ev
+    try { ev = JSON.parse(line.text) } catch { continue }
+    if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue
+    if (ev.step !== name) continue
+    if (typeof ev.detail === "string" && ev.detail) return ev.detail.length > 500 ? ev.detail.slice(0, 500) : ev.detail
+  }
+  return null
+}
+
+/** 一键部署的公开计划(GET /api/sandbox/run 用):公开字段 + 每步最后一条事件的 detail。 */
+function setupRunPlan(run) {
+  const steps = Array.isArray(run && run.plan) ? run.plan : []
+  const base = publicSetupPlan(steps)
+  return base.map((s) => ({ ...s, detail: setupStepDetail(run, s.name) }))
+}
+
+/** 给页面的进程状态(轮询应答里的 run 对象;启停与一键部署的操作对象也是它)。内部字段一律不带出去。
+ *  一键部署的记录(kind === "setup")在对象末尾追加 mode / repoDir / warnings / plan(带 detail);
+ *  试运行与启停的键序不变。 */
 export function publicSandboxRun(state, run) {
   if (!run) return null
   const g = state.grant
-  return {
+  const out = {
     id: run.id,
-    // 这份记录是哪一种:trial 试运行,service 启停沙箱服务(后者多一个 action: start / stop / restart)
+    // 这份记录是哪一种:trial 试运行,service 启停沙箱服务(后者多一个 action: start / stop / restart),setup 一键安装部署
     kind: run.kind,
     action: run.action,
     pid: run.pid,
@@ -1624,6 +2213,13 @@ export function publicSandboxRun(state, run) {
     // 手里有一张这次试运行的、还没过期的许可
     canConfirm: !!g && g.forRunId === run.id && g.expiresAt > Date.now(),
   }
+  if (run.kind === "setup") {
+    out.mode = run.mode
+    out.repoDir = run.repoDir
+    out.warnings = Array.isArray(run.warnings) ? run.warnings.slice() : []
+    out.plan = setupRunPlan(run)
+  }
+  return out
 }
 
 /** 轮询用:试运行和启停的记录都认(先在最近一次试运行里找,再在最近一次启停里找)。id 不是当前留着的记录时回 404

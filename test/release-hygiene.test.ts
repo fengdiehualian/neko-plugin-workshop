@@ -82,9 +82,10 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
   })
   test("打包口径是「默认排除 + 白名单」(issue #30/#18 拍板)", () => {
     const attrs = read(".gitattributes")
-    // 开发件必须排除:test/(夹具里有签名测试钥匙)、CI 配置、纯探针
-    for (const line of ["test export-ignore", "test/** export-ignore",
-                        ".github export-ignore", ".github/** export-ignore",
+    // 开发件必须排除:test/(夹具里有签名测试钥匙)、CI 配置、纯探针。
+    // 都带前导 / 锚定仓库根:K09 不带 / 的 `.github` 会连 packs/neko-plugin/templates/*/.github 一起排除
+    for (const line of ["/test export-ignore", "/test/** export-ignore",
+                        "/.github export-ignore", "/.github/** export-ignore",
                         ".coderabbit.yaml export-ignore", "bunfig.toml export-ignore",
                         "tools/check-page.mjs export-ignore",
                         "workbench/release_tls.py export-ignore",
@@ -114,6 +115,43 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     const cp = read("workbench/check_package.ps1")
     expect(cp).toMatch(/\$forbidden\s*=\s*@\([^)]*"test\//)
   })
+  test("K09:.github/test/tools 的 export-ignore 锚定仓库根,模板里的 .github/workflows 不被排除;git archive 必含两个工作流模板", () => {
+    const attrs = read(".gitattributes")
+    for (const line of ["/.github export-ignore", "/.github/** export-ignore", "/test export-ignore", "/test/** export-ignore",
+                        "/tools export-ignore", "/tools/** export-ignore"]) {
+      expect(attrs.includes(line), ".gitattributes 缺锚定行:" + line).toBe(true)
+    }
+    expect(attrs, "不许再有不带 / 的 .github/test/tools 排除行(会匹配任意层级同名目录)").not.toMatch(/^(\.github|test|tools)(\/\*\*)? export-ignore\s*$/m)
+    for (const tpl of ["hello_world", "notes", "reminder"]) for (const f of ["verify.yml.tpl", "release.yml.tpl"]) {
+      expect(existsSync(join(ROOT, "packs", "neko-plugin", "templates", tpl, ".github", "workflows", f)), `缺模板工作流 ${tpl}/${f}`).toBe(true)
+    }
+    const git = process.env.GIT_BIN || "git"
+    if (spawnSync(git, ["--version"], { encoding: "utf8", windowsHide: true }).status !== 0) {
+      console.warn("[release-hygiene] 跳过 git check-attr/archive 断言:找不到 git(GIT_BIN 或 PATH)")
+      return
+    }
+    for (const rel of [
+      "packs/neko-plugin/templates/hello_world/.github",
+      "packs/neko-plugin/templates/hello_world/.github/workflows/verify.yml.tpl",
+      "packs/neko-plugin/templates/notes/.github",
+      "packs/neko-plugin/templates/notes/.github/workflows/release.yml.tpl",
+      "packs/neko-plugin/templates/reminder/.github",
+      "packs/neko-plugin/templates/reminder/.github/workflows/verify.yml.tpl",
+    ]) {
+      const ca = spawnSync(git, ["check-attr", "export-ignore", "--", rel], { cwd: ROOT, encoding: "utf8", windowsHide: true })
+      expect(ca.stdout, "模板里的 .github 被 export-ignore 了:" + rel).toContain("export-ignore: unspecified")
+    }
+    for (const rel of [".github", ".github/workflows/ci.yml", "test/x", "tools/check-page.mjs"]) {
+      const ca = spawnSync(git, ["check-attr", "export-ignore", "--", rel], { cwd: ROOT, encoding: "utf8", windowsHide: true })
+      expect(ca.stdout, "开发件该被排除:" + rel).toContain("export-ignore: set")
+    }
+    const arch = spawnSync(git, ["archive", "--worktree-attributes", "--format=tar", "HEAD", "packs/neko-plugin/templates/hello_world"],
+      { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 })
+    expect(arch.status, String(arch.stderr)).toBe(0)
+    const tarText = arch.stdout?.toString("latin1") || ""
+    expect(tarText, "git archive 漏了 verify.yml.tpl").toContain(".github/workflows/verify.yml.tpl")
+    expect(tarText, "git archive 漏了 release.yml.tpl").toContain(".github/workflows/release.yml.tpl")
+  }, 60000)
   test("_zcode 的 node 来源要钉在具体版本目录,不能用 latest-vXX.x", () => {
     const zb = JSON.parse(read("workbench/zcode_bundle.json"))
     const items = JSON.stringify(zb)
@@ -128,7 +166,7 @@ describe("脚本可换机器跑(issue #13):不写死本机路径", () => {
     expect(bp, "REQUIRED 缺 icon.ico").toMatch(/REQUIRED\s*=\s*\[[\s\S]*\("icon\.ico",\s*100_000\)/)
     expect(read("workbench/check_package.ps1"), "check_package 的必查表缺 icon.ico").toContain('"icon.ico"')
     const mk = read("workbench/make-setup-iexpress.py")
-    expect(mk, "make-setup 没把 icon.ico 换进 Setup.exe").toContain("apply_exe_icon(out, icon_path)")
+    expect(mk, "make-setup 没把 icon.ico 换进 Setup.exe").toContain("apply_exe_icon(tmp_out, icon_path)")
     expect(existsSync(join(ROOT, "icon.ico")), "仓库根目录没有 icon.ico").toBe(true)
     const ws = read("wb-studio.mjs")
     // 拆分 #23:两个页面的模板在 src/studio/pages/ 下;服务端占位符替换仍在 wb-studio.mjs
@@ -794,7 +832,7 @@ with open(IN["slim"], "rb") as f:
     SLIM_BLOB = f.read()
 NAME, MANIFEST, VOLUMES_MANIFEST = p.NAME, "N.E.K.O.PluginWorkshop-Manifest.json", tls.VOLUMES_MANIFEST_NAME
 SLIM = p.SLIM_UPDATE_NAME
-state = {"gh_release": None, "gh_assets": [], "gt_release": None, "gt_assets": [], "next_id": 100}
+state = {"gh_release": None, "gh_assets": [], "gt_release": None, "gt_assets": [], "next_id": 100, "gh_fail": 0, "gt_fail": 0}
 
 def multipart_file(raw):
     head = raw[:400].decode("latin1")
@@ -805,6 +843,12 @@ def multipart_file(raw):
     return name, raw[start:end]
 
 def fake_call(url, data=None, method="GET", ctype="application/json", raw=None, headers=None, timeout=900):
+    # K26:按场景注入头几次建 release 的 502(模拟抖动),用来验「重试成功不误报失败」
+    if method == "POST" and url.endswith("/releases"):
+        key = "gh_fail" if "api.github.com" in url else ("gt_fail" if "gitee.com" in url else "")
+        if key and state.get(key, 0) > 0:
+            state[key] -= 1
+            return 502, "Bad Gateway (mock)"
     if "api.github.com" in url or "uploads.github.com" in url:
         if method == "POST" and url.endswith("/releases"):
             state["gh_release"] = {"id": 11}
@@ -851,13 +895,39 @@ def fake_call(url, data=None, method="GET", ctype="application/json", raw=None, 
     raise AssertionError("unexpected url " + url)
 
 class FakeGit:
-    def __init__(self, stdout=""):
-        self.stdout, self.stderr, self.returncode = stdout, "", 0
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+TAG_NAME = "v" + json.load(open(os.path.join(ROOT_DIR, "package.json"), encoding="utf-8"))["version"]
+LOCAL_SHA = "0" * 40
+gh_git = {"remote_tags": {"gitee": False, "origin": False}, "remote_sha": {}, "fail_push": 0, "fail_ls": False, "ignore_push": False, "pushes": []}
+
+def fake_git_tls(args, cwd=None, timeout=0):
+    if args and args[0] == "ls-remote":
+        remote = args[1]
+        if gh_git["fail_ls"]:
+            return FakeGit("", "fatal: unable to access remote", 128)
+        sha = gh_git.get("remote_sha", {}).get(remote)
+        if sha:
+            return FakeGit(sha + "\trefs/tags/" + TAG_NAME + "\n")
+        if gh_git["remote_tags"].get(remote):
+            return FakeGit(LOCAL_SHA + "\trefs/tags/" + TAG_NAME + "\n")
+        return FakeGit("")
+    if args and args[0] == "push":
+        gh_git["pushes"].append(list(args))
+        remote = args[2] if (len(args) > 2 and args[1] == "--force") else args[1]
+        if gh_git["fail_push"] > 0:
+            gh_git["fail_push"] -= 1
+            return FakeGit("", "fatal: could not push", 1)
+        if remote in gh_git["remote_tags"] and not gh_git["ignore_push"]:
+            gh_git["remote_tags"][remote] = True
+        return FakeGit("", "pushed", 0)
+    return FakeGit()
 
 p.call = fake_call
 p.cred = lambda host: "fake-token"
 p.git_nocred = lambda args, cwd=None: FakeGit("0" * 40 if args and args[0] == "rev-parse" else "")
-p.git_tls_run = lambda args, cwd=None, timeout=0: FakeGit()
+p.git_tls_run = fake_git_tls
 p.resolve_git = lambda: "git"
 p.resolve_node = lambda: IN["node"]
 _real_run = subprocess.run
@@ -937,14 +1007,70 @@ stale_state = seed_and_run({"id": 900, "name": NAME, "state": "starter", "size":
 stale_size = seed_and_run({"id": 901, "name": NAME, "state": "uploaded", "size": len(BLOB) - 1, "blob": b"stale"})
 # 同名资产 state=uploaded 且 size 一致:不删、不重传
 good_same = seed_and_run({"id": 902, "name": NAME, "state": "uploaded", "size": len(BLOB), "blob": BLOB})
+
+def reset_env(remote_tags=None, fail_push=0, fail_ls=False, ignore_push=False, remote_sha=None):
+    gh_git["remote_tags"] = dict(remote_tags or {"gitee": False, "origin": False})
+    gh_git["remote_sha"] = dict(remote_sha or {})
+    gh_git["fail_push"] = fail_push
+    gh_git["fail_ls"] = fail_ls
+    gh_git["ignore_push"] = ignore_push
+    gh_git["pushes"] = []
+    state["gh_release"] = None; state["gt_release"] = None
+    state["gh_assets"] = []; state["gt_assets"] = []
+    state["gh_fail"] = 0; state["gt_fail"] = 0
+
+def run_main(extra=None):
+    sys.argv = ["publish_release.py", "--exe", IN["exe"], "--notes", IN["notes"], "--update-zip", IN["slim"]] + list(extra or [])
+    buf, ebuf = io.StringIO(), io.StringIO()
+    rc = None
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(ebuf):
+            rc = p.main()
+    except SystemExit as e:
+        rc = e.code
+    return rc, buf.getvalue(), ebuf.getvalue()
+
+def tag_snap(rc, out, err):
+    return {"rc": rc, "out": (out + err)[-900:], "pushes": len(gh_git["pushes"]),
+            "gh_release": state["gh_release"], "gt_release": state["gt_release"],
+            "gh_assets": len(state["gh_assets"]), "gt_assets": len(state["gt_assets"])}
+
+# K08:tag 推不上去(普通推送 4 次重试都用尽)必须 return 1 且不建 release / 不传资产
+reset_env(remote_tags={"gitee": False, "origin": False}, fail_push=4)
+tag_push_fail = tag_snap(*run_main())
+# K08:ls-remote 失败是「远端状态未知」,不能当远端没这个 tag 继续推/建 release
+reset_env(fail_ls=True)
+tag_ls_fail = tag_snap(*run_main())
+# K08:推送返回 0 但回读远端 tag 不指向 local_sha → 拒绝继续
+reset_env(ignore_push=True)
+tag_readback = tag_snap(*run_main())
+# K08:--allow-tag-move 强推失败同样拦住,不建 release
+reset_env(remote_tags={"gitee": True, "origin": True}, remote_sha={"gitee": "1" * 40}, fail_push=100)
+tag_move_fail = tag_snap(*run_main(["--allow-tag-move"]))
+
+# K26:GitHub / Gitee 第一次建 release 都 502、重试成功 → 返回 0,不出现「发布未全部完成」
+reset_env(remote_tags={"gitee": True, "origin": True})
+state["gh_fail"] = 1; state["gt_fail"] = 1
+_rc, _out, _err = run_main()
+retry_then_ok = {"rc": _rc, "out": _out[-1600:], "incomplete": "发布未全部完成" in _out, "done": "双端发布完成" in _out,
+                 "gh_retried": "GitHub 第 1 次没成功" in _out, "gt_retried": "Gitee 第 1 次没成功" in _out}
+# K26:重试全部用尽(GitHub 6 次都 502)→ 仍记失败并返回 1
+reset_env(remote_tags={"gitee": True, "origin": True})
+state["gh_fail"] = 99
+_rc2, _out2, _err2 = run_main()
+retry_exhausted = {"rc": _rc2, "out": _out2[-1600:], "incomplete": "发布未全部完成" in _out2}
+
 print("##JSON##" + json.dumps({"rc": [rc1, rc2], "first": first, "rerun": rerun,
                               "stale_state": stale_state, "stale_size": stale_size, "good_same": good_same,
                               "bad_commit": bad_commit,
+                              "tag_push_fail": tag_push_fail, "tag_ls_fail": tag_ls_fail,
+                              "tag_readback": tag_readback, "tag_move_fail": tag_move_fail,
+                              "retry_then_ok": retry_then_ok, "retry_exhausted": retry_exhausted,
                               "out": out1[-700:] + " || " + out2[-500:]}, ensure_ascii=True))
 `
 
 /** 跑一遍 PUBLISH_MAIN_PRELUDE:dir 里放一份假安装包和一份更新说明,vmax 是调小后的卷上限(0 = 不调)。 */
-function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; rerun: any; out: string; stale_state: any; stale_size: any; good_same: any } {
+function runPublishMain(dir: string, vmax: number): Record<string, any> {
   if (!PY.path) throw new Error(TOOLS)
   const K = keys()
   rmSync(dir, { recursive: true, force: true })
@@ -954,10 +1080,39 @@ function runPublishMain(dir: string, vmax: number): { rc: number[]; first: any; 
   const ver = JSON.parse(read("package.json")).version
   const slim = fakeSlim(dir, { version: ver, ref: "v" + ver, commit: "0".repeat(40) })
   const slimBad = fakeSlim(join(dir, "bad-commit"), { version: ver, ref: "v" + ver, commit: "f".repeat(40) })
+  // K27:make-setup-iexpress.py 出包时写在 Setup.exe 旁的旁路构建信息(这次是手写的等价物)
+  writeSetupSidecar(exe, { version: ver, ref: "v" + ver, commit: "0".repeat(40), payloadFile: slim })
   const r = spawnSync(PY.path, [...PY_ARGS, "-X", "utf8", "-", ROOT, dir, Buffer.from(JSON.stringify({ exe, notes, slim, slim_bad: slimBad, vmax, node: NODE.path, pub: K.pubA })).toString("base64")], {
     input: PUBLISH_MAIN_PRELUDE, encoding: "utf8", env: PY_ENV(), windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 180000,
   })
   return emitted(r) as { rc: number[]; first: any; rerun: any; out: string; bad_commit: any }
+}
+
+/** 手写一份 make-setup-iexpress.py 风格的旁路构建信息(exe + ".buildinfo.json"),给 publish_release.py 的闸用。 */
+function writeSetupSidecar(exe: string, o: { version: string; ref: string; commit: string; payloadFile: string; setupSha256?: string; setupSize?: number; payloadSha256?: string }): string {
+  const exeBytes = readFileSync(exe)
+  const payload = readFileSync(o.payloadFile)
+  const p = exe + ".buildinfo.json"
+  writeFileSync(p, JSON.stringify({
+    generator: "workbench/make-setup-iexpress.py",
+    version: o.version, ref: o.ref, commit: o.commit,
+    setupSha256: o.setupSha256 ?? sha256(exeBytes),
+    setupSize: o.setupSize ?? exeBytes.length,
+    payloadSha256: o.payloadSha256 ?? sha256(payload),
+    payloadSize: payload.length,
+  }, null, 2) + "\n", "utf8")
+  return p
+}
+
+/** 只测 publish_release.py 碰 git/网络之前的前置闸:收窄 PATH 并把 GIT_BIN 指到不存在的位置。 */
+function runPublishOffline(args: string[]) {
+  if (!PY.path) throw new Error(TOOLS)
+  const emptyPath = join(WORK27, "empty-path-offline")
+  mkdirSync(emptyPath, { recursive: true })
+  return spawnSync(PY.path, ["-I", "-B", "-X", "utf8", join(ROOT, "workbench", "publish_release.py"), ...args], {
+    encoding: "utf8", windowsHide: true, timeout: 60000,
+    env: { ...PY_ENV(), GIT_BIN: join(WORK27, "no-git-here"), PATH: emptyPath },
+  })
 }
 
 describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", () => {
@@ -1139,6 +1294,121 @@ describe("发布脚本 publish_release.py(issue #27):资产名与清单断言", 
     expect(r.good_same.count).toBe(1)
     expect(r.good_same.out).toContain("GitHub 资产已存在(state=uploaded")
   }, T)
+})
+
+describe("发布脚本 publish_release.py(K08/K26/K27):tag 推送失败/重试误报/Setup.exe 出身核对", () => {
+  rt("K08/K26:main() 真跑:tag 推不上去、ls-remote 失败、回读不一致、强推失败都返回 1 且不建 release;首次 502 重试成功不误报失败", () => {
+    const r = runPublishMain(join(WORK27, "publish-main-tag-gates"), 0)
+    // K08:普通推送 4 次都失败(gitee):拦住建 release/传资产
+    expect(r.tag_push_fail.rc, r.tag_push_fail.out).toBe(1)
+    expect(r.tag_push_fail.gh_release, "tag 没推上去时不许建 GitHub release(否则会按默认分支 HEAD 建 tag)").toBeNull()
+    expect(r.tag_push_fail.gt_release, "tag 没推上去时不许建 Gitee 发行版").toBeNull()
+    expect(r.tag_push_fail.gh_assets + r.tag_push_fail.gt_assets).toBe(0)
+    expect(r.tag_push_fail.pushes, "gitee 4 次失败 + origin 1 次成功").toBe(5)
+    expect(r.tag_push_fail.out).toContain("tag 没有在两端正确就位")
+    // K08:ls-remote 失败 → 远端状态未知,不推也不建 release
+    expect(r.tag_ls_fail.rc).toBe(1)
+    expect(r.tag_ls_fail.pushes, "ls-remote 失败不能当成远端没 tag 去推").toBe(0)
+    expect(r.tag_ls_fail.gh_release).toBeNull()
+    expect(r.tag_ls_fail.gt_release).toBeNull()
+    expect(r.tag_ls_fail.out).toContain("ls-remote 失败")
+    // K08:推送返回 0 但回读远端不指向 local_sha → 拦住
+    expect(r.tag_readback.rc).toBe(1)
+    expect(r.tag_readback.gh_release).toBeNull()
+    expect(r.tag_readback.gt_release).toBeNull()
+    expect(r.tag_readback.out).toContain("回读不一致")
+    // K08:--allow-tag-move 强推失败同样拦住
+    expect(r.tag_move_fail.rc).toBe(1)
+    expect(r.tag_move_fail.gh_release).toBeNull()
+    expect(r.tag_move_fail.gt_release).toBeNull()
+    expect(r.tag_move_fail.out).toContain("强推失败")
+    // K26:第一次建 release 502、第二次成功 → 返回 0、不出现「发布未全部完成」、正常报完成
+    expect(r.retry_then_ok.rc, r.retry_then_ok.out).toBe(0)
+    expect(r.retry_then_ok.gh_retried).toBe(true)
+    expect(r.retry_then_ok.gt_retried).toBe(true)
+    expect(r.retry_then_ok.incomplete, "重试成功的旧错误不该再被报成失败").toBe(false)
+    expect(r.retry_then_ok.done).toBe(true)
+    expect(r.retry_then_ok.out).not.toContain("发布未全部完成")
+    // K26:重试全部用尽 → 仍记失败并返回 1
+    expect(r.retry_exhausted.rc).toBe(1)
+    expect(r.retry_exhausted.incomplete).toBe(true)
+    expect(r.retry_exhausted.out).toContain("github:建 release 失败")
+  }, T)
+
+  rt("K27:publish_release.py 校验 Setup.exe 旁路构建信息:缺失/字节不符/版本不符/提交不符/载荷不符一律退出码 2", () => {
+    const dir = join(WORK27, "publish-setup-sidecar")
+    mkdirSync(dir, { recursive: true })
+    const exe = fakeSetup(dir)
+    const notes = join(dir, "notes.md")
+    writeFileSync(notes, "release notes for sidecar gates\n", "utf8")
+    const ver = JSON.parse(read("package.json")).version
+    const slim = fakeSlim(join(dir, "slim"), { version: ver, ref: "v" + ver, commit: "0".repeat(40) })
+    const args = ["--exe", exe, "--notes", notes, "--update-zip", slim]
+    const sidecar = exe + ".buildinfo.json"
+    // 缺旁路信息 → 拒发
+    rmSync(sidecar, { force: true })
+    let r = runPublishOffline(args)
+    expect(r.status, r.stderr).toBe(2)
+    expect(r.stderr).toContain("旁路构建信息")
+    expect(r.stderr).not.toContain("没有 git")
+    // 旧 Setup.exe(旁路记录的 sha256 与手里这份字节对不上)→ 拒发
+    writeSetupSidecar(exe, { version: ver, ref: "v" + ver, commit: "0".repeat(40), payloadFile: slim, setupSha256: "0".repeat(64) })
+    r = runPublishOffline(args)
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("旁路构建信息对不上")
+    // 版本/标签对不上
+    writeSetupSidecar(exe, { version: "0.0.0", ref: "v0.0.0", commit: "0".repeat(40), payloadFile: slim })
+    r = runPublishOffline(args)
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("安装包的构建信息与本次发布对不上")
+    // 与 update-zip 的 BUILD_INFO.commit 不是同一次构建
+    writeSetupSidecar(exe, { version: ver, ref: "v" + ver, commit: "f".repeat(40), payloadFile: slim })
+    r = runPublishOffline(args)
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("不是同一次构建")
+    // 载荷不是同一份字节(Setup.exe 里打的是旧 payload)
+    writeSetupSidecar(exe, { version: ver, ref: "v" + ver, commit: "0".repeat(40), payloadFile: slim, payloadSha256: "0".repeat(64) })
+    r = runPublishOffline(args)
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain("载荷与程序更新包不是同一份字节")
+    // 全部对得上:过本地全部前置闸(打出「发布 vX.Y.Z」那一行),没有一条旁路错误拦它
+    writeSetupSidecar(exe, { version: ver, ref: "v" + ver, commit: "0".repeat(40), payloadFile: slim })
+    r = runPublishOffline(args)
+    const all = String(r.stdout || "") + String(r.stderr || "")
+    expect(all, "旁路构建信息全部对得上时不该被这些闸拦住").toContain(`发布 v${ver}`)
+    expect(all).not.toContain("旁路构建信息")
+    expect(all).not.toContain("安装包的构建信息与本次发布对不上")
+    expect(all).not.toContain("不是同一次构建")
+    expect(all).not.toContain("载荷与程序更新包不是同一份字节")
+  }, T)
+
+  rt("K27:make-setup-iexpress.py 开工先删旧 --out/旁路信息;闸门失败后磁盘上不留上一版 Setup.exe", () => {
+    const src = read("workbench/make-setup-iexpress.py")
+    expect(src).toContain("SETUP_INFO_SUFFIX")
+    expect(src).toContain('tmp_out = out + ".building.exe"')
+    expect(src).toContain("os.replace(tmp_out, out)")
+    expect(src).toContain("apply_exe_icon(tmp_out, icon_path)")
+    expect(src.indexOf("for stale in (out, sidecar, tmp_out):"), "删旧产物必须在 assert_fresh 之前").toBeLessThan(src.indexOf("info = assert_fresh(a.zip)"))
+    expect(src).toContain('"payloadSha256"')
+    expect(src).toContain('"setupSha256"')
+    expect(src).toContain("os.replace(sidecar_tmp, sidecar)")
+    const dir = join(WORK27, "make-setup-stale")
+    mkdirSync(dir, { recursive: true })
+    const out = join(dir, NAME)
+    const sidecar = out + ".buildinfo.json"
+    writeFileSync(out, Buffer.from("OLD SETUP EXE"), "latin1")
+    writeFileSync(sidecar, JSON.stringify({ version: "0.0.0" }), "utf8")
+    // 非 zip 的载荷:assert_fresh 第一道闸就失败;旧 --out 与旁路信息必须已被删掉
+    const badZip = join(dir, "payload.zip")
+    writeFileSync(badZip, "this is not a zip file", "utf8")
+    const r = spawnSync(PY.path, [...PY_ARGS, join(ROOT, "workbench", "make-setup-iexpress.py"),
+      "--zip", badZip, "--runtimes", join(dir, "no-runtimes.zip"), "--extras", join(dir, "no-extras"), "--out", out], {
+      encoding: "utf8", windowsHide: true, timeout: 60000,
+    })
+    expect(r.status, r.stdout + r.stderr).not.toBe(0)
+    expect(existsSync(out), "闸门失败后旧 Setup.exe 还在(会被当新包发布)").toBe(false)
+    expect(existsSync(sidecar), "闸门失败后旧旁路构建信息还在").toBe(false)
+  }, 60000)
 })
 
 /** 把 update_sign.cjs 原样拷进临时目录,旁边放一份只换了 pubkey 的 wb-agent-lib.mjs

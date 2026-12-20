@@ -443,8 +443,12 @@ describe("安装器 make-setup-iexpress.py:运行时包与随包三件是必填�
     }
     expect(read("使用说明.txt")).toContain("不接受普通参数")
     expect(src).toContain("IExpress 外壳不接受普通参数")
-    // 工坊自己的内置更新也是不带参数启动安装器的(scheduleApply 拆分 #23 起在 src/studio/update.mjs)
-    expect(read("src/studio/update.mjs")).toContain('`"${sys}\\\\cmd.exe" /c start "" /wait "${filePath}"`')
+    // 工坊自己的内置更新也是不带参数启动安装器的(scheduleApply 拆分 #23 起在 src/studio/update.mjs);
+    // K04:直接调用安装器拿退出码(不再用拿不到退出码的 `cmd /c start "" /wait`),失败写日志、保住 pending.json
+    const studioUpdate = read("src/studio/update.mjs")
+    expect(studioUpdate).not.toContain('cmd.exe" /c start "" /wait "${filePath}"')
+    expect(studioUpdate).toContain('`"${filePath}"`')
+    expect(studioUpdate).toContain('if not "%APPLY_RC%"=="0" goto apply_failed')
   })
 })
 
@@ -505,15 +509,29 @@ describe("start.cmd:不再强制 OpenCode 引擎,改查真正起不来就缺的�
     expect(line).not.toContain("Programs\\\\NEKOWorkshop")
     expect(line).toContain("$port=5099")
     expect(line).toContain("Join-Path $root 'wb-studio.config.json'")
-    expect(line).toContain("$port=[int]$j.port")
+    // 端口校验只看类型与纯数字串:PowerShell 的 -ge/-le 是松散比较,JSON 布尔 true 会被当成端口 1,
+    // 字符串 '8000' 会被判非法回退 5099(而 Bun 的 http server 能监听字符串端口)
+    expect(line).toContain("$p=$j.port")
+    expect(line).toContain("$p -is [bool]")
+    expect(line).toContain("$p -is [string]")
+    expect(line).toContain("$p -is [int]")
+    expect(line).toContain("$s -match '^[0-9]{1,5}$'")
+    expect(line).toContain("$n -ge 1 -and $n -le 65535")
+    expect(line).not.toContain("$j.port -ge 1")
     expect(line).toContain("$base='http://127.0.0.1:'+$port")
     expect(line).toContain("Invoke-WebRequest -Uri ($base+'/api/health')")
+    // 探活超时 5 秒,与 start.sh 对齐:/api/health 自己要先探引擎(最多 3 秒),实测活着也要 3.4 秒才回,2 秒会误判成死锁
+    expect(line).toContain("-UseBasicParsing -TimeoutSec 5")
+    expect(line).not.toContain("-TimeoutSec 2")
+    expect(src).toContain("rem The probe timeout is 5s, same as start.sh, not 2s")
     expect(line).not.toContain("'http://127.0.0.1:5099")
     expect(line).toContain("Join-Path $root 'runtime\\studio.lock'")
     // 这一行嵌在批处理的括号块里:里面不许再有字面双引号 —— cmd 不认 \" 当转义,成对的 \" 会把 cmd 的引号
     // 状态翻掉,括号块里的括号就提前闭合(2026-12-19 实测 start.cmd 报 "was unexpected at this time")。
     // 路径两边要的双引号改用 PowerShell 的 [char]34。
     expect(line).not.toContain('\\"')
+    // 整行只有外层 -Command "..." 的一对双引号,内部一律用单引号(否则 cmd 的引号状态会被翻掉)
+    expect((line.match(/"/g) || []).length, "这一行只能有外层那一对双引号").toBe(2)
     expect(line).toContain("$q=[char]34")
     expect(line).toContain("$prof='--user-data-dir='+$q+$root+'\\runtime\\edge-profile'+$q")
     expect(line).toContain("$app='--app='+$base")

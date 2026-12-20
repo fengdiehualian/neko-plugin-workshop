@@ -666,6 +666,31 @@ describe("参数预设 sandbox-presets.mjs:读、存、删(不需要 Python、�
     expect(textOf(two.file)).toBe(before2)
   })
 
+  test("写之前那个位置上已有 .tmp 文件:不覆盖也不删除;检查之后被抢占(EEXIST)同样不碰它", () => {
+    const { file, tmp } = shop()
+    expect(save(file, { name: "第一套" }).ok).toBe(true)
+    const before = textOf(file)
+    writeFileSync(tmp, "PRE-EXISTING TMP", "utf8")
+
+    // 写入前就存在:独占创建/预检查拒绝,原 .tmp 内容原样保留,正式文件不变
+    const r = save(file, { name: "第二套" })
+    expect(r).toMatchObject({ ok: false, status: 500 })
+    expect(r.error).toContain("写临时文件失败")
+    expect(r.error).toContain("被别的东西占着,面板没有动它")
+    expect(r.error).toContain("sandbox-presets.json.tmp")
+    expect(readFileSync(tmp, "utf8")).toBe("PRE-EXISTING TMP")
+    expect(textOf(file)).toBe(before)
+
+    // 检查时没看见、写入时被别的程序抢占:独占创建(wx)报 EEXIST,不覆盖也不删除
+    const raceIo = { exists: (p: string) => (p === tmp ? false : existsSync(p)) }
+    const r2 = save(file, { name: "第二套" }, raceIo)
+    expect(r2).toMatchObject({ ok: false, status: 500 })
+    expect(r2.error).toContain("写临时文件失败")
+    expect(r2.error).toContain("被别的东西占着,面板没有动它")
+    expect(readFileSync(tmp, "utf8")).toBe("PRE-EXISTING TMP")
+    expect(textOf(file)).toBe(before)
+  })
+
   test("写完回读对不上(读回来的是别的内容):按失败应答,说回读对不上;删除的那条路一样", () => {
     const { file } = shop()
     const a = save(file, { name: "第一套" })

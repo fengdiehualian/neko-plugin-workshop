@@ -24,19 +24,26 @@ function basicAuth(auth) {
   return "Basic " + Buffer.from(auth).toString("base64")
 }
 
-function makeClient(server, auth) {
+function makeClient(server, auth, directory) {
   const v2 = Boolean(auth)
   const base = v2 ? `${server}/api` : server
   const headers = { "content-type": "application/json" }
   if (auth) headers.authorization = basicAuth(auth)
+  // v1 的 bun dev serve 端点无前缀,靠每请求的 ?directory= 决定路由到哪个工作区(见文件头);
+  // v2 走 /api 前缀、按进程 cwd 路由,不带这个参数
+  const dirQuery = !v2 && directory ? `directory=${encodeURIComponent(String(directory))}` : ""
+  const withDir = (path) => {
+    if (!dirQuery) return path
+    return `${path}${path.includes("?") ? "&" : "?"}${dirQuery}`
+  }
   const call = async (path, init = {}) => {
-    const res = await fetch(`${base}${path}`, { ...init, headers: { ...headers, ...(init.headers || {}) } })
+    const res = await fetch(`${base}${withDir(path)}`, { ...init, headers: { ...headers, ...(init.headers || {}) } })
     const body = await res.text()
     let json = null
     try { json = JSON.parse(body) } catch {}
     return { status: res.status, json, body }
   }
-  return { v2, call }
+  return { v2, call, withDir }
 }
 
 /** 扫描工作区根目录,返回任务开始后新产出的 .neko-plugin / .neko-bundle 文件 */
@@ -365,7 +372,7 @@ async function askUser(fn, info, signal) {
 
 export async function driveAgent(opts) {
   const SERVER = opts.server || "http://127.0.0.1:4096"
-  const client = makeClient(SERVER, opts.auth)
+  const client = makeClient(SERVER, opts.auth, opts.dir)
   const TIMEOUT = opts.timeout ?? 1500
   // 无进展看门狗:引擎侧连续 N 秒没有任何事件(模型卡死/接口吊住)就自动中止,
   // 不再傻等到总超时(实测踩过:引擎请求吊死,用户白等 24 分钟才看到「等待超时」)。
@@ -412,7 +419,7 @@ export async function driveAgent(opts) {
   const connectEvents = async () => {
     while (!status.idle && !streamDead) {
       try {
-        const res = await fetch(client.v2 ? `${SERVER}/api/event` : `${SERVER}/event`, {
+        const res = await fetch(client.v2 ? `${SERVER}/api/event` : `${SERVER}${client.withDir("/event")}`, {
           signal: controller.signal,
           headers: client.v2 ? { authorization: basicAuth(opts.auth) } : {},
         })
@@ -734,6 +741,11 @@ export async function driveAgent(opts) {
       } catch {}
       await new Promise((r) => setTimeout(r, 2000))
     }
+  } else if (!client.v2 && !aborted && !stalled) {
+    // v1 没有 v2 的历史消息端点:回复只能在事件流的 message.part.updated 里收集(finalTexts)。
+    // 取最后一条非空文本作为本轮回复,与 v2 共用下面的收尾判定(以前不读 finalTexts,v1 恒 ok:false/reply:null)
+    const latest = [...finalTexts].reverse().find((x) => String(x.text || "").trim())
+    if (latest) finalReply = latest.text
   }
 
   const fatal = !status.idle
@@ -944,6 +956,35 @@ function signalGroup(child, sig) {
   try { process.kill(-child.pid, sig) } catch { try { child.kill(sig) } catch { /* 杀不动也只能这样了 */ } }
 }
 
+/** 按流解码子进程输出:Buffer 分块边界可能落在多字节 UTF-8 字符中间,逐块 `out += c` 会把被劈开的字符
+ *  逐块解成 U+FFFD(长中文回复被静默写坏)。用 TextDecoder(stream) 把跨块字节拼回完整字符后再累加,
+ *  上限按解码后的字符数截断。flush() 把流末尾残留的半个字符冲出来。 */
+function makeTextCollector(cap) {
+  const decoder = new TextDecoder("utf-8")
+  let buf = ""
+  let full = false
+  return {
+    push(chunk) {
+      if (full) return
+      const s = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true })
+      if (!s) return
+      buf += s
+      if (buf.length >= cap) {
+        buf = buf.slice(0, cap)
+        full = true
+      }
+    },
+    flush() {
+      if (full) return
+      const tail = decoder.decode()
+      if (tail) buf = (buf + tail).slice(0, cap)
+    },
+    get text() {
+      return buf
+    },
+  }
+}
+
 /**
  * CLI 底座驱动(engineMode:"cli",任意 Agent CLI 可插拔引擎)
  *
@@ -1010,10 +1051,10 @@ export async function driveAgentCli(opts) {
       child.stdin.end()
     }
     const CAP = 200000
-    let out = ""
-    let errText = ""
-    child.stdout.on("data", (c) => { if (out.length < CAP) out += c })
-    child.stderr.on("data", (c) => { if (errText.length < CAP) errText += c })
+    const out = makeTextCollector(CAP)
+    const errOut = makeTextCollector(CAP)
+    child.stdout.on("data", (c) => out.push(c))
+    child.stderr.on("data", (c) => errOut.push(c))
     const cleanup = () => { if (textFile) try { unlinkSync(textFile) } catch {} }
     const killTree = () => killAgentTree(child)
     const timer = setTimeout(() => { killTree(); finish({ kind: "timeout" }) }, timeoutSec * 1000)
@@ -1032,6 +1073,10 @@ export async function driveAgentCli(opts) {
       clearTimeout(timer)
       opts.signal?.removeEventListener?.("abort", onAbort)
       cleanup()
+      out.flush()
+      errOut.flush()
+      const outText = out.text
+      const errText = errOut.text
       const artifacts = scanArtifacts(opts.dir || process.cwd(), startedAt)
       const modifiedFiles = scanModifiedFiles(opts.dir || process.cwd(), startedAt)
       const base = { sessionId: opts.sessionID || `cli_${startedAt}`, idle: true, stats: { permissions: 0, questions: 0 }, artifacts, modifiedFiles }
@@ -1040,19 +1085,19 @@ export async function driveAgentCli(opts) {
         return
       }
       if (fail.kind === "stopped") {
-        resolve({ ok: false, ...base, error: "任务已停止", reply: out.trim() || null, stopped: true })
+        resolve({ ok: false, ...base, error: "任务已停止", reply: outText.trim() || null, stopped: true })
         return
       }
       if (fail.kind === "timeout") {
-        resolve({ ok: false, ...base, error: `CLI 底座超时(${timeoutSec}s),已连子进程一起清理`, reply: out.trim() || null })
+        resolve({ ok: false, ...base, error: `CLI 底座超时(${timeoutSec}s),已连子进程一起清理`, reply: outText.trim() || null })
         return
       }
       const code = fail.code
-      const reply = out.trim()
+      const reply = outText.trim()
       resolve({
         ok: code === 0 && reply.length > 0,
         ...base,
-        error: code === 0 ? null : `CLI 底座退出码 ${code}:${(errText.trim() || out.trim() || "(无输出)").slice(-800)}`,
+        error: code === 0 ? null : `CLI 底座退出码 ${code}:${(errText.trim() || outText.trim() || "(无输出)").slice(-800)}`,
         reply: reply || null,
       })
     }
@@ -1178,9 +1223,10 @@ async function runZcodeOnce(opts = {}) {
       return
     }
     const CAP = 400000
-    let out = "", errText = ""
-    child.stdout.on("data", (c) => { if (out.length < CAP) out += c; heartbeat() })
-    child.stderr.on("data", (c) => { if (errText.length < CAP) errText += c; heartbeat() })
+    const out = makeTextCollector(CAP)
+    const errOut = makeTextCollector(CAP)
+    child.stdout.on("data", (c) => { out.push(c); heartbeat() })
+    child.stderr.on("data", (c) => { errOut.push(c); heartbeat() })
     const killTree = () => killAgentTree(child)
     const timer = setTimeout(() => { killTree(); finish({ kind: "timeout" }) }, timeoutSec * 1000)
     // 无输出看门狗:verbose 心跳一断就说明真挂死了(而不是"任务大、干得久"),到点杀树
@@ -1202,10 +1248,14 @@ async function runZcodeOnce(opts = {}) {
       clearTimeout(timer)
       clearTimeout(stallTimer)
       opts.signal?.removeEventListener?.("abort", onAbort)
-      const parsed = parseZcodeOutput(out)
+      out.flush()
+      errOut.flush()
+      const outText = out.text
+      const errText = errOut.text
+      const parsed = parseZcodeOutput(outText)
       if (!parsed.sessionId) {
         // 诊断:输出里没有可用的会话 id 时留一份原始样本(截断),便于定位字段形态
-        console.warn("[wb-agent-lib] zcode 输出未含 sessionId,前 240 字:" + String(out).replace(/\s+/g, " ").slice(0, 240))
+        console.warn("[wb-agent-lib] zcode 输出未含 sessionId,前 240 字:" + String(outText).replace(/\s+/g, " ").slice(0, 240))
       }
       if (parsed.usage && parsed.usage.inputTokens !== undefined && parsed.usage.input === undefined) {
         parsed.usage = {
@@ -1245,7 +1295,7 @@ async function runZcodeOnce(opts = {}) {
         ...base,
         error: code === 0
           ? (reply ? null : "ZCode 没有返回内容")
-          : `ZCode 退出码 ${code}:${(errText.trim() || out.trim() || "(无输出)").slice(0, 1200)}`,
+          : `ZCode 退出码 ${code}:${(errText.trim() || outText.trim() || "(无输出)").slice(0, 1200)}`,
         reply: reply || null,
       })
     }
@@ -1350,7 +1400,13 @@ export function isLocalUpdateFeed(url) {
   if (u.username || u.password) return false
   const h = String(u.hostname || "").toLowerCase().replace(/^\[|\]$/g, "")
   if (h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1") return true
-  return /^127\./.test(h) // 127/8 整段都是回环
+  // 127/8 整段都是回环,但必须按 IPv4 四段数值判断:只看 ^127\. 前缀会把 127.evil.com、
+  // 127.0.0.1.evil.com 这类公网域名误判成本机源,绕过 WB_UPDATE_FEED 只允许本机的准入
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!m) return false
+  const octets = m.slice(1, 5).map(Number)
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false
+  return octets[0] === 127
 }
 
 // ---------- 更新资产挑选(纯逻辑,便于单测;调用方 wb-studio.mjs resolveReleaseSources) ----------

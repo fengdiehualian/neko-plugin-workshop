@@ -325,7 +325,38 @@ describe("plugin_conformance.py 真跑:夹具与模板产物通过,缺关键文�
         expect(warnCodes(item).filter((c) => c !== "C14"), `${TEMPLATES[i]} 除 C14 外不该有 warning:` + JSON.stringify(item.warnings)).toEqual([])
       }
     } finally {
-      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      rmSync(work, { recursive: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 120_000)
+})
+
+// ---------------------------------------------------------------- 门禁脚本可运行性(K46)
+
+describe("package.json 的 check:plugin 可运行 + 无参数不再 return 2 (K46)", () => {
+  test("check:plugin 带上了要检查的目录(合规夹具),与 README 的写法一致", () => {
+    const pkg = JSON.parse(read("package.json"))
+    const parts = String(pkg.scripts["check:plugin"] || "").trim().split(/\s+/)
+    expect(parts[0], "check:plugin 应该用 python 跑").toMatch(/^python3?$/)
+    expect(parts[1]).toBe("tools/plugin_conformance.py")
+    expect(parts.slice(2), "check:plugin 没带插件目录,脚本会打印用法并 return 2").toContain(FIXTURE_REL)
+  })
+
+  pyTest("按 package.json 的 check:plugin 命令真跑一遍:退出码 0,检查到合规夹具", () => {
+    const pkg = JSON.parse(read("package.json"))
+    const parts = String(pkg.scripts["check:plugin"] || "").trim().split(/\s+/)
+    const r = spawnSync(PY.path, ["-B", ...parts.slice(1)], {
+      cwd: ROOT, encoding: "utf8", env: PY_ENV, windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
+    })
+    expect(r.status, `check:plugin 应退出 0:\n${r.stdout}\n${r.stderr}`).toBe(0)
+    expect(String(r.stdout || "")).toContain("conformance_plugin")
+  }, 60_000)
+
+  pyTest("无参数运行 plugin_conformance.py 不再以 2 结束:默认检查约定目录(至少含合规夹具,无 error)", () => {
+    const r = conformance([])
+    expect(r.status, `无参数不该被当成用法错误(exit 2):\n${r.stdout}\n${r.stderr}`).not.toBe(2)
+    expect(r.data, `--json 输出解析失败:\n${r.stdout}\n${r.stderr}`).not.toBeNull()
+    const item = r.data!.find((x) => x.dir.replace(/\\/g, "/").endsWith(FIXTURE_REL))
+    expect(item, "默认目标里没有仓库自带夹具 " + FIXTURE_REL + ":" + JSON.stringify(r.data!.map((x) => x.dir))).toBeDefined()
+    expect(item!.errors, "夹具不该有 error:" + JSON.stringify(item!.errors)).toEqual([])
+  }, 60_000)
 })

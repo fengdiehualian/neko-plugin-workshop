@@ -284,7 +284,10 @@ def unpack_forge(archive, dest, want_hash):
         # 核过的 .part 才换正式名字:先清旧目录,再改名(同磁盘内 rename 一步完成)
         remove_tree(final_dir)
         retry(lambda: os.rename(stage, final_dir))
-        with open(os.path.join(final_dir, FORGE_MARKER), "w", encoding="ascii", newline="\n") as mf:
+        # 标记文件必须写 CRLF:install.cmd 用 `findstr /X /C:"<hash>"` 整行匹配,Windows 的 findstr /X
+        # 对 LF-only 文件匹配失败(rc=1),会每次安装都误判标记不符并重放 forge。首次解包由 install.cmd 的
+        # `> file echo hash` 写盘(也是 CRLF),这里保持一致。
+        with open(os.path.join(final_dir, FORGE_MARKER), "w", encoding="ascii", newline="\r\n") as mf:
             mf.write(want_hash + "\n")
         retry(lambda: os.replace(lock_tmp, lock_path))
         lock_tmp = ""

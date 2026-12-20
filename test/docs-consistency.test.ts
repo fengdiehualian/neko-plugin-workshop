@@ -154,3 +154,61 @@ describe("语料数量:以 market-corpus 真实目录为准", () => {
     }
   })
 })
+
+// docs 修复(K31/K39)与一键安装部署:文档是手工折行的,比较时两边空白都去掉;只钉要点,不钉整段原文
+describe("试运行沙箱一键安装部署与已有插件文档口径", () => {
+  const manual = read(join(ROOT, "使用说明.txt"))
+  const studioReadme = read(join(ROOT, "src", "studio", "README.md"))
+  const squash = (s: string) => s.replace(/\s+/g, "")
+  const hasAll = (text: string, parts: string[], where: string) => {
+    const s = squash(text)
+    for (const p of parts) expect(s, `${where} 缺:${p}`).toContain(squash(p))
+  }
+  test("使用说明:一键安装部署的出现条件、五步、取消/重试、与手动命令的关系和限制", () => {
+    hasAll(manual, [
+      "🚀 一键安装部署",
+      "🧩 一键补齐环境",
+      "取 forge、环境检查、取源码、同步源码、装依赖(已经就位的步骤自动跳过)",
+      "它做的事和下面的手动命令是同一批脚本",
+      "可以随时点「⏹ 按 PID 停止」",
+      "可以点「重试」接着来(已经就位的步骤会自动跳过,环境检查和装依赖会再跑一遍)",
+      "重试或者停止都不会自动删掉沙箱文件夹",
+      "每一步有最长等待时间(取 forge 15 分钟、环境检查 2 分钟、取源码 30 分钟、同步源码 15 分钟、装依赖 45 分钟)",
+      "只由你点按钮并在确认框里点确定才触发",
+      "试运行、启停沙箱服务或更新工坊进行中时不能开始一键部署,一键部署进行中也不能试运行、启停沙箱服务或更新工坊",
+      "下面的手动步骤照旧可用",
+    ], "使用说明.txt")
+  })
+  test("K31:使用说明的 runtime 表与隐私一节覆盖已关联外部插件目录与 runtime/projects.json", () => {
+    hasAll(manual, [
+      "runtime\\projects.json 是「📂 已有插件」里关联的外部插件目录清单(只记 slug、linkId、目录路径和关联时间,最多 100 条、文件上限 64 KB)",
+      "你在「📂 已有插件」里关联的外部插件目录:工坊会读里面的 plugin.toml、扫描 .py 里的入口,体检时只读运行 neko_plugin_cli check",
+      "关联清单只记在本文件夹的 runtime\\projects.json 里,取消关联只改这份清单、不删磁盘上的文件",
+    ], "使用说明.txt")
+  })
+  test("K39:体检摘要只在当前页面有效,结果卡前 12 条、带入对话前 8 条", () => {
+    hasAll(manual, [
+      "体检摘要只在当前页面里留着(工坊不保存):刷新页面或重新打开工坊页面后就没有了",
+      "带入对话时问题最多带前 8 条",
+      "下面最多列出前 12 条问题",
+    ], "使用说明.txt")
+    hasAll(readme, [
+      "结果只在当前页面内存里,刷新页面后要重新体检,结果卡最多列前 12 条、带入对话带前 8 条",
+      "结果卡最多显示前 12 条、带入对话只带前 8 条且目前没有截断提示",
+      "关联清单存 `runtime/projects.json`",
+      "一键安装部署",
+      "sandbox-setup.mjs",
+      "state.setup",
+    ], "README.md")
+  })
+  test("src/studio/README 登记一键安装部署模块与打包白名单", () => {
+    hasAll(studioReadme, [
+      "sandbox-setup.mjs",
+      "startSandboxSetup",
+      "sandboxSetupStatus",
+      "judgeSandboxSetup",
+      "试运行沙箱的五个模块",
+      "一键安装部署",
+    ], "src/studio/README.md")
+  })
+})

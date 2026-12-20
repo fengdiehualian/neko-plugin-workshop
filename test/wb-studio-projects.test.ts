@@ -20,7 +20,7 @@ function freePort(): Promise<number> {
   })
 }
 
-async function startStudio() {
+async function startStudio(extraConfig: Record<string, unknown> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "wbstudio-proj-"))
   let child: ReturnType<typeof spawn> | null = null
   let buf = ""
@@ -47,6 +47,7 @@ async function startStudio() {
       openMode: "browser",
       workspace: "./workspace",
       timeoutSec: 120,
+      ...extraConfig,
     }, null, 2) + "\n", "utf8")
 
     const proc = spawn(process.execPath, [join(dir, "wb-studio.mjs")], {
@@ -244,6 +245,129 @@ describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
       expect(tgBad.items.some((x: any) => x.ref === "ext:demo_same")).toBe(false)
     } finally {
       await st.stop()
+      try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
+    }
+  }, 45_000)
+
+  test("slug 与 linkId 字符空间隔离:lnk_ 形态的旧 slug 映射到 ext:<linkId>;新关联避开 linkId 形态;未登记 ext:lnk_* 被拒绝", async () => {
+    const st = await startStudio()
+    const extRoot = mkdtempSync(join(tmpdir(), "neko-lnk-e2e-"))
+    const dirA = join(extRoot, "a", "lnk_12345678")
+    const dirB = join(extRoot, "b", "lnk_12345678")
+    mkdirSync(dirA, { recursive: true })
+    mkdirSync(dirB, { recursive: true })
+    writeFileSync(join(dirA, "plugin.toml"), `[plugin]\nid = "demo_lnk"\nname = "旧项目"\nversion = "0.1.0"\n`, "utf8")
+    writeFileSync(join(dirB, "plugin.toml"), `[plugin]\nid = "demo_lnk"\nname = "新项目"\nversion = "0.2.0"\n`, "utf8")
+
+    try {
+      const headers = { "content-type": "application/json", "x-wb-token": st.token }
+      const legacySlug = "lnk_12345678"
+      const legacyLinkId = "lnk_AAAAAAAA"
+      // 1. 旧版本留下的清单条目:slug 恰好长成 linkId 形态
+      writeFileSync(join(st.dir, "runtime", "projects.json"), JSON.stringify({
+        version: 1,
+        items: [{ slug: legacySlug, linkId: legacyLinkId, dir: dirA, addedAt: new Date().toISOString() }],
+      }, null, 2) + "\n", "utf8")
+
+      // 2. 保存预设:按 slug 精确查表映射到 ext:<linkId>,不再把 lnk_12345678 当 linkId 原样透传
+      const saveA = await fetch(st.base + "/api/sandbox/presets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "save", pluginRef: `ext:${legacySlug}`, pluginId: "demo_lnk", entry: "ping", name: "A 的参数", argsText: '{"from":"A"}' }),
+      })
+      expect(saveA.status).toBe(200)
+      const rawA = readFileSync(join(st.dir, "runtime", "sandbox-presets.json"), "utf8")
+      expect(rawA).toContain(`"ext:${legacyLinkId}"`)
+      expect(rawA).not.toContain(`"ext:${legacySlug}"`)
+
+      // 3. 解绑旧条目并关联同名新目录 B:新 slug 避开 lnk_ 形态;B 查不到 A 的预设(旧 slug 与旧 linkId 都不再通过校验)
+      expect((await fetch(st.base + "/api/projects/unlink", { method: "POST", headers, body: JSON.stringify({ slug: legacySlug }) })).status).toBe(200)
+      const rB = await (await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: dirB }) })).json() as any
+      expect(rB.ok).toBe(true)
+      expect(rB.item.slug).not.toBe(legacySlug)
+      expect(rB.item.slug).not.toMatch(/^lnk_[A-Za-z0-9_-]{8,32}$/)
+      expect(rB.item.linkId).toMatch(/^lnk_/)
+
+      const listB = await (await fetch(st.base + `/api/sandbox/presets?pluginRef=ext:${legacySlug}&entry=ping`, { headers })).json() as any
+      expect(listB.ok).toBe(true)
+      expect(listB.items).toEqual([])
+      const listOldLink = await (await fetch(st.base + `/api/sandbox/presets?pluginRef=ext:${legacyLinkId}&entry=ping`, { headers })).json() as any
+      expect(listOldLink.ok).toBe(true)
+      expect(listOldLink.items).toEqual([])
+
+      // 4. 未登记的 ext:lnk_* 不能存预设(400),查询也只回空列表
+      const saveForged = await fetch(st.base + "/api/sandbox/presets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "save", pluginRef: "ext:lnk_zzzzzzzz", pluginId: "demo_lnk", entry: "ping", name: "伪造", argsText: "{}" }),
+      })
+      expect(saveForged.status).toBe(400)
+      const listForged = await (await fetch(st.base + "/api/sandbox/presets?pluginRef=ext:lnk_zzzzzzzz&entry=ping", { headers })).json() as any
+      expect(listForged.ok).toBe(true)
+      expect(listForged.items).toEqual([])
+
+      // 5. 按当前 slug 正常保存/列出,存储键是新 linkId;磁盘上 A 的旧预设未被删
+      const saveB = await fetch(st.base + "/api/sandbox/presets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "save", pluginRef: `ext:${rB.item.slug}`, pluginId: "demo_lnk", entry: "ping", name: "B 的参数", argsText: '{"from":"B"}' }),
+      })
+      expect(saveB.status).toBe(200)
+      const listB2 = await (await fetch(st.base + `/api/sandbox/presets?pluginRef=ext:${rB.item.slug}&entry=ping`, { headers })).json() as any
+      expect(listB2.items.map((x: any) => x.name)).toEqual(["B 的参数"])
+      const rawAfterB = readFileSync(join(st.dir, "runtime", "sandbox-presets.json"), "utf8")
+      expect(rawAfterB).toContain(`"ext:${legacyLinkId}"`)
+      expect(rawAfterB).toContain(`"ext:${rB.item.linkId}"`)
+    } finally {
+      await st.stop()
+      try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
+    }
+  }, 45_000)
+
+  test("POST /api/projects/check 200 正例:对已关联项目执行只读体检并解析 issue(带 hint)", async () => {
+    // 假 N.E.K.O 源码树 + 假 cli.py(bun 把 .py 当 JS 跑,和 sandbox-runner 测试同一手法);
+    // 通过配置把 nekoRepo 指到假源码树、sandboxPython 指到当前运行时,不起真的 Python/宿主。
+    const fakeRoot = mkdtempSync(join(tmpdir(), "neko-check-e2e-"))
+    const repo = join(fakeRoot, "N.E.K.O")
+    mkdirSync(join(repo, "plugin", "neko_plugin_cli"), { recursive: true })
+    writeFileSync(join(repo, "plugin", "neko_plugin_cli", "cli.py"), [
+      "const args = process.argv.slice(2)",
+      "if (args[0] !== 'check') process.exit(9)",
+      "process.stdout.write('[FAIL] demo_wip: check found 1 error(s), 1 warning(s)\\n  [ERROR] [plugin].version must be a non-empty string\\n  [WARNING] .vscode/settings.json is missing\\n')",
+      "process.exitCode = 1",
+    ].join("\n") + "\n", "utf8")
+    const extRoot = mkdtempSync(join(tmpdir(), "neko-check-ext-"))
+    const extDir = join(extRoot, "demo_wip")
+    mkdirSync(extDir, { recursive: true })
+    writeFileSync(join(extDir, "plugin.toml"), `[plugin]\nid = "demo_wip"\nname = "体检演示"\nversion = "0.1.0"\n`, "utf8")
+
+    const st = await startStudio({ nekoRepo: repo, sandboxPython: process.execPath })
+    try {
+      const headers = { "content-type": "application/json", "x-wb-token": st.token }
+      const linkRes = await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: extDir }) })
+      expect(linkRes.status).toBe(200)
+
+      const checkRes = await fetch(st.base + "/api/projects/check", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ref: "ext:demo_wip" }),
+      })
+      expect(checkRes.status).toBe(200)
+      const j = await checkRes.json() as any
+      expect(j.ok).toBe(true)
+      expect(j.passed).toBe(false)
+      expect(j.exitCode).toBe(1)
+      expect(j.ref).toBe("ext:demo_wip")
+      expect(j.dir).toBe(extDir)
+      const err = j.issues.find((i: any) => i.severity === "error")
+      expect(err.message).toContain("[plugin].version")
+      expect(err.hint).toContain("version")
+      expect(j.issues.some((i: any) => i.severity === "warning")).toBe(true)
+      expect(j.errors).toBe(1)
+      expect(j.warnings).toBe(1)
+    } finally {
+      await st.stop()
+      try { rmSync(fakeRoot, { recursive: true, force: true }) } catch {}
       try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
     }
   }, 45_000)

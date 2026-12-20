@@ -15,7 +15,7 @@
 // eslint-disable-next-line n/no-unsupported-features/node-builtins
 import { parseArgs } from "node:util"
 import { resolve } from "node:path"
-import { scaffoldAndVerify, verifyProject } from "./src/index"
+import { scaffoldAndVerify, verifyProject, assertValidPackTemplate } from "./src/index"
 
 const USAGE = `用法:
   wb-plugin scaffold <packId> <template> [--out <dir>] [--neko <repo>] [--python <path>] [--strict] --PLUGIN_ID id --PLUGIN_NAME 名称 --CLASS_NAME 类名 [--PLUGIN_AUTHOR 作者]
@@ -118,6 +118,12 @@ async function main() {
   const template = positional[1]
   if (!packId || !template) {
     fail(USAGE)
+  }
+  // packId / template 直接拼进模板读取路径:先按 packs/ 的合法清单校验,拒绝 "../" 越界与不存在的名字
+  try {
+    await assertValidPackTemplate(packId, template)
+  } catch (e) {
+    fail(e && e.message ? e.message : String(e))
   }
 
   if (!flags.targetDir) flags.targetDir = process.env.WB_PROJECTS_DIR

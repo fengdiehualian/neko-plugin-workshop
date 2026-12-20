@@ -89,11 +89,14 @@ packs/neko-plugin/skill/neko-plugin-dev/references/market-examples/** export-ign
 packs/neko-plugin/skill/neko-plugin-dev/references/market-examples/** -text
 packs/neko-plugin/skill/neko-plugin-dev/references/market-examples -text
 
-# 测试与 CI 配置是开发件(issue #18/#30):夹具里还有签名测试钥匙,更不该随包
-test export-ignore
-test/** export-ignore
-.github export-ignore
-.github/** export-ignore
+# 测试与 CI 配置是开发件(issue #18/#30):夹具里还有签名测试钥匙,更不该随包。
+# 必须带前导 / 锚定在仓库根:不带 / 的 `.github`/`test` 是通配,会匹配任意层级的同名目录,
+# 把 packs/neko-plugin/templates/*/.github/workflows/{verify,release}.yml.tpl 也一并 export-ignore 掉
+# (git archive 不含这些文件,装机后 scaffold 出的插件就缺两个发布工作流)。
+/test export-ignore
+/test/** export-ignore
+/.github export-ignore
+/.github/** export-ignore
 .coderabbit.yaml export-ignore
 bunfig.toml export-ignore
 
@@ -117,9 +120,9 @@ workbench/workspace/** export-ignore
 # tools/ 整目录都是开发门禁与一次性工具(static_check/syntax_check/tsx_check/
 # verify-security/plugin_conformance/render-template…),装机版没有也不需要仓库;
 # 文档里引用它们的地方都写了「工坊仓库内」——引用在,文件不随包,口径如实。
-tools export-ignore
-tools/** export-ignore
-
+# 与 .github/test 同理带前导 / 锚定根目录,避免误伤 packs/ 下恰巧叫 tools 的目录。
+/tools export-ignore
+/tools/** export-ignore
 # 元数据文件:装到用户机器上没有任何用途(属性文件只对 git archive/checkout 有意义)
 .gitattributes export-ignore
 .gitignore export-ignore

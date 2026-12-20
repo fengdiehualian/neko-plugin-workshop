@@ -30,7 +30,8 @@ const REAL_IO = {
   size: (p) => statSync(p).size,
   read: (p) => readFileSync(p, "utf8"),
   mkdir: (p) => mkdirSync(p, { recursive: true }),
-  write: (p, text) => writeFileSync(p, text, "utf8"),
+  // 独占创建(flag: wx):目标 .tmp 已存在时抛 EEXIST,绝不覆盖别人的文件
+  write: (p, text) => writeFileSync(p, text, { encoding: "utf8", flag: "wx" }),
   rename: (from, to) => renameSync(from, to),
   remove: (p) => rmSync(p, { force: true }),
   realpath: (p) => { try { return realpathSync.native(p) } catch { return resolve(p) } },
@@ -103,22 +104,27 @@ function parseDoc(text) {
   if (!Array.isArray(doc.items)) {
     return { ok: false, error: "项目配置文件的 items 字段必须是数组" }
   }
+  // 能识别的条目规范成白名单字段;无法识别的条目只计数、原样留在 doc.items 里,
+  // 写回时照原样放回去(不能因为一次增删就把别人的条目顺手删掉)。
   const items = []
+  const merged = []
   let skipped = 0
   for (const x of doc.items) {
     if (isProjectRecord(x)) {
       const rec = { slug: x.slug, dir: x.dir, addedAt: x.addedAt }
       if (typeof x.linkId === "string" && x.linkId) rec.linkId = x.linkId
       items.push(rec)
+      merged.push(rec)
     } else {
       skipped++
+      merged.push(x)
     }
   }
-  return { ok: true, doc: { version: 1, items }, skipped }
+  return { ok: true, doc: { version: 1, items: merged }, items, skipped }
 }
 
 function readDoc(filePath, io) {
-  if (!io.exists(filePath)) return { ok: true, doc: { version: 1, items: [] }, skipped: 0 }
+  if (!io.exists(filePath)) return { ok: true, doc: { version: 1, items: [] }, items: [], skipped: 0 }
   let text
   try {
     if (io.size(filePath) > PROJECTS_FILE_MAX_BYTES) {
@@ -135,7 +141,8 @@ function dropTmp(tmp, io) {
   try { io.remove(tmp); return "" } catch (e) { return `临时文件清理失败(${basename(tmp)}:${e.message})` }
 }
 
-/** 原子写盘:.tmp → rename → 回读核对;任何一步失败都清理自己写出的 .tmp。 */
+/** 原子写盘:.tmp → rename → 回读核对;只清理本次以独占方式创建出来的 .tmp,
+ *  预先存在或被占用的 .tmp 既不覆盖也不删除。 */
 function writeDoc(filePath, doc, io, verify) {
   let text
   try {
@@ -147,22 +154,28 @@ function writeDoc(filePath, doc, io, verify) {
     return { ok: false, status: 400, error: `项目配置文件将超过 ${PROJECTS_FILE_MAX_BYTES / 1024} KB 上限,请先取消部分不用的关联` }
   }
   const tmp = `${filePath}.tmp`
-  const existed = io.exists(tmp)
   try { io.mkdir(dirname(filePath)) } catch {}
+  if (io.exists(tmp)) {
+    return { ok: false, status: 500, error: `写入项目配置临时文件失败:目标临时路径 ${basename(tmp)} 已被占用,未覆盖` }
+  }
   try {
     io.write(tmp, text)
   } catch (e) {
-    const tail = existed ? `目标临时路径 ${basename(tmp)} 已被占用,未覆盖` : dropTmp(tmp, io)
+    // 检查之后、写入之前被别的程序占上了(独占创建报 EEXIST):那不是本次写的,不去删它
+    const tail = e && e.code === "EEXIST"
+      ? `目标临时路径 ${basename(tmp)} 已被占用,未覆盖`
+      : dropTmp(tmp, io)
     return { ok: false, status: 500, error: `写入项目配置临时文件失败:${e.message}${tail ? `(${tail})` : ""}` }
   }
   try {
     io.rename(tmp, filePath)
   } catch (e) {
+    // 走到这里说明 .tmp 是本次独占创建成功的,清理它不影响别人的文件
     const tail = dropTmp(tmp, io)
     return { ok: false, status: 500, error: `保存项目配置失败:${e.message}${tail ? `(${tail})` : ""}` }
   }
   const back = readDoc(filePath, io)
-  if (!back.ok || !verify(back.doc.items)) {
+  if (!back.ok || !verify(back.items)) {
     return { ok: false, status: 500, error: "项目配置写完后回读核对失败,请刷新后重试" }
   }
   return { ok: true }
@@ -191,20 +204,24 @@ export function collectProjectWarnings(dir, meta) {
 /** 根据目录名和插件 id 生成唯一合法的 slug。 */
 function makeUniqueSlug(dir, metaId, existingItems) {
   const used = new Set(existingItems.map((x) => x.slug))
+  const usable = (s) => PROJECT_SLUG_RE.test(s) && !PROJECT_LINK_ID_RE.test(s)
   const sanitize = (raw) => {
-    const s = String(raw || "")
+    let s = String(raw || "")
       .replace(/[^A-Za-z0-9._-]+/g, "_")
       .replace(/^[^A-Za-z0-9]+/, "")
       .replace(/_+/g, "_")
       .slice(0, 56)
-    return PROJECT_SLUG_RE.test(s) ? s : ""
+    // slug 与 linkId 共用字符空间:目录名恰好长成 lnk_ + 8~32 位时,加前缀避开 linkId 形态,
+    // 免得在 resolvePresetPluginRef 里被当成 linkId 或与别的条目 linkId 混淆
+    if (PROJECT_LINK_ID_RE.test(s)) s = `dir_${s}`
+    return usable(s) ? s : ""
   }
   const base = sanitize(basename(dir)) || sanitize(metaId) || "plugin"
-  if (!used.has(base)) return base
+  if (!used.has(base) && usable(base)) return base
   for (let i = 2; i < 1000; i++) {
     const suffix = `-${i}`
     const cand = `${base.slice(0, 64 - suffix.length)}${suffix}`
-    if (PROJECT_SLUG_RE.test(cand) && !used.has(cand)) return cand
+    if (usable(cand) && !used.has(cand)) return cand
   }
   return ""
 }
@@ -214,7 +231,7 @@ export function loadLinkedProjects(filePath, io) {
   const ops = ioOf(io)
   const r = readDoc(filePath, ops)
   if (!r.ok) return { ok: false, error: r.error, items: [], skipped: 0 }
-  return { ok: true, items: r.doc.items, skipped: r.skipped }
+  return { ok: true, items: r.items, skipped: r.skipped }
 }
 
 /** 校验并原位关联一个外部插件目录。不修改原目录内任何文件。 */
@@ -263,7 +280,7 @@ export function addLinkedProject(filePath, rawDir, opts = {}, io) {
 
   const loaded = readDoc(filePath, ops)
   if (!loaded.ok) return { ok: false, status: 400, error: loaded.error }
-  const items = loaded.doc.items
+  const items = loaded.items
   const warnings = collectProjectWarnings(dir, meta)
 
   // 去重:按真实目录比对(符号链接别名指向同一源码目录时只关联一次)
@@ -284,7 +301,8 @@ export function addLinkedProject(filePath, rawDir, opts = {}, io) {
     return { ok: false, status: 500, error: "无法生成关联持久标识,请重试" }
   }
   const item = { slug, linkId, dir, addedAt: ops.nowIso() }
-  const nextDoc = { version: 1, items: [...items, item] }
+  // 写回时保留无法识别的原始条目(不因为新增关联就把它们删掉)
+  const nextDoc = { version: 1, items: [...loaded.doc.items, item] }
   const w = writeDoc(filePath, nextDoc, ops, (back) => back.some((x) => x.slug === slug && x.linkId === linkId && x.dir === dir))
   if (!w.ok) return w
   return { ok: true, alreadyLinked: false, item, meta, warnings }
@@ -298,11 +316,13 @@ export function removeLinkedProject(filePath, slug, io) {
   }
   const loaded = readDoc(filePath, ops)
   if (!loaded.ok) return { ok: false, status: 400, error: loaded.error }
-  const items = loaded.doc.items
+  const items = loaded.items
   if (!items.some((x) => x.slug === slug)) {
     return { ok: false, status: 404, error: `未找到已关联的项目:${slug}` }
   }
-  const nextDoc = { version: 1, items: items.filter((x) => x.slug !== slug) }
+  // 只删这一条能识别的记录;无法识别的原始条目原样保留
+  const rest = loaded.doc.items.filter((x) => !(isProjectRecord(x) && x.slug === slug))
+  const nextDoc = { version: 1, items: rest }
   const w = writeDoc(filePath, nextDoc, ops, (back) => !back.some((x) => x.slug === slug))
   if (!w.ok) return w
   return { ok: true, slug }
@@ -319,7 +339,7 @@ export function resolveLinkedProject(filePath, slug, io) {
   }
   const loaded = readDoc(filePath, ops)
   if (!loaded.ok) return { ok: false, error: `读不到关联项目列表:${loaded.error}。` }
-  const rec = loaded.doc.items.find((x) => x.slug === slug)
+  const rec = loaded.items.find((x) => x.slug === slug)
   if (!rec) return { ok: false, error: `没有找到已关联的外部插件:${slug}。` }
   if (!ops.isDir(rec.dir) || !ops.isFile(join(rec.dir, "plugin.toml"))) {
     return { ok: false, error: `已关联的外部插件目录不存在或缺少 plugin.toml:${rec.dir}。` }
@@ -331,28 +351,31 @@ export function resolveLinkedProject(filePath, slug, io) {
   return { ok: true, slug: rec.slug, linkId: rec.linkId || "", dir: rec.dir, meta }
 }
 
-/** 将参数预设接口里的 pluginRef 映射为持久存储键:ext:<slug> → ext:<linkId>,避免解绑后同名目录复用 slug 时串出旧预设。 */
+/** 将参数预设接口里的 pluginRef 映射为持久存储键:ext:<slug> → ext:<linkId>,避免解绑后同名目录复用 slug 时串出旧预设。
+ *  slug 与 linkId 共用字符空间,所以不凭正则形态放行 linkId:先按当前条目的 slug 精确查表,
+ *  未命中再仅当 key 精确等于某个当前条目的 linkId 时沿用(历史预设按 linkId 直查),否则 404。 */
 export function resolvePresetPluginRef(filePath, pluginRef, io) {
   if (typeof pluginRef !== "string" || !pluginRef.startsWith("ext:")) return { ok: true, pluginRef }
   const key = pluginRef.slice(4)
   if (!PROJECT_SLUG_RE.test(key)) return { ok: false, status: 400, error: `已关联项目标识不合法:${key || "(空)"}。` }
-  // 调用方已传入 ext:<linkId> 时直接沿用(如历史预设按 linkId 直查)
-  if (PROJECT_LINK_ID_RE.test(key)) return { ok: true, pluginRef }
   const ops = ioOf(io)
   const loaded = readDoc(filePath, ops)
   if (!loaded.ok) return { ok: false, status: 400, error: loaded.error }
-  const rec = loaded.doc.items.find((x) => x.slug === key)
-  if (!rec) return { ok: false, status: 404, error: `没有找到已关联的外部插件:${key}。` }
-  return { ok: true, pluginRef: rec.linkId ? `ext:${rec.linkId}` : pluginRef }
+  const bySlug = loaded.items.find((x) => x.slug === key)
+  if (bySlug) return { ok: true, pluginRef: bySlug.linkId ? `ext:${bySlug.linkId}` : pluginRef }
+  const byLink = loaded.items.find((x) => x.linkId && x.linkId === key)
+  if (byLink) return { ok: true, pluginRef: `ext:${byLink.linkId}` }
+  return { ok: false, status: 404, error: `没有找到已关联的外部插件:${key}。` }
 }
 
-/** 逐项实时回读已关联项目的 plugin.toml,供 GET /api/projects 与前端展示使用。 */
+/** 逐项实时回读已关联项目的 plugin.toml,供 GET /api/projects 与前端展示使用。
+ *  skipped 是 projects.json 里格式不对、被跳过的条目数(这些条目在写回时原样保留)。 */
 export function inspectLinkedProjects(filePath, io) {
   const ops = ioOf(io)
   const loaded = readDoc(filePath, ops)
-  if (!loaded.ok) return { ok: true, items: [], broken: loaded.error }
+  if (!loaded.ok) return { ok: true, items: [], broken: loaded.error, skipped: 0 }
   const out = []
-  for (const rec of loaded.doc.items) {
+  for (const rec of loaded.items) {
     const okDir = ops.isDir(rec.dir)
     const okToml = okDir && ops.isFile(join(rec.dir, "plugin.toml"))
     if (!okDir || !okToml) {
@@ -393,12 +416,48 @@ export function inspectLinkedProjects(filePath, io) {
       warnings,
     })
   }
-  return { ok: true, items: out, broken: "" }
+  return { ok: true, items: out, broken: "", skipped: loaded.skipped }
 }
 
 // ---------------------------------------------------------------- 只读体检(neko_plugin_cli check)
 
-function parseCheckIssues(raw) {
+function checkErrorWithHint(message) {
+  // Python syntax error in __init__.py: '{' was never closed at line 7
+  const syn = message.match(/^Python syntax error in (.+?):\s*(.+?)\s+at line (\d+)$/)
+  if (syn) {
+    return {
+      severity: "error",
+      file: syn[1],
+      line: Number(syn[3]),
+      message: `Python 语法错误:${syn[2]}`,
+      hint: `打开 ${syn[1]} 第 ${syn[3]} 行修复语法(常见:括号/引号未闭合、缩进错误、冒号遗漏)`,
+    }
+  }
+  // plugin.entry class 'NoSuchClass' was not found in __init__.py
+  const cls = message.match(/^plugin\.entry class '(.+?)' was not found in (.+)$/)
+  if (cls) {
+    return {
+      severity: "error",
+      file: cls[2],
+      message,
+      hint: `plugin.toml 的 entry 指向的类 ${cls[1]} 在 ${cls[2]} 中不存在;确保 entry 格式为 plugin.plugins.<id>:<类名>,且代码里 @neko_plugin 类名与之一致`,
+    }
+  }
+  // [plugin].version must be a non-empty string
+  const field = message.match(/^\[plugin\]\.(\w+)\s+(.+)$/)
+  if (field) {
+    return {
+      severity: "error",
+      message,
+      hint: `在 plugin.toml 的 [plugin] 段补上 ${field[1]} 字段(参考模板 plugin.toml.tpl)`,
+    }
+  }
+  return { severity: "error", message }
+}
+
+/** 按实测样本解析 check 输出;识别常见错误并附中文修复提示。
+ *  与 src/index.ts 里的同名解析保持同一套规则(两份实现由 test/projects.test.ts 钉住一致性)。 */
+export function parseCheckIssues(raw) {
   const issues = []
   const seen = new Set()
   const push = (item) => {
@@ -408,24 +467,24 @@ function parseCheckIssues(raw) {
     issues.push(item)
   }
   for (const line of String(raw || "").split(/\r?\n/)) {
+    // 致命行(清单本身解析不了):[FAIL] check: failed to parse TOML file '<path>': <原因>
     const fatal = line.match(/^\[FAIL\]\s*check:\s*(.+)$/)
     if (fatal) {
       const msg = fatal[1].trim()
       const toml = msg.match(/failed to parse TOML file '(.+?)':\s*(.+)$/)
       push(toml
-        ? { severity: "error", file: toml[1], message: toml[2], hint: `plugin.toml 解析失败:${toml[2]}。请检查是否为无 BOM UTF-8 且 TOML 语法正确` }
+        ? {
+            severity: "error",
+            file: toml[1],
+            message: toml[2],
+            hint: `plugin.toml 解析失败:${toml[2]}。常见原因是 UTF-8 BOM(Windows 记事本保存导致)或语法错误,用无 BOM UTF-8 重新保存`,
+          }
         : { severity: "error", message: msg })
       continue
     }
     const err = line.match(/^\s*\[ERROR\]\s*(.+)$/)
     if (err) {
-      const m = err[1].trim()
-      const syn = m.match(/^Python syntax error in (.+?):\s*(.+?)\s+at line (\d+)$/)
-      if (syn) {
-        push({ severity: "error", file: syn[1], line: Number(syn[3]), message: `Python 语法错误:${syn[2]}`, hint: `打开 ${syn[1]} 第 ${syn[3]} 行修复语法` })
-      } else {
-        push({ severity: "error", message: m })
-      }
+      push(checkErrorWithHint(err[1].trim()))
       continue
     }
     const warn = line.match(/^\s*\[WARNING\]\s*(.+)$/)
@@ -462,6 +521,9 @@ export function runPluginCheck(nekoRepoRoot, pluginDir, opts = {}) {
     let out = ""
     let errOut = ""
     let settled = false
+    // 流式 UTF-8 解码:多字节字符被切在两个 data 块之间时也不会变成 U+FFFD
+    const outDecoder = new TextDecoder("utf-8")
+    const errDecoder = new TextDecoder("utf-8")
     const finish = (payload) => {
       if (settled) return
       settled = true
@@ -472,19 +534,38 @@ export function runPluginCheck(nekoRepoRoot, pluginDir, opts = {}) {
       try { child.kill() } catch {}
       finish({ ok: false, status: 504, error: `体检超时(超过 ${Math.round(timeoutMs / 1000)} 秒)` })
     }, timeoutMs)
-    child.stdout.on("data", (c) => { out += c.toString("utf8"); if (out.length > 200_000) out = out.slice(-200_000) })
-    child.stderr.on("data", (c) => { errOut += c.toString("utf8"); if (errOut.length > 100_000) errOut = errOut.slice(-100_000) })
+    child.stdout.on("data", (c) => {
+      if (settled) return
+      out += outDecoder.decode(c, { stream: true })
+      if (out.length > 200_000) out = out.slice(-200_000)
+    })
+    child.stderr.on("data", (c) => {
+      if (settled) return
+      errOut += errDecoder.decode(c, { stream: true })
+      if (errOut.length > 100_000) errOut = errOut.slice(-100_000)
+    })
     child.on("error", (e) => finish({ ok: false, status: 500, error: `无法运行 Python(${python}):${e.message}` }))
     child.on("close", (code) => {
+      if (settled) return
+      out += outDecoder.decode()
+      errOut += errDecoder.decode()
       const exitCode = typeof code === "number" ? code : -1
       const raw = `${out}\n${errOut}`.trim()
       const issues = parseCheckIssues(raw)
       if (exitCode !== 0 && !issues.some((i) => i.severity === "error")) {
         const tail = raw.split(/\r?\n/).filter((l) => l.trim()).slice(-4).join(" ⏎ ").slice(0, 400)
-        issues.push({
-          severity: "error",
-          message: `check 异常退出(exit ${exitCode}):${tail || "(无输出)"}`,
-        })
+        const decode = /UnicodeDecodeError|can't decode|invalid .*byte|codec/i.test(raw)
+        issues.push(decode
+          ? {
+              severity: "error",
+              message: `文件不是合法 UTF-8,check 无法读取:${tail}`,
+              hint: "不要重试同一条命令。用文件写入工具以 UTF-8 直接重写 plugin.toml(修正 name 等字段)与代码文件,再跑一次 verify",
+            }
+          : {
+              severity: "error",
+              message: `check 异常退出(exit ${exitCode}),未能解析出结构化错误:${tail || "(无输出)"}`,
+              hint: "直接读取插件目录里的文件排查(优先 plugin.toml 与 __init__.py),不要盲目重试同一命令",
+            })
       }
       const m = raw.match(/(\d+)\s*error\(s\)\s*,\s*(\d+)\s*warning\(s\)/)
       const errCount = issues.filter((i) => i.severity === "error").length
@@ -505,7 +586,8 @@ export function runPluginCheck(nekoRepoRoot, pluginDir, opts = {}) {
 
 // ---------------------------------------------------------------- 系统原生目录选择对话框
 
-function runPicker(cmd, args, timeoutMs = 120_000) {
+/** 跑一个系统对话框辅助命令并收集输出。导出只给测试用(验证流式 UTF-8 解码与超时/启动失败)。 */
+export function runPicker(cmd, args, timeoutMs = 120_000) {
   return new Promise((res) => {
     let child
     try {
@@ -517,6 +599,13 @@ function runPicker(cmd, args, timeoutMs = 120_000) {
     let stdout = ""
     let stderr = ""
     let settled = false
+    // 流式 UTF-8 解码:选择器返回的中文路径被切在两个 data 块之间时也不会变成 U+FFFD
+    const outDecoder = new TextDecoder("utf-8")
+    const errDecoder = new TextDecoder("utf-8")
+    const flush = () => {
+      stdout += outDecoder.decode()
+      stderr += errDecoder.decode()
+    }
     const done = (r) => {
       if (settled) return
       settled = true
@@ -525,68 +614,94 @@ function runPicker(cmd, args, timeoutMs = 120_000) {
     }
     const timer = setTimeout(() => {
       try { child.kill() } catch {}
+      flush()
       done({ timedOut: true, code: -1, stdout, stderr })
     }, timeoutMs)
-    child.stdout.on("data", (c) => { stdout += c.toString("utf8") })
-    child.stderr.on("data", (c) => { stderr += c.toString("utf8") })
+    child.stdout.on("data", (c) => { if (!settled) stdout += outDecoder.decode(c, { stream: true }) })
+    child.stderr.on("data", (c) => { if (!settled) stderr += errDecoder.decode(c, { stream: true }) })
     child.on("error", (e) => done({ spawnError: e.code || e.message, code: -1, stdout, stderr }))
-    child.on("close", (code) => done({ code: typeof code === "number" ? code : -1, stdout, stderr }))
+    child.on("close", (code) => {
+      if (settled) return
+      flush()
+      done({ code: typeof code === "number" ? code : -1, stdout, stderr })
+    })
   })
 }
 
-/** 弹出系统原生目录选择器;无桌面环境或工具缺失时返回 fallback: "manual" 由前端优雅降级。 */
+const PICKER_PROMPT_DEFAULT = {
+  title: "选择已有的 N.E.K.O. 插件目录",
+  pick: "选择已有的 N.E.K.O. 插件目录(需包含 plugin.toml)",
+  manual: "插件目录路径",
+}
+
+/** 对话框文案(可选,只取三个字符串;不传/缺项时用默认文案)。 */
+function pickerPrompt(raw) {
+  const src = isPlainObject(raw) ? raw : {}
+  const take = (key) => (typeof src[key] === "string" && src[key].trim() ? src[key].trim().slice(0, 200) : PICKER_PROMPT_DEFAULT[key])
+  return { title: take("title"), pick: take("pick"), manual: take("manual") }
+}
+
+function psSingleQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`
+}
+
+function appleScriptQuote(s) {
+  return String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+}
+
+/** 弹出系统原生目录选择器;无桌面环境或工具缺失时返回 fallback: "manual" 由前端优雅降级。
+ *  opts.prompt 可覆盖对话框标题/说明与回退提示里的目录称呼(一键部署选 N.E.K.O. 源码目录时用);
+ *  opts.runPicker 只给测试注入用。 */
 export async function pickDirectoryNative(opts = {}) {
   const platform = opts.platform || process.platform
   const env = opts.env || process.env
   const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 120_000
+  const prompt = pickerPrompt(opts.prompt)
+  const run = typeof opts.runPicker === "function" ? opts.runPicker : runPicker
+  const manual = (why) => ({ ok: false, fallback: "manual", error: `${why},请直接粘贴${prompt.manual}。` })
 
   if (platform === "win32") {
     const script = [
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
       "Add-Type -AssemblyName System.Windows.Forms",
       "$f = New-Object System.Windows.Forms.Form",
+      `$f.Text = ${psSingleQuote(prompt.title)}`,
       "$f.TopMost = $true",
       "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
-      "$d.Description = '选择已有的 N.E.K.O. 插件目录(需包含 plugin.toml)'",
+      `$d.Description = ${psSingleQuote(prompt.pick)}`,
       "$d.ShowNewFolderButton = $false",
       "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }",
       "$f.Dispose()",
     ].join("; ")
-    const r = await runPicker("powershell.exe", ["-NoProfile", "-STA", "-Command", script], timeoutMs)
-    if (r.spawnError || r.timedOut || r.code !== 0) {
-      return { ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴插件目录路径。" }
-    }
+    const r = await run("powershell.exe", ["-NoProfile", "-STA", "-Command", script], timeoutMs)
+    if (r.spawnError || r.timedOut || r.code !== 0) return manual("无法打开系统目录选择窗口")
     const dir = String(r.stdout || "").trim()
     if (!dir) return { ok: true, canceled: true }
     return { ok: true, canceled: false, dir }
   }
 
   if (platform === "darwin") {
-    const r = await runPicker("osascript", ["-e", 'POSIX path of (choose folder with prompt "选择已有的 N.E.K.O. 插件目录")'], timeoutMs)
-    if (r.spawnError || r.timedOut) {
-      return { ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴插件目录路径。" }
-    }
+    const r = await run("osascript", ["-e", `POSIX path of (choose folder with prompt "${appleScriptQuote(prompt.pick)}")`], timeoutMs)
+    if (r.spawnError || r.timedOut) return manual("无法打开系统目录选择窗口")
     if (r.code !== 0) {
       if (/User canceled|-128/i.test(r.stderr)) return { ok: true, canceled: true }
-      return { ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴插件目录路径。" }
+      return manual("无法打开系统目录选择窗口")
     }
     const dir = String(r.stdout || "").trim().replace(/\/+$/, "") || "/"
     return { ok: true, canceled: false, dir }
   }
 
   // Linux: 需有图形会话,依次尝试 zenity / kdialog
-  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
-    return { ok: false, fallback: "manual", error: "当前无图形桌面环境,请直接粘贴插件目录路径。" }
-  }
-  const z = await runPicker("zenity", ["--file-selection", "--directory", "--title=选择已有的 N.E.K.O. 插件目录"], timeoutMs)
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return manual("当前无图形桌面环境")
+  const z = await run("zenity", ["--file-selection", "--directory", `--title=${prompt.title}`], timeoutMs)
   if (!z.spawnError && !z.timedOut) {
     if (z.code === 0 && z.stdout.trim()) return { ok: true, canceled: false, dir: z.stdout.trim() }
     if (z.code === 1) return { ok: true, canceled: true }
   }
-  const k = await runPicker("kdialog", ["--getexistingdirectory", homedir()], timeoutMs)
+  const k = await run("kdialog", ["--getexistingdirectory", homedir(), "--title", prompt.title], timeoutMs)
   if (!k.spawnError && !k.timedOut) {
     if (k.code === 0 && k.stdout.trim()) return { ok: true, canceled: false, dir: k.stdout.trim() }
     if (k.code === 1) return { ok: true, canceled: true }
   }
-  return { ok: false, fallback: "manual", error: "系统未安装 zenity/kdialog,请直接粘贴插件目录路径。" }
+  return manual("系统未安装 zenity/kdialog")
 }

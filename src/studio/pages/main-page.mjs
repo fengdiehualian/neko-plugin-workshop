@@ -646,6 +646,8 @@ export const PAGE = `<!doctype html>
   <div class="sp-body" id="tab-sandbox" style="display:none">
     <div class="sp-head">试运行沙箱 <span class="sp-tip">在独立的小环境里真的调用一次插件入口,看它跑不跑得通;用的是另一套端口和数据目录,和平时的 N.E.K.O 分开</span></div>
     <div id="sbGate" style="display:none"></div>
+    <!-- 二期·一键安装部署:未准备或只差运行环境时的一键入口、进行中的分步进度与结束后的结果卡。动态内容由本页脚本用纯文本接口画,不拼 HTML -->
+    <div id="sbSetup" style="display:none"></div>
     <div class="sb-form" id="sbForm">
       <div class="frow"><label>插件</label><select id="sbPlugin"></select></div>
       <div class="sb-info" id="sbPluginInfo"></div>
@@ -729,8 +731,8 @@ export const PAGE = `<!doctype html>
       <button type="button" id="projLinkBtn" class="pri">关联目录</button>
     </div>
     <div class="ptip">原位关联本机已有半成品插件目录,不改写原目录文件;取消关联只移除工坊记录,绝不删除磁盘文件。</div>
-    <div id="projMsg"></div>
-    <div id="projList"></div>
+    <div id="projMsg" aria-live="polite"></div>
+    <div id="projList" aria-live="polite"></div>
   </div>
 </div>
 <div id="wrap">
@@ -1149,6 +1151,9 @@ document.getElementById('modePlan').onclick=()=>{workMode='plan';document.getEle
 form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)return;
   const sentTo=curSession; // 本条任务归属的会话;期间用户可能切走
   b.disabled=true;t.disabled=true; // 上传期间发送与输入框都禁用(失败路径都复原):串行上传大文件可达数秒,期间放人打字,完成后 t.value='' 会把补打的字静默吞掉
+  // 整个发送流程放进 try/finally:不管任务正常结束、请求出错,还是任务进行中切走会话(下面提前 return,结果不渲染进当前聊天区),
+  // 收尾都要复原发送按钮、收起停止键、恢复焦点 —— 以前清理写在 try/catch 之后,切走会话时提前 return 会把页面卡死在不能发送状态
+  try{
   // 附件上传:逐个读 base64 传到 workspace/uploads;任一失败→错误气泡、复原按钮,
   // 直接中止且**不丢用户输入**(输入框、待发附件 chips 都原样保留,改完再点「开工!」重试)
   let uploads=[]; // [{path:"uploads/新名", orig:用户看到的名字}]
@@ -1171,7 +1176,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
       }
     }catch(upErr){
       add('err','📎 '+esc(String(upErr&&upErr.message||upErr))+'<div style="margin-top:4px;opacity:.8">这条没发出去:输入内容和待发附件都保留着,处理完再点「开工!」即可。</div>');
-      b.disabled=false;t.disabled=false;t.focus();return;
+      return; // 按钮/输入框由外层 finally 统一复原
     }
   }
   t.disabled=false;
@@ -1327,7 +1332,12 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     if((err&&err instanceof TypeError)||navigator.onLine===false){add('err',errHtml('网络连接断了:检查 Wi-Fi 或代理后点重试',''))}
     else{add('err',errHtml('连接出错:'+String(err),String(err)))}
   }
-  b.disabled=false;stopbtn.style.display='none';t.focus();
+  }finally{
+    // 无论任务是否正常结束、请求是否出错,还是任务期间切走了会话(上面提前 return),收尾都要复原发送按钮、收起停止键并恢复焦点;
+    // 输入框也兜底恢复可用(上传失败那条提前 return 同样走到这里),否则页面会卡在发不出消息的状态,只能刷新
+    t.disabled=false;
+    b.disabled=false;stopbtn.style.display='none';t.focus();
+  }
 };
 // 回车发送(Shift+回车换行;中文输入法选词的回车不发送)
 t.addEventListener('keydown',e=>{
@@ -1422,7 +1432,8 @@ const HELP_DOC=[
   {t:'试运行沙箱',ls:[
     '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境(叫沙箱,在工坊文件夹的 runtime\\\\sandbox 里)真的调用一次插件入口,看它跑不跑得通;沙箱用的是另一套端口和数据目录,和平时的 N.E.K.O 分开。',
     '几个词:哈基米就是工坊里的 AI 助手(按钮上写的「AI」、规则里写的 Agent 都是它);沙箱服务是沙箱里替你跑插件的程序,面板上说的宿主就是它;forge 是试运行用的工具(开源项目 plugin-forge 里的脚本 sandbox.py),每一步都是它在做;入口是插件能被调用的一项功能(名字叫入口 id,下拉里列的是从插件源码里扫出来的);参数是调用入口时给的内容,形如 {"text": "你好"},用不到就留空;退出码是跑完留下的一个数字,0 是跑通了,别的各代表一种没跑通的原因;原因标签是没跑通时宿主或 forge 给的一个简短代号(英文大写),面板在后面附中文名;导出(export)是入口被调用后插件交回来的数据;原始事件流是 forge 每做完一步吐出的一行行记录;占位是用一句固定的字代替原来的内容,比如 <参数已略去>、<用户>。',
-    '第一次用要先准备沙箱:面板最上面列着几条整行命令(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网(电脑上没装 Git 也行:v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git);环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
+    '一键安装部署:沙箱还没准备过、或者只差装依赖的运行环境时,面板最上面有「🚀 一键安装部署」或「🧩 一键补齐环境」按钮:点它并确认后,工坊会按顺序自动做五步:取 forge、环境检查、取源码、同步源码、装依赖(已经就位的步骤会自动跳过)。要联网,克隆模式会下载几百 MB 的 N.E.K.O 源码,装依赖大约 200 个包、300 MB(有 uv 大约 2 分钟,只有 pip 十几分钟);进行中面板显示每一步的状态和当前阶段,可以随时点「⏹ 按 PID 停止」;哪一步没成都会停下来并显示原因,可以点「重试」接着来(已经完成的步骤会跳过),什么时候失败都不会自动删掉沙箱文件夹。第一次点一键之前可以在下拉里选模式:克隆模式把 N.E.K.O 源码下载一份进沙箱文件夹(推荐);外部模式要填你自己的 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt),它不会改你的源码文件,但装依赖会在那个目录里执行依赖安装(可能运行源码里的构建脚本),也不会同步你的源码目录(需要更新请自己 git pull)。沙箱配置读不动、源码目录不完整或者 forge 修不了(对不上、多出文件、版本不对)时不会给一键按钮,按面板上的提示处理。一键安装部署和试运行一样只由你在面板上点按钮触发;不想用一键,下面列出的整行命令照旧可以手动跑。',
+    '第一次用要先准备沙箱:可以点面板上的「🚀 一键安装部署」自动准备(要联网,按顺序自动做取 forge、环境检查、取源码、同步源码、装依赖,进行中显示每一步的状态,失败可以重试);也可以按下面列出的几条整行命令手动跑(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网(电脑上没装 Git 也行:v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git);环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
     '「取源码」有两条,只能跑其中一条,跑哪一条决定沙箱是哪种模式:不带 --repo 是克隆模式(推荐),N.E.K.O 源码下载一份进沙箱文件夹(runtime\\\\sandbox,几百 MB),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录(手里要有源码文件夹),命令里尖括号括着的那一段换成那个文件夹的路径;这种模式下工坊不会自动复制,要按面板给的 plugin-add 命令(「手动放入插件」,命令里的尖括号换成插件文件夹的路径)自己放,再从「沙箱里已有的插件」里选。',
     '跑完之后插件副本会留在沙箱里,不会自动撤掉:结果卡上「放进沙箱的副本」那一段写着副本在哪,并有「📋 复制撤掉插件的命令」(就是 forge 的 plugin-rm 命令)。试运行的产物(导出、入口参数值这些,在沙箱文件夹的 runs 子文件夹里)按 forge 的默认值保留 7 天,之后每跑一次试运行顺手清掉过期的;沙箱服务的日志在沙箱文件夹的 logs 子文件夹里,每启动一次沙箱服务多一个,forge 不会自动清,想删要自己删(logs 这个文件夹本身别删,forge 启动沙箱服务时要往里写)。',
     '没跑通时看退出码:10 插件代码有问题(找插件作者)、11 缺依赖(你或插件作者)、12 宿主不允许这个能力(平台的限制,不是插件的 bug)、13 沙箱或环境没配好、14 宿主接口版本对不上(先同步沙箱里的源码,别改插件)、16 没跑完(等太久或者被取消);卡上「谁能修 / 下一步」是照它给的建议。20 是试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选后点「确认并重跑(带 --yes)」才跑(--yes 就是「我确认过了」的开关),勾完不会自己重跑;确认只对这一次有效,换了参数、换了入口或改了插件代码都要重新确认。',
@@ -1433,7 +1444,7 @@ const HELP_DOC=[
     '启动、停止、重启沙箱服务:要先点开「🔁 服务状态」这一块,才看得见这三个按钮;想让它停下来、或者它卡住了才用,只由你点了才执行(点了会先问你一句,确定才执行)。除了你点「▶ 开始试运行」时试运行自己会动沙箱服务(试运行工作区插件会先停止它、再启动;服务没在跑就启动)之外,工坊不会背着你启动或停止沙箱服务。启动会让沙箱里 auto_start = true 的插件跟着跑起来,这一步不经过试运行保护的扫描。停止被 forge 拒绝时(它读不到进程的命令行),面板会给出一条带 --force 的整行停止命令:先核对端口归属、确认那个进程号还是沙箱服务的,再自己复制到工坊文件夹里的命令行里跑(面板只给文字,不给按钮)。试运行进行中不能启动、停止沙箱服务;启动、停止进行中也不能试运行、不能更新工坊。',
     '复现包:结果卡上点「复制复现包」,先出预览再复制;它只进剪贴板,工坊不存,贴到公开的地方之前看一眼。里面是复现命令(让别人照着再跑一次的命令)、退出码、七步这些,不含插件返回的数据和事件原文。复现命令里的参数值默认略去(要带就勾「带上参数值」;刷新页面之后带不了,命令里只写占位)。forge 的报错原文(就是「让 AI 帮我修」那里说的说明原文):页面手里还有这次的参数原文时,其中和参数值逐字相同的片段换成 <参数已略去>,留着长参数值半截的整段不带(只提到同一个目录、或同一个网址前缀下另一条路径的不算);刷新页面之后没法核,报错原文整段不带。插件只打印了参数的一小段、改了大小写或者做了运算的,工坊认不出来,照录。路径里用户文件夹下的用户名换成 <用户>(用户名换到空白、分隔符、引号或 , ; : = + * ? < > | [ ] ( ) { } 为止,英文名遇到汉字这类宽字符就停;汉字名遇到常见的中文标点(，。：；！？、（）【】「」《》这些)也停,名字里真带着这些标点的只换到标点前;带空格的用户名只换到空格前;汉字名后面不隔空格、也不隔标点直接接别的字的,那些字跟着一起换),别的路径里带着的名字换不了。',
     '「📋 复制失败摘要」(没跑通的结果卡上)是精简的一份,贴给别人看用,规矩和复现包一样:参数值不进(只写键名),说明原文和原因标签里的参数内容换成 <参数已略去>、没法核或者留着半截的整段不带,用户文件夹下的用户名换成 <用户>。它只进剪贴板,工坊不存。',
-    '让 AI 帮我修:工作区插件的、退出码 10、11、14 或事件流没走完的结果卡上点「让 AI 帮我修」,先出预览;点「放进输入框(不发送)」它才进输入框,不自动发送(输入框里按回车就会发送),发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。只有工作区里的插件有这个按钮:沙箱里已有的插件,源码不在工作区,哈基米改不到。里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。',
+    '让 AI 帮我修:工作区插件与已关联外部插件的、退出码 10、11、14 或事件流没走完的结果卡上点「让 AI 帮我修」,先出预览;点「放进输入框(不发送)」它才进输入框,不自动发送(输入框里按回车就会发送),发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。只有工作区插件和已关联的外部插件有这个按钮:沙箱里已有的插件,源码不在工作区,哈基米改不到。里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。已关联外部插件的任务文本里,插件那一行还写着本机已关联目录的完整路径(可能带着系统用户名,同样不替换)。输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。',
     '试运行会真的执行插件代码,所以只由你在面板上点按钮触发;启动、停止沙箱服务也一样,而且点了会先问你一句。哈基米的规矩是试运行脚本只由面板执行、它不自己跑;这条规矩工坊拦不拦得住它,看当前的底座(哈基米背后干活的引擎,这个页签最下面写着是哪种;想换,到「⚙ 设置」的「🧩 底座」里换):OpenCode 内置引擎下,哈基米自己要跑试运行脚本会被工坊拒绝,并提示它把这一步交还给你;ZCode(安装包自带,默认)或 CLI 底座下,工坊看不到它每一步要做什么,拦不住,只有规则文字在约束;启动、停止沙箱服务的命令,哪种底座下工坊都不拦哈基米跑,只有规则文字在约束。试运行进行中不能更新工坊(点「检查更新」照常能查,只是不能开始更新),等它结束,或点「⏹ 按 PID 停止」;启动、停止沙箱服务进行中也是。',
     '沙箱不能放在带中文的路径下(装好的运行环境在这种路径下起不来,面板现在不会提示这个原因):Windows 用户名是中文时,先在工坊文件夹里新建 wb-studio.config.json,写 {"sandboxRoot": "C:/neko-sandbox"}(纯英文路径,路径随你定),保存后重新打开工坊,再准备沙箱。'
   ]},
@@ -1476,8 +1487,29 @@ const projChip=document.getElementById('projChip');
 let projState={linked:[],workspace:[],broken:''};
 let projChecks={};
 let projCheckGen={};
+let projPending={};    // 按 linkId 记「体检请求在途」:重绘时不丢,按钮保持灰着,防重复点
+let projLoadSeq=0;     // GET /api/projects 的请求代次:晚到的旧应答不覆盖较新的列表
+let projLoading=false; // 打开弹窗刷新列表期间标出「正在刷新…」并锁住卡片按钮(旧列表先留着)
+let projFocusWanted=''; // 点了卡片按钮(按钮随即变灰会把焦点弹到 BODY)后记下要还回去的焦点目标
 let projTriggerEl=null;
 function projKeyOf(item){return (item&&item.linkId)||item.ref}
+function projFocusTokOf(el){
+  if(!el)return '';
+  if(typeof el.getAttribute==='function')return el.getAttribute('data-proj-focus')||'';
+  return (el.attrs&&el.attrs['data-proj-focus'])||'';
+}
+function projFindByFocusTok(tok){
+  if(!tok||!projList)return null;
+  const walk=function(nodes){
+    for(const el of nodes){
+      if(projFocusTokOf(el)===tok)return el;
+      const hit=walk(el.childNodes||[]);
+      if(hit)return hit;
+    }
+    return null;
+  };
+  return walk(projList.childNodes||[]);
+}
 function projSetBgInert(on){
   [document.querySelector('header'),document.getElementById('wrap'),document.getElementById('setpanel')].forEach(function(el){
     if(!el)return;
@@ -1538,7 +1570,20 @@ function projOpenSandbox(ref){
 function renderProjects(){
   projSyncChips();
   if(!projList)return;
+  // 重绘会销毁旧卡片:先记下焦点在哪个卡片按钮上(含刚点了按钮、按钮变灰把焦点弹到 BODY 的情形),画完再还回去
+  const modalOpen=!!(projModal&&projModal.classList&&projModal.classList.contains('open'));
+  const active=document.activeElement;
+  let focusTok=modalOpen?((active&&active!==projList&&projList.contains&&projList.contains(active))?projFocusTokOf(active):''):'';
+  const wanted=modalOpen?projFocusWanted:'';
+  projFocusWanted='';
+  if(!focusTok)focusTok=wanted;
   projList.innerHTML='';
+  if(projLoading){
+    const ld=document.createElement('div');
+    ld.className='pempty';
+    ld.textContent='正在刷新列表…';
+    projList.appendChild(ld);
+  }
   if(projState.broken){
     const w=document.createElement('div');
     w.className='pcard-warn';
@@ -1547,13 +1592,15 @@ function renderProjects(){
   }
   const items=projState.linked||[];
   if(!items.length){
-    const empty=document.createElement('div');
-    empty.className='pempty';
-    empty.textContent='还没有关联外部插件目录。在上方粘贴本机插件目录路径(或点「浏览…」选择),即可随时体检、带入对话或进沙箱试运行。';
-    projList.appendChild(empty);
-    return;
-  }
-  items.forEach(function(item){
+    if(!projLoading){
+      const empty=document.createElement('div');
+      empty.className='pempty';
+      empty.textContent='还没有关联外部插件目录。在上方粘贴本机插件目录路径(或点「浏览…」选择),即可随时体检、带入对话或进沙箱试运行。';
+      projList.appendChild(empty);
+    }
+  }else items.forEach(function(item){
+    const key=projKeyOf(item);
+    const pending=!!projPending[key];
     const card=document.createElement('div');
     card.className='pcard'+(item.missing?' missing':'');
     const head=document.createElement('div');
@@ -1582,39 +1629,46 @@ function renderProjects(){
     const bChat=document.createElement('button');
     bChat.type='button';
     bChat.textContent='💬 带入对话';
-    bChat.disabled=!!item.missing;
+    bChat.disabled=!!item.missing||projLoading;
     bChat.title='把插件路径、元信息与最近体检摘要填入输入框(不自动发送)';
+    bChat.setAttribute('data-proj-focus','chat:'+key);
     bChat.onclick=function(){projBringToChat(item)};
     acts.appendChild(bChat);
     const bChk=document.createElement('button');
     bChk.type='button';
-    bChk.textContent='🩺 体检 check';
-    bChk.disabled=!!item.missing;
+    bChk.textContent=pending?'🩺 体检中…':'🩺 体检 check';
+    bChk.disabled=!!item.missing||pending||projLoading;
+    bChk.setAttribute('data-proj-focus','chk:'+key);
     bChk.onclick=async function(){
-      const key=projKeyOf(item);
+      if(projPending[key]||projLoading)return;
       const gen=(projCheckGen[key]||0)+1;
-      projCheckGen[key]=gen;
+      projCheckGen[key]=gen;projPending[key]=true;
+      projFocusWanted='chk:'+key;
       bChk.disabled=true;bChk.textContent='🩺 体检中…';projSay('');
+      let stillSame=false;
       try{
         const r=await fetch('/api/projects/check',{method:'POST',body:JSON.stringify({ref:item.ref})});
         const j=await r.json();
-        const stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
+        stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
         if(!stillSame)return;
         if(!r.ok||!j||!j.ok){projSay('体检失败:'+((j&&j.error)||('HTTP '+r.status)),true)}
         else{projChecks[key]=j;projSay('体检完成:'+(j.passed?'✅ 通过':'⚠ 未通过')+'('+j.errors+' 错误,'+j.warnings+' 警告)',!j.passed)}
       }catch(e){
-        const stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
+        stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
         if(!stillSame)return;
         projSay('体检请求失败:'+(e&&e.message?e.message:e),true);
+      }finally{
+        if(projCheckGen[key]===gen)delete projPending[key];
+        if(stillSame)renderProjects();
       }
-      renderProjects();
     };
     acts.appendChild(bChk);
     const bRun=document.createElement('button');
     bRun.type='button';
     bRun.textContent='🐾 去试运行';
     const cantRun=!!item.missing||item.validId===false;
-    bRun.disabled=cantRun;
+    bRun.disabled=cantRun||projLoading;
+    bRun.setAttribute('data-proj-focus','run:'+key);
     if(!item.missing&&item.validId===false)bRun.title='plugin.toml 缺少合法的 [plugin].id,请修复后再试运行';
     bRun.onclick=function(){projOpenSandbox(item.ref)};
     acts.appendChild(bRun);
@@ -1623,14 +1677,18 @@ function renderProjects(){
     bDel.className='del';
     bDel.textContent='✕ 取消关联';
     bDel.title='仅从工坊列表移除,不删除磁盘文件';
+    bDel.disabled=projLoading;
+    bDel.setAttribute('data-proj-focus','del:'+key);
     bDel.onclick=async function(){
+      if(projLoading)return;
+      projFocusWanted='del:'+key;
       bDel.disabled=true;
       try{
         const r=await fetch('/api/projects/unlink',{method:'POST',body:JSON.stringify({slug:item.slug})});
         const j=await r.json();
-        if(!r.ok||!j||!j.ok){projSay('取消关联失败:'+((j&&j.error)||('HTTP '+r.status)),true);bDel.disabled=false;return}
-        const key=projKeyOf(item);
+        if(!r.ok||!j||!j.ok){projSay('取消关联失败:'+((j&&j.error)||('HTTP '+r.status)),true);bDel.disabled=false;if(typeof bDel.focus==='function')bDel.focus();projFocusWanted='';return}
         delete projChecks[key];
+        delete projPending[key];
         projCheckGen[key]=(projCheckGen[key]||0)+1;
         // 解绑写盘成功后先立即更新本地列表与角标,再异步同步;刷新失败只提示未同步,不报解绑失败
         projState.linked=(projState.linked||[]).filter(function(x){return projKeyOf(x)!==key});
@@ -1638,7 +1696,7 @@ function renderProjects(){
         projSay('已取消关联(原目录文件未改动):'+item.dir);
         const synced=await loadProjects(true);
         if(!synced)projSay('已取消关联(原目录文件未改动),但列表未同步,请稍后重开弹窗刷新',true);
-      }catch(e){projSay('取消关联失败:'+(e&&e.message?e.message:e),true);bDel.disabled=false}
+      }catch(e){projSay('取消关联失败:'+(e&&e.message?e.message:e),true);bDel.disabled=false;if(typeof bDel.focus==='function')bDel.focus();projFocusWanted=''}
     };
     acts.appendChild(bDel);
     card.appendChild(acts);
@@ -1663,20 +1721,40 @@ function renderProjects(){
     }
     projList.appendChild(card);
   });
+  if(focusTok){
+    const hit=projFindByFocusTok(focusTok);
+    if(hit&&!hit.disabled){if(typeof hit.focus==='function')hit.focus();}
+    else if(!hit){if(projDirInput&&typeof projDirInput.focus==='function')projDirInput.focus();}
+    else projFocusWanted=focusTok; // 目标还在但暂时灰着(体检中/刷新中):等它恢复可点再还焦点
+  }
+}
+/** 打开弹窗时那次列表刷新结束了(不管成没成):去掉「正在刷新」标注并重画一次,把卡片按钮放回可点 */
+function projEndLoading(){
+  if(!projLoading)return false;
+  projLoading=false;
+  if(projList&&projList.removeAttribute)projList.removeAttribute('aria-busy');
+  return true;
 }
 async function loadProjects(silent){
+  const seq=++projLoadSeq;
   try{
     const r=await fetch('/api/projects');
     const j=await r.json();
+    // 晚到的旧应答直接丢掉:期间可能已经取消了关联或又发起了新的读取,不能让旧列表把新状态覆盖回去
+    if(seq!==projLoadSeq)return true;
     if(j&&j.ok){
+      projEndLoading();
       projState={linked:j.linked||[],workspace:j.workspace||[],broken:j.broken||''};
       renderProjects();
       return true;
-    }else if(!silent){
-      projSay('读取已有插件列表失败:'+((j&&j.error)||'未知错误'),true);
+    }else{
+      if(projEndLoading())renderProjects();
+      if(!silent)projSay('读取已有插件列表失败:'+((j&&j.error)||'未知错误'),true);
     }
     return false;
   }catch(e){
+    if(seq!==projLoadSeq)return true;
+    if(projEndLoading())renderProjects();
     if(!silent)projSay('无法连接工坊服务',true);
     return false;
   }
@@ -1687,19 +1765,25 @@ function openProjects(trigger){
   projModal.classList.add('open');
   projSetBgInert(true);
   projSay('');
-  loadProjects(false);
+  // 加载期间旧列表先留着,但标出「正在刷新列表…」并把卡片按钮灰着,免得对着旧状态点操作;loadProjects 结束时由 projEndLoading 收掉
+  projLoading=true;
+  if(projList&&projList.setAttribute)projList.setAttribute('aria-busy','true');
+  renderProjects();
   if(projDirInput)projDirInput.focus();
+  loadProjects(false);
 }
 function closeProjects(skipRestore){
   if(!projModal)return;
   projModal.classList.remove('open');
   projSetBgInert(false);
+  projFocusWanted='';
   const back=projTriggerEl;
   projTriggerEl=null;
   if(!skipRestore&&back&&typeof back.focus==='function')back.focus();
 }
 async function doLinkProject(){
   if(!projDirInput||!projLinkBtn)return;
+  if(projLinkBtn.disabled)return; // 关联请求在途:连按回车/重复点不再并发第二次
   const dir=projDirInput.value.trim();
   if(!dir){projSay('请先输入或选择插件目录的绝对路径',true);projDirInput.focus();return}
   projLinkBtn.disabled=true;projSay('正在校验并关联…');
@@ -1710,8 +1794,10 @@ async function doLinkProject(){
       projSay(((j&&j.error)||('关联失败(HTTP '+r.status+')')),true);
     }else{
       projDirInput.value='';
-      projSay(j.alreadyLinked?('该目录已在关联列表中('+j.item.slug+')'):('已关联:'+j.item.dir));
-      await loadProjects(true);
+      const okMsg=j.alreadyLinked?('该目录已在关联列表中('+j.item.slug+')'):('已关联:'+j.item.dir);
+      projSay(okMsg);
+      const synced=await loadProjects(true);
+      if(!synced)projSay(okMsg+',但列表未同步,请稍后重开弹窗刷新',true);
     }
   }catch(e){
     projSay('关联失败:'+(e&&e.message?e.message:e),true);
@@ -1732,7 +1818,7 @@ if(projModal)projModal.addEventListener('keydown',function(e){
   else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
 });
 if(projLinkBtn)projLinkBtn.onclick=doLinkProject;
-if(projDirInput)projDirInput.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doLinkProject()}});
+if(projDirInput)projDirInput.addEventListener('keydown',function(e){if(e.isComposing||e.keyCode===229)return;if(e.key==='Enter'){e.preventDefault();doLinkProject()}});
 if(projPickBtn)projPickBtn.onclick=async function(){
   projPickBtn.disabled=true;projSay('正在打开系统目录选择窗口…');
   try{
@@ -2136,7 +2222,7 @@ async function updCheck(){
     if(!j.ok||j.phase==='error'){
       const why=j.error||'未知错误';
       msg.style.color='#c0392b';msg.textContent='检查失败:'+why;
-      updShowModal('检查更新失败','<span style="color:#c0392b">'+why+'</span><br><span style="color:var(--muted-2);font-size:12px">常见原因:网络不通、代理拦截、GitHub 与码云都不可达。可以稍后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
+      updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">常见原因:网络不通、代理拦截、GitHub 与码云都不可达。可以稍后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
       return;
     }
     const srcName=j.source==='github'?'GitHub':j.source==='gitee'?'码云镜像':'本地测试源';
@@ -2145,21 +2231,23 @@ async function updCheck(){
       msg.textContent='发现新版本 v'+j.latest;
       // 更新说明(updSnapshot 已带 notes):正文渲染,换行转 <br>;esc 先转义再替换,防止说明里的 HTML 被直接注入
       const notesHtml=j.notes?('<div style="margin-top:8px;max-height:170px;overflow:auto;background:var(--tint);border:1px solid var(--border);border-radius:10px;padding:8px 12px;font-size:12px;line-height:1.7">'+esc(String(j.notes)).replace(/\\r?\\n/g,'<br>')+'</div>'):'';
+      // 版本号来自远端清单(j.current / j.latest),同样先转义再拼进弹窗(数据不可信,不能原样当 HTML)
+      const curTxt=esc(String(j.current)),latTxt=esc(String(j.latest));
       updShowModal('发现新版本',
-        '当前版本 v'+j.current+' → 最新版本 <b>v'+j.latest+'</b>,不是最新版哦~'+(notesHtml?'<br><b>更新说明:</b>'+notesHtml:'')+'<br>要现在安装更新吗?<br>来源:'+srcName+
+        '当前版本 v'+curTxt+' → 最新版本 <b>v'+latTxt+'</b>,不是最新版哦~'+(notesHtml?'<br><b>更新说明:</b>'+notesHtml:'')+'<br>要现在安装更新吗?<br>来源:'+srcName+
         '<br><span style="color:var(--muted-2);font-size:12px">点「是」会自动测速选更快的通道下载;更新时工坊会自动退出并重启;runtime(密钥/会话/记忆)与 workspace(插件项目)都会保留。</span>',
         '是,立即安装',updStart,'否');
     }else{
       msg.textContent='已是最新版本(v'+j.current+')';
       updShowModal('已是最新版本',
-        '当前 v'+j.current+',已是最新。<br>来源:'+srcName+' · 检查时间 '+new Date().toLocaleTimeString()+
+        '当前 v'+esc(String(j.current))+',已是最新。<br>来源:'+srcName+' · 检查时间 '+new Date().toLocaleTimeString()+
         '<br><span style="color:var(--muted-2);font-size:12px">有新版本发布时,这里会提示并可以一键升级。</span>',
         '知道了',null);
     }
   }catch(e){
     const why=e.message||'检查失败';
     msg.style.color='#c0392b';msg.textContent='检查失败:'+why;
-    updShowModal('检查更新失败','<span style="color:#c0392b">'+why+'</span><br><span style="color:var(--muted-2);font-size:12px">请检查网络后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
+    updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">请检查网络后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
   }finally{
     updSetBusy(false);
   }
@@ -2209,7 +2297,7 @@ function updRenderModal(s){
   if(UPD_BUSY.indexOf(s.phase)>=0)updModalProgress(s);
   else if(s.phase==='error'){
     const why=s.error||'未知错误';
-    updShowModal('更新失败','<span style="color:#c0392b">'+why+'</span><br><span style="color:var(--muted-2);font-size:12px">可以重试(会重新测速选通道);还是不行请检查网络或稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
+    updShowModal('更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">可以重试(会重新测速选通道);还是不行请检查网络或稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
   }
   else if(s.phase==='done'){updCloseModal();}
 }
@@ -2869,7 +2957,7 @@ const sbGate=document.getElementById('sbGate'),sbPlugin=document.getElementById(
   sbHistory=document.getElementById('sbHistory'),sbHistoryTitle=document.getElementById('sbHistoryTitle'),
   sbHistoryBody=document.getElementById('sbHistoryBody'),
   sbService=document.getElementById('sbService'),sbServiceTitle=document.getElementById('sbServiceTitle'),
-  sbServiceBody=document.getElementById('sbServiceBody');
+  sbServiceBody=document.getElementById('sbServiceBody'),sbSetupEl=document.getElementById('sbSetup');
 let sbMod=null;          // 共享模块(动态 import 进来的原文)
 let sbSt=null;           // GET /api/sandbox/status 的应答:forge、解释器、沙箱模式、整行命令
 let sbTg=null;           // GET /api/sandbox/targets 的应答:插件与入口清单
@@ -2915,9 +3003,12 @@ function sbGateOn(text,retry){
   sbShow(sbGate,true);sbRenderFormLock();
 }
 let sbPendingRef='';
+// 从「已有插件」卡片点「🐾 去试运行」进来、但这次点名的插件不在 targets 清单里(典型:外部模式下 ext:/ws: 不列出、不会自动复制):
+// 不自动改选列表第一项(免得用户直接点「▶ 开始试运行」跑错插件),而是选中一个不可选占位项、写清原因并让运行按钮灰着
+let sbMissRef='';
 async function sbOpen(wantRef){
   const targetRef=typeof wantRef==='string'&&wantRef?wantRef:sbPendingRef;
-  sbPendingRef='';
+  sbPendingRef='';sbMissRef='';
   // 参数预设(二期):上次的键清空,下拉先收空 —— 这次打开(含点「🔄 刷新」)才重新取,取在 sbOnEntry() 里发
   sbPresetKey=null;sbPresetSeq++;sbPresetItems=[];sbPresetBroken='';sbPresetSkipped=0;sbPresetSayText='';sbPresetWant='';sbPresetMiss='';sbPresetRender();
   if(!sbMod){
@@ -2934,17 +3025,22 @@ async function sbOpen(wantRef){
     if(attach)sbBegin(j.running,null);
     const t=await(await fetch('/api/sandbox/targets')).json();
     sbTg=(t&&t.ok)?t:{ok:true,external:!!sbSt.external,items:[],errors:['插件清单没读到:'+((t&&t.error)||'未知错误')]};
-    sbRenderTargets();
     const pickedExplicit=!!(targetRef&&((sbTg&&sbTg.items)||[]).some(function(x){return x.ref===targetRef}));
+    sbMissRef=(targetRef&&!pickedExplicit)?targetRef:'';
+    sbRenderTargets();
     if(pickedExplicit){
       sbPlugin.value=targetRef;
       sbOnPlugin();
     }
-    if(!pickedExplicit&&sbRun&&!sbFormReq)sbFillFormFromRun();
+    // 点名要的插件不在清单里(sbMissRef)时不拿上次试运行的记录回填表单:那会把选中项改成上次跑的插件,盖掉刚点的已关联插件
+    if(!pickedExplicit&&!sbMissRef&&sbRun&&!sbFormReq)sbFillFormFromRun();
     // 刚接上的那一次这里先不画:它的事件行要等第一次轮询才回来,现在画等于拿「零行 + 已结束」去判,
     // 会先闪一帧「事件流没走完就断了」(刷新页面接上一次已经跑完的试运行时就是这样)
     if(!attach)sbRender();
     sbRenderFormLock();
+    // 一键安装部署(二期):排在取运行历史之前,请求序列 status→targets→(预设)→setup→history→service。
+    // 旧后端没有这张路由(404 纯文本)时静默隐藏一键区,下面的手动命令照旧
+    await sbLoadSetup();
     // 运行历史(二期):也在这儿取一次。没读到不算面板打不开,只在历史区写一句
     await sbLoadHistory();
     // 服务状态(二期):排在取历史之后。现读 sandbox.json、现探宿主,最坏要等 3 秒(宿主不应答);没读到同样不算面板打不开
@@ -2991,7 +3087,10 @@ function sbRenderGate(){
     need=true;
     const box=sbPut(sbGate,'div','sb-note');
     sbPut(box,'div',null,'⚠ 沙箱可能还没准备好(沙箱文件夹里还没有 config.json):第一次用要把下面的命令逐条复制到命令行里跑(每条右边的「📋 复制」就是复制它的),全部跑完再点「🔄 刷新」。准备好之前「▶ 开始试运行」不会启动。');
-    if(!sbSt.pythonHasVenv&&!sbSt.uvOnPath)sbPut(box,'div',null,'⚠ 这台机器现在准备不了沙箱:「装依赖」那一步需要完整版的 Python(带 venv)或者 uv,工坊现在用的 Python 没有 venv,命令行里也找不到 uv。装好其中一样;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {"sandboxPython": "C:/完整版 Python 的安装文件夹/python.exe"}(路径换成你的),保存后重新打开工坊,再按下面的命令准备。');
+    // 准备不了的两类:解释器本身起不来(pythonRuns=false,新后端才报;旧后端没有这个字段时不当成 false),或者没有 venv、uv 也没有现成的 .venv
+    const sbCapOk=!!(sbSt.venvExists||sbSt.pythonHasVenv||sbSt.uvOnPath);
+    if(sbSt.pythonRuns===false)sbPut(box,'div',null,'⚠ 工坊用的 Python 解释器起不来:一键安装部署和试运行都用不了。先看下面的探测说明;或在工坊文件夹里新建或打开 wb-studio.config.json,把 sandboxPython 填成可用的完整版 Python(3.10 以上)的 python.exe 完整路径,保存后重新打开工坊,再按下面的命令准备。');
+    else if(!sbCapOk)sbPut(box,'div',null,'⚠ 这台机器现在准备不了沙箱:「装依赖」那一步需要完整版的 Python(带 venv)或者 uv,工坊现在用的 Python 没有 venv,命令行里也找不到 uv。装好其中一样;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {"sandboxPython": "C:/完整版 Python 的安装文件夹/python.exe"}(路径换成你的),保存后重新打开工坊,再按下面的命令准备。');
     sbCmdRow(box,c.doctor,'环境检查');
     sbCmdRow(box,c.prepare,'取源码:不带 --repo,克隆一份进沙箱文件夹');
     sbCmdRow(box,c.prepareExternal,'取源码:带 --repo,直接用你自己的 N.E.K.O 源码目录');
@@ -3022,12 +3121,22 @@ function sbRenderFoot(){
 }
 function sbTargetOf(ref){return ((sbTg&&sbTg.items)||[]).find(function(x){return x.ref===ref})||null}
 function sbCurTarget(){return sbTargetOf(sbPlugin.value)}
-/** 下拉里一项的文字。id 读 plugin.toml;工作区插件和沙箱插件的「目录名 ≠ id」都把目录名单写出来 ——
- *  沙箱插件那一项里 id 就是目录名(run 按目录名找),plugin.toml 里的 id 另放在 tomlId */
+/** 路径最后一段(目录名):只取展示用的那个词,不解析文件系统,Windows 的 \\ 与 / 都认。 */
+function sbBaseName(p){
+  const s=String(p||'').replace(/[\\\\/]+$/,'');
+  const at=Math.max(s.lastIndexOf('/'),s.lastIndexOf('\\\\'));
+  return at>=0?s.slice(at+1):s;
+}
+/** 下拉里一项的文字。id 读 plugin.toml;工作区插件、已关联外部插件和沙箱插件的「目录名 ≠ id」都把目录名单写出来 ——
+ *  沙箱插件那一项里 id 就是目录名(run 按目录名找),plugin.toml 里的 id 另放在 tomlId;
+ *  已关联外部插件的 ref 是 ext: 加 slug(由目录名清洗/重名追加 -2/回退 id 生成,不等于真实目录名),目录名一律取后端给的 dir 的最后一段 */
 function sbTargetLabel(x){
   const bits=[];
   if(x.source==='workspace'&&x.ref.slice(3)!==x.id)bits.push('目录 '+x.ref.slice(3));
-  else if(x.source==='linked'&&x.ref.slice(4)!==x.id)bits.push('目录 '+x.ref.slice(4));
+  else if(x.source==='linked'){
+    const dn=sbBaseName(x.dir)||x.ref.slice(4);
+    if(dn&&dn!==x.id)bits.push('目录 '+dn);
+  }
   else if(sbDirDiffers(x))bits.push('目录 '+x.ref.slice(3));
   bits.push('id '+(x.source==='sandbox'&&x.tomlId!==undefined?(x.tomlId||'(没写)'):(x.id||'(没写)')));
   if(x.name)bits.push(x.name);
@@ -3036,11 +3145,17 @@ function sbTargetLabel(x){
 }
 /** 沙箱里已有的插件:目录名和 plugin.toml 里的 id 对不上(旧后端的清单里没有 tomlId,这时按对得上算)。 */
 function sbDirDiffers(x){return x.source==='sandbox'&&x.tomlId!==undefined&&x.tomlId!==x.id}
-/** 插件下拉三组:工作区里的 / 已关联的外部插件 / 沙箱里已有的。外部模式下后端只列沙箱里已有的,前两组留不可选说明。 */
+/** 插件下拉三组:工作区里的 / 已关联的外部插件 / 沙箱里已有的。外部模式下后端只列沙箱里已有的,前两组留不可选说明。
+ *  外部模式下从「已有插件」卡片点「🐾 去试运行」进来时(sbMissRef 非空、清单里没有它):额外给一项不可选的占位并选中它,
+ *  绝不自动改选列表第一项(否则用户直接点「▶ 开始试运行」就跑错插件了),运行按钮由 sbValidate 跟着灰着。 */
 function sbRenderTargets(){
   const prev=sbPlugin.value;
   sbEmpty(sbPlugin);
-  const items=(sbTg&&sbTg.items)||[],ext=!!(sbTg&&sbTg.external);
+  const items=(sbTg&&sbTg.items)||[],ext=!!(sbTg&&sbTg.external),miss=sbMissRef;
+  if(miss){
+    const gm=sbPut(sbPlugin,'optgroup');gm.label='刚点击的插件(当前不可选)';
+    sbOpt(gm,miss,'⚠ '+miss+' 还没放进沙箱'+(ext?'(外部模式不自动复制已关联的外部插件)':'(不在这次的插件清单里)'),true);
+  }
   const g1=sbPut(sbPlugin,'optgroup');g1.label=ext?'工作区里的插件(外部模式:不可选)':'工作区里的插件(运行前会自动复制进沙箱)';
   if(ext)sbOpt(g1,'','外部模式:工坊不会自动把工作区里的插件复制进去',true);
   else items.filter(function(x){return x.source==='workspace'}).forEach(function(x){sbOpt(g1,x.ref,sbTargetLabel(x))});
@@ -3050,7 +3165,7 @@ function sbRenderTargets(){
   const g2=sbPut(sbPlugin,'optgroup');g2.label='沙箱里已有的插件';
   items.filter(function(x){return x.source==='sandbox'}).forEach(function(x){sbOpt(g2,x.ref,sbTargetLabel(x))});
   if(!items.length)sbOpt(sbPlugin,'',ext?'😢 沙箱里还没有放进去的插件:先按下面的命令手动放入,再点「🔄 刷新」。':'😢 没找到插件:工作区里没有带 plugin.toml 的文件夹,已关联列表与沙箱里也还没有插件。',true);
-  sbPlugin.value=items.some(function(x){return x.ref===prev})?prev:(items[0]?items[0].ref:'');
+  sbPlugin.value=items.some(function(x){return x.ref===prev})?prev:(miss?miss:(items[0]?items[0].ref:''));
   sbOnPlugin();
   ((sbTg&&sbTg.errors)||[]).forEach(function(e){sbPut(sbPluginInfo,'div','warn','⚠ 读插件清单时的问题:'+e)});
 }
@@ -3060,9 +3175,14 @@ function sbOnPlugin(){
   sbEmpty(sbPluginInfo);
   if(!t){
     sbEntry.disabled=true;sbEmpty(sbEntryInfo);sbShow(sbEntryManualRow,false);
+    if(sbMissRef){
+      const linked=sbMissRef.indexOf('ext:')===0,ext=!!(sbSt&&sbSt.external);
+      sbPut(sbPluginInfo,'div','warn','⚠ 刚点击的'+(linked?'已关联外部插件':'插件')+'('+sbMissRef+')目前不在可选列表里'+(ext?'(外部模式下工坊不会自动把工作区与已关联外部插件复制进去,也不列出它们)':'')+':没有自动改选别的插件,「▶ 开始试运行」也先灰着。'+(ext&&linked?'先按下面「手动放入插件」那一行命令把它放进沙箱,点「🔄 刷新」后再从「沙箱里已有的插件」里选。':'放进沙箱或点「🔄 刷新」后再从清单里选。'));
+    }
     // 没选插件:参数预设也跟着收掉(这一支下面自己返回,不走 sbOnEntry)
     sbRenderModeNote();sbValidate();sbPresetSync();return;
   }
+  sbMissRef=''; // 选中了清单里真实存在的一项:刚点击但没放进沙箱的提示可以收掉了
   (t.entries||[]).forEach(function(e){sbOpt(sbEntry,e.id,e.id+'  ('+e.file+')')});
   sbOpt(sbEntry,'','手动填写…');
   sbEntry.value=(t.entries&&t.entries.length)?t.entries[0].id:'';
@@ -3089,14 +3209,16 @@ function sbEntryValue(){return sbEntry.value===''?sbEntryManual.value.trim():sbE
  *  开头不能是短横线。以前页面只挡空白和开头的短横线,demo:echo 这类在页面上能点、到后端才回 400。 */
 const SB_ENTRY_RE=/^[\\p{L}\\p{N}_.\\-]{1,128}$/u;
 function sbEntryOk(e){e=String(e||'').trim();return !!e&&!e.startsWith('-')&&SB_ENTRY_RE.test(e)}
-/** 外部模式(决定第 3 条):工作区插件那一组不可选,写明原因,并给一条手动放入的整行命令。
- *  不是外部模式、又选了工作区插件时,常驻一句说明:运行前会先停服务、把插件的最新代码复制进沙箱(只会复制进沙箱文件夹)。 */
+/** 外部模式(决定第 3 条):工作区插件和已关联外部插件两组都不可选,写明原因,并给一条手动放入的整行命令;
+ *  从「已有插件」卡片点进来、刚点的插件不在清单里(sbMissRef)时再说清楚它没有被自动复制、也没有自动改选别的插件。
+ *  不是外部模式、又选了工作区插件或已关联外部插件时,常驻一句说明:运行前会先停服务、把插件的最新代码复制进沙箱(只会复制进沙箱文件夹)。 */
 function sbRenderModeNote(){
   sbEmpty(sbModeNote);
   if(sbSt.external){
     sbShow(sbModeNote,true);
     const n=sbPut(sbModeNote,'div','sb-note');
-    sbPut(n,'div',null,'这个沙箱直接用你的 N.E.K.O 源码目录,工坊不会自动把工作区里的插件复制进去。要试运行工作区里的插件,先自己把它放进去:在命令行里运行下面这一行(把尖括号换成插件文件夹的路径),完成后点「🔄 刷新」,再从「沙箱里已有的插件」里选。');
+    sbPut(n,'div',null,'这个沙箱直接用你的 N.E.K.O 源码目录,工坊不会自动把工作区里的插件和已关联的外部插件复制进去。要试运行工作区或已关联外部插件里的插件,先自己把它放进去:在命令行里运行下面这一行(把尖括号换成插件文件夹的路径),完成后点「🔄 刷新」,再从「沙箱里已有的插件」里选。');
+    if(sbMissRef)sbPut(n,'div',null,'刚点击的插件('+sbMissRef+')没有被自动复制,也没有自动改选「沙箱里已有的插件」里的第一项;先按上面的命令手动放入,点「🔄 刷新」后再选它。');
     sbCmdRow(n,(sbSt.commands||{}).pluginAdd,'手动放入插件');
     sbPut(n,'div',null,'副本会落在 '+(sbSt.repoDir||SB_NONE)+'\\\\plugin\\\\plugins\\\\<插件 id>\\\\(读自沙箱配置),就在你自己的源码目录里;试运行不会改你工作区里的文件。');
     return;
@@ -3134,18 +3256,22 @@ function sbValidate(){
   // 手填的入口 id 不合规则时当场说明(规则与后端相同,后端还会再校验一遍);空着不报,运行按钮灰着就是了
   const eOk=sbEntryOk(e);
   sbShow(sbEntryErr,!eOk&&e!=='');if(!eOk&&e!=='')sbEntryErr.textContent='😢 入口 id 不合法:只能用文字、数字、下划线、点和短横线,最长 128 个字符,开头不能是短横线。';
-  // 沙箱还没准备过(没有 config.json)时工作区插件不让起:后端同样回 400,面板里写的那几条准备命令跑完再点「刷新」
-  const ready=!!(sbSt&&sbSt.forge&&sbSt.forge.ok)&&!!t&&a.ok&&toOk&&eOk&&(sbSt.rootHasConfig||t.source!=='workspace');
+  // 沙箱配置读不动、或者还没准备过(没有 config.json)时,工作区插件与已关联外部插件(ws:/ext:)都不让起:
+  // 后端同样回 400(沙箱还没准备好/读不到沙箱配置),面板里写的那几条准备命令跑完再点「刷新」;只有沙箱里已有的插件(sb:)不用过这道
+  const localOk=!!(sbSt&&sbSt.rootHasConfig&&!sbSt.repoBroken);
+  const ready=!!(sbSt&&sbSt.forge&&sbSt.forge.ok)&&!!t&&a.ok&&toOk&&eOk&&(t.source==='sandbox'||localOk);
   return ready?{pluginRef:t.ref,entry:e,argsText:a.argsText,timeoutSec:n}:null;
 }
-/** 运行中、启动中、启停沙箱服务进行中,或者 forge 不可用:表单锁上,只留「刷新」和运行按钮(运行中它是「试运行中…」)。 */
+/** 运行中、启动中、启停沙箱服务进行中、一键安装部署进行中,或者 forge 不可用:表单锁上,只留「刷新」和运行按钮(运行中它是「试运行中…」)。 */
 function sbRenderFormLock(){
-  const on=sbRunning()||sbBusy||sbOpLive()||!(sbSt&&sbSt.forge&&sbSt.forge.ok);
+  const on=sbRunning()||sbBusy||sbOpLive()||sbSetupLive()||!(sbSt&&sbSt.forge&&sbSt.forge.ok);
   sbPlugin.disabled=on;sbEntryManual.disabled=on;sbArgs.disabled=on;sbTimeout.disabled=on;
   sbEntry.disabled=on||!sbCurTarget();
   sbRunBtn.disabled=on||!sbValidate();
   sbRunBtn.textContent=sbRunning()?'⏳ 试运行中…':'▶ 开始试运行';
   sbPresetLock(on);
+  // 一键安装部署的控制区(有的话)跟着同一把锁灰着、原因写清(不重建节点)
+  sbSetupSyncControls();
 }
 function sbReset(){
   sbState=sbMod.createSandboxState();sbSince=0;sbFails=0;
@@ -3173,8 +3299,8 @@ async function sbStart(req){
       const err=String((j&&j.error)||('HTTP '+r.status));
       if(r.status===503&&j&&j.forge){sbSt.forge=j.forge;sbRenderGate()}
       if(body.confirmFor){sbConfirmError='😢 '+err;sbRender()}
-      // 429 看后端给的 code 说不同的话:沙箱服务正在启动或停止是二期加的原因,不能说成「已有一次试运行」
-      else sbSay(r.status===429?(j&&j.code==='service_busy'?'😢 沙箱服务正在启动或停止,等它完成再试运行。':'😢 已有一次试运行在进行,等它结束或者先停止它。'):'😢 没法开始:'+err,true);
+      // 429 看后端给的 code 说不同的话:沙箱服务正在启动或停止、一键安装部署进行中是二期加的原因,不能说成「已有一次试运行」
+      else sbSay(r.status===429?(j&&j.code==='service_busy'?'😢 沙箱服务正在启动或停止,等它完成再试运行。':(j&&j.code==='setup_busy'?'😢 沙箱正在安装部署,等它完成再试运行。':'😢 已有一次试运行在进行,等它结束或者先停止它。')):'😢 没法开始:'+err,true);
       sbRenderFormLock();return;
     }
     // 带 --yes 重跑:记下上一轮确认卡列出的事(扫描没跑成时是空的),重跑标记在这次扫描结果还没到时先写它
@@ -3497,7 +3623,7 @@ function sbRenderActs(card,v){
   // 加在循环之外:循环里造出来的每个按钮,末尾那一句都会按 sbRerunnable() 灰掉 —— 刷新页面后 sbFormReq 是空的,
   // 放进循环里会连它一起灰掉。刷新之后这个按钮照常能点(复现命令里带不了参数值而已)
   if(v.id!=='confirm_required')sbBtn(acts,'复制复现包',sbReproOpen,'ghost');
-  // 让 AI 帮我修(二期,方案 9.5):只有没跑通的工作区插件的卡上才有(见 sbFixOffered)。同样加在循环之外,理由同上;哈基米正在做任务时灰着并写明原因
+  // 让 AI 帮我修(二期,方案 9.5):只有没跑通的工作区插件(ws:)与已关联外部插件(ext:)的卡上才有(见 sbFixOffered;沙箱里已有的 sb: 不给)。同样加在循环之外,理由同上;哈基米正在做任务时灰着并写明原因
   if(sbFixOffered(v)){
     const fix=sbBtn(acts,'让 AI 帮我修',sbFixOpen,'ghost');
     // 哈基米正在做任务时灰着:原因不只写在鼠标悬停才看得到的地方,按钮行里同时放一句看得见的
@@ -4041,14 +4167,15 @@ function sbReproShow(scroll){
 /** 点结果卡上的「复制复现包」:从不勾「带上参数值」开始(默认略去参数值),出预览框(滚到看得见标题的地方)。 */
 function sbReproOpen(){sbReproArgs=false;sbReproShow(true)}
 // ---- 二期·让 AI 帮我修(方案 9.5) ----
-// 没跑通的工作区插件的结果卡上点「让 AI 帮我修」,先在预览框里看一遍要放进聊天输入框的那段话;点了「放进输入框(不发送)」它才进输入框,
+// 没跑通的工作区插件与已关联外部插件(ws: / ext:)的结果卡上点「让 AI 帮我修」,先在预览框里看一遍要放进聊天输入框的那段话;点了「放进输入框(不发送)」它才进输入框,
 // 不自动发送:发不发由你按主页的「开工!」。走的是平常的任务通道,没有新的接口,后端不参与。
-// 那段话是共享模块的 buildSandboxFixTask 逐个字段拼出来的:插件、入口、退出码、归因、原因标签、forge 记下的说明原文、日志路径,加几句固定的话。
+// 那段话是共享模块的 buildSandboxFixTask 逐个字段拼出来的:插件、入口、退出码、归因、原因标签、forge 记下的说明原文、日志路径,加几句固定的话;
+// 已关联外部插件(ext:)还会在插件那一行带上本机已关联目录的完整路径(可能含系统用户名,不替换,提醒见 SB_FIX_LINKED_DIR_NOTE)。
 // 插件返回的数据、事件原文、结果目录都不放;参数值工坊不附上。说明原文多半是插件写的,里面可能回显参数值(2026-12-08 主会话定的):
 // 页面手里有这次的参数原文时,和参数值逐字相同的片段换得掉的换掉,里面留着长参数值的半截(连续十几个字的一段;只提到同一个目录、
 // 或同一个网址前缀下另一条路径的不算)的整段不带;刷新页面之后没有参数原文、没法核的也整段不带。说明原文里可能还留着换不掉的参数内容,
 // 所以预览里不说「不含参数值」,按实际换没换成说。
-// 这个按钮只给工作区插件:沙箱里已有的插件,源码不在工作区里(在沙箱文件夹下的副本里),哈基米改不到,所以没有这个按钮。
+// 这个按钮给工作区插件和已关联的外部插件(ws: / ext:,源码在本机,哈基米改得到);沙箱里已有的插件(sb:),源码不在工作区/已关联目录里(在沙箱文件夹下的副本里),哈基米改不到,所以没有这个按钮。
 // 只在页面内存里现算:不落盘、不进日志、不进运行历史;在你按发送之前不进会话记录。预览框自己不存正文(每次重画现算),收起就清掉。
 const SB_FIX_TITLE='🛠 让 AI 帮我修:先看一遍要放进输入框的话';
 const SB_FIX_FIRST='⚠ 这段话会进入对话记录,并发给模型服务商(所有任务都这样)。';
@@ -4063,14 +4190,16 @@ const SB_FIX_ECHO_GONE='刷新页面后工坊手里没有参数原文,没法核�
 // 刷新页面之后,工坊不认识的原因标签(多半是插件或宿主自己定的,可能带着参数的内容)原文也不带:另加一句
 const SB_FIX_LABEL_GONE='ℹ 原因标签工坊不认识,刷新页面后也没法核它里面有没有参数值:标签原文没有带(那一行只放了一句占位)。工坊认识的那几个标签是固定的一组字,照旧写。';
 const SB_FIX_LOG_NOTE='ℹ 哈基米会去读宿主日志的末尾:日志里可能有插件自己打印的内容(也可能有参数的内容),工坊没有读过它;它读到的东西会进对话。';
+// 已关联外部插件(ext:)的任务文本里,插件那一行带着本机已关联目录的完整路径(buildSandboxFixTask 的 pluginDir):路径里的用户名这里不替换,原样随任务文本发出去,另加一句提醒
+const SB_FIX_LINKED_DIR_NOTE='ℹ 正文里的「本机已关联目录」写的是这台电脑上插件目录的完整路径(可能带着系统用户名):路径里的用户名这里不换(哈基米要照真路径去改文件),它会随这段话原样发给模型服务商,不能往公开的地方贴。';
 const SB_FIX_STDERR_NOTE='ℹ 事件里既没有说明,也没有日志路径:原因多半在面板下方「stderr」那一块(给排查用的日志),要的话你自己复制了贴进输入框。';
 const SB_FIX_PLAN_NOTE='ℹ 现在选的是「先出方案」:发出去只会出方案,不会动手改。';
 const SB_FIX_BUSY='哈基米正在做任务,等它结束再来。';
 const SB_FIX_BUSY_NOTE='⚠ 哈基米正在做任务,等它结束再来:「放进输入框(不发送)」现在是灰的。';
 const SB_FIX_PLACED='✅ 已放进下面的输入框,没有发送:关掉设置面板就能看到。';
 const SB_FIX_DUP='⚠ 输入框里已经有一段「请帮我修插件」的话了,工坊没有再放一段(两段一起发出去,哈基米会当成两件事)。要换成这一次的,先把输入框里原来那段删掉,再点一次。';
-/** 这张结果卡给不给「让 AI 帮我修」:没跑通的(退出码 10、11、14)和事件流没走完的卡,并且是工作区插件(源码在工作区里,哈基米才改得到)。
- *  沙箱里已有的插件不给:它的源码不在工作区里(在沙箱里的源码目录下),哈基米改不到。等太久被停的卡不给(方案 9.5 的清单里没有它);
+/** 这张结果卡给不给「让 AI 帮我修」:没跑通的(退出码 10、11、14)和事件流没走完的卡,并且是工作区插件(ws:)或已关联外部插件(ext:)(源码在本机,哈基米改得到)。
+ *  沙箱里已有的插件(sb:)不给:它的源码不在工作区/已关联目录里(在沙箱里的源码目录下),哈基米改不到。等太久被停的卡不给(方案 9.5 的清单里没有它);
  *  「等你确认」那张不算没跑通,也不给。 */
 function sbFixOffered(v){
   const hit=(v.id==='failed'&&(v.exitCode===10||v.exitCode===11||v.exitCode===14))||v.id==='incomplete';
@@ -4086,10 +4215,13 @@ function sbFixBody(){const dir=(sbRun&&typeof sbRun.pluginDir==='string')?sbRun.
  *  (说明整段没带时说「本来有…整段没有带」—— 正文里只有占位那一句,不能说成「里面有」;留着半截的和刷新页面之后没法核的各说各的原因);
  *  有说明原文时另加一句,后半句按实际换没换成说(页面手里有参数值可换:换掉了 / 整段没带 / 没认出参数值;刷新之后没法核、没带;
  *  没带过参数、带了参数可是空对象的都只留前半句 —— 没有参数值可换);刷新之后工坊不认识的原因标签也没带原文,另加一句;说明和日志路径都没有时说一句 stderr;
- *  有日志路径时另加一句;选着「先出方案」时另加一句(主页的变量先 typeof 守住);哈基米正在做任务时另加一句(和「放进输入框」灰着一起看);
+ *  有日志路径时另加一句;已关联外部插件(ext:)且正文带着本机已关联目录的完整路径时另加一句(用户名不替换,会随任务文本发给模型服务商);
+ *  选着「先出方案」时另加一句(主页的变量先 typeof 守住);哈基米正在做任务时另加一句(和「放进输入框」灰着一起看);
  *  固定的最后一句。 */
 function sbFixNotes(v){
   const src=sbMod.sandboxFixDetail(v),hasDetail=!!src,hasLog=!!(v.privacy&&v.privacy.logPath),st=sbArgsState();
+  // 已关联外部插件:任务文本的插件那一行带着本机已关联目录的完整路径(buildSandboxFixTask 的 pluginDir),提醒里要如实说
+  const linkedDir=(sbRun&&typeof sbRun.pluginRef==='string'&&sbRun.pluginRef.indexOf('ext:')===0&&typeof sbRun.pluginDir==='string')?sbRun.pluginDir:'';
   const tail='工坊没有附上参数值、插件返回的数据和事件原文。';
   // 说明原文里参数值换没换成、换不换得了,只认共享模块 describeSandboxArgEcho 给的结论(和正文用的是同一个判断):页面手里有参数值时是
   // masked / partial / clean;没带参数、带了参数可是空对象的是 noargs(没有参数值可换);刷新之后是 gone(没法核、整段不带)。
@@ -4120,6 +4252,7 @@ function sbFixNotes(v){
   if(st==='gone'&&r&&r.raw!==null&&r.raw!==undefined&&!(r.known===true))notes.push(SB_FIX_LABEL_GONE);
   if(!hasDetail&&!hasLog)notes.push(SB_FIX_STDERR_NOTE);
   if(hasLog)notes.push(SB_FIX_LOG_NOTE);
+  if(linkedDir)notes.push(SB_FIX_LINKED_DIR_NOTE);
   if(typeof workMode!=='undefined'&&workMode==='plan')notes.push(SB_FIX_PLAN_NOTE);
   if(sbFixBusy())notes.push(SB_FIX_BUSY_NOTE);
   notes.push(SB_FIX_LAST);
@@ -4612,6 +4745,9 @@ function sbSvcConfirm(action){
 function sbSvcCan(action){
   const j=sbSvc;
   const off=function(why){return {on:false,why:why}};
+  // 一键安装部署(二期)在这一页上跑着,或者别处点的一键部署还在跑(服务状态里的 setupRunning):都不能启停沙箱服务
+  if(sbSetupLive())return off('沙箱正在安装部署,不能启停沙箱服务:等它结束,或者先按「⏹ 按 PID 停止」。');
+  if(!!(j&&j.setupRunning))return off('沙箱正在安装部署(不是在这一页点的),不能启停沙箱服务:等它结束,或者到点了安装部署的那个页签按「⏹ 按 PID 停止」;结束后点「🔄 刷新状态」。');
   // 试运行在这一页上跑着(页面接着它):这一页上就有它的「⏹ 按 PID 停止」,它结束了这一页会自己重取服务状态、解锁。
   // 试运行是别的页签点的(这一页只从服务状态的 trialRunning 知道它):这一页上没有那个按钮,它结束了这一页也不会自己解锁,
   // 所以说清去哪儿按,以及结束后要点一下「刷新状态」
@@ -4819,8 +4955,408 @@ function sbRenderOp(body){
   sbPut(err,'summary',null,'这次启停的 stderr(不参与判断)');
   sbPre(err,sbOpStderr===''?'(没有输出)':sbOpStderr);
 }
+// ---- 二期·一键安装部署 ----
+// 沙箱面板上方多一块「🚀 一键安装部署」:沙箱还没准备过、或者只差装依赖的运行环境时出现。
+//   · 资格(页面只读 status 的字段来判,和后端预检同一套口径):forge 缺失或没 config 时给「🚀 一键安装部署」;
+//     forge 可用、config 在、源码目录完整、只缺 .venv 时给「🧩 一键补齐环境」;配置读不动、源码目录不完整、模式不认识时只给警告;
+//     别的 forge 问题(mismatch / extra_files / conflict / too_old / newer / error)不给按钮。
+//   · 只由你在按钮上点一下、确认框里点确定之后才发 POST /api/sandbox/setup(要 token,走全局写门禁)。请求体只有 mode 和 repo 两个键,
+//     步骤、脚本、解释器、沙箱根都由后端定。外部模式的 repo 原样作为一个参数交给后端,页面上只做非空、换行、长度校验。
+//   · 进度:POST 应答里的 op 或 GET /api/sandbox/setup 接上的 op 记在 sbSetup;轮询 GET /api/sandbox/run 带 id 和 since
+//     (要 token),和试运行、启停一样 400 毫秒一次的 setTimeout 链、不重叠、结束就停、连续 10 次没取到停下并给重试。
+//     行照旧交给共享模块的 applySandboxLine,结论由 judgeSandboxSetup 下(看工坊记下的进程状态和计划,事件不做主)。
+//   · 取消:进行中点「⏹ 按 PID 停止」确认后 POST /api/sandbox/stop 带 runId,后端杀当前阶段整棵进程树;几种应答各给一句。
+//   · 结果留在页面上(刷新页面或下一次操作才换):环境已经就绪、控制区消失之后,结果卡照样留着「✅ 部署完成」和五步清单。
+//   · 原始行和 stderr 只在页面内存里,不落盘;一律 textContent 画,不拼 HTML。这一段只有轮询这一处 setTimeout,不新开周期性定时器。
+const SB_SETUP_POLL_MS=400;
+const SB_SETUP_ASK='要一键安装部署沙箱吗?接下来会联网按顺序做:取 forge、环境检查、取源码、同步源码、装依赖。克隆模式会下载几百 MB 的 N.E.K.O 源码;装依赖大约 200 个包、300 MB,有 uv 大约 2 分钟,只有 pip 十几分钟。外部模式不会改你的源码文件,但装依赖会在那个目录里执行(可能运行源码里的构建脚本),也不会同步你的源码目录(要更新请自己 git pull)。任何一步失败都会停下来,可以重试;进行中可以随时点「⏹ 按 PID 停止」。下面的手动命令照旧能用。确定开始吗?';
+const SB_SETUP_ASK_KILL='要停止这次安装部署吗?正在跑的这一步会被立刻结束,后面的步骤不再执行;已经下载的源码和装了一半的环境会留在沙箱文件夹里,不会自动清理。之后可以再点「重试」或「一键安装部署」接着来。确定停止吗?';
+const SB_SETUP_PICK_FAIL='没法打开目录选择窗口,请直接把 N.E.K.O 源码文件夹(里面有 plugin/user_plugin_server.py)的完整路径粘贴到输入框。';
+const SB_SETUP_NO_PY='工坊用的 Python 解释器起不来,一键安装部署和试运行都用不了。';
+const SB_SETUP_NO_CAP='装依赖需要完整版 Python(带 venv)或者 uv:工坊现在用的 Python 没有 venv,命令行里也找不到 uv。';
+const SB_SETUP_NO_REPO='外部模式要填 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt)。';
+let sbSetup=null,sbSetupState=null,sbSetupSince=0,sbSetupFails=0,sbSetupTimer=null,sbSetupStderr='',sbSetupErr='',sbSetupSay='',sbSetupKilling=false,sbSetupAvail=false,sbSetupMode='cloned',sbSetupRepo='',sbSetupBusy=false,sbSetupTickEl=null;
+let sbSetupCtlKind='',sbSetupCtlMode=null,sbSetupCtlRepo=null,sbSetupCtlBrowse=null,sbSetupCtlGo=null,sbSetupCtlMsg=null,sbSetupCtlExtRow=null,sbSetupCtlExtNote=null;
+function sbSetupLive(){return !!(sbSetup&&sbSetup.alive)}
+function sbSetupElapsedText(){
+  const sec=Math.max(0,Math.floor((Date.now()-((sbSetup&&sbSetup.startedAt)||Date.now()))/1000));
+  return '已进行 '+Math.floor(sec/60)+' 分 '+(sec%60)+' 秒';
+}
+function sbSetupCurMode(){
+  const st=sbSt||{};
+  if(st.rootHasConfig)return st.repoMode==='external'?'external':(st.repoMode==='cloned'?'cloned':'');
+  return sbSetupMode==='external'?'external':'cloned';
+}
+/** 什么情况下按钮不能点(原因与后端预检同一套口径:工具先看 git 和 tar,再看解释器和装依赖的能力)。 */
+function sbSetupDisabledReason(kind,mode){
+  const st=sbSt||{},t=st.pullTools||{};
+  if(st.pythonRuns!==true)return SB_SETUP_NO_PY;
+  if(!(st.venvExists===true||st.pythonHasVenv===true||st.uvOnPath===true))return SB_SETUP_NO_CAP;
+  const forgeMissing=!!(st.forge&&st.forge.ok!==true&&st.forge.reason==='missing');
+  if(kind==='install'&&forgeMissing){
+    const miss=[];
+    if(t.gitOnPath!==true)miss.push('git');
+    if(t.tarOnPath!==true)miss.push('tar');
+    if(miss.length)return '取 forge 要用到 git 和 tar,但工坊在命令行的 PATH 上没找到 '+miss.join(' 和 ')+'。';
+  }
+  if(mode==='cloned'&&t.gitOnPath!==true){
+    return (kind==='complete'?'同步源码':'取源码、同步源码')+'要用到 git,但工坊在命令行的 PATH 上没找到 git。';
+  }
+  return '';
+}
+/** 页面自己算的资格:install(没准备或没 forge)、complete(只差 .venv)、warn(有配置但用不了)、none(轮不到一键)。 */
+function sbSetupQual(){
+  const st=sbSt||{},f=st.forge||{};
+  if(st.repoBroken)return {kind:'warn',text:'⚠ 沙箱配置读不动:'+String(st.repoBroken)+'。一键安装部署先不用:请先修好或删掉沙箱文件夹('+String(st.root||'')+')里的 config.json,再点「🔄 刷新」。'};
+  if(st.rootHasConfig&&st.repoMode!=='cloned'&&st.repoMode!=='external')return {kind:'warn',text:'⚠ 沙箱配置里的模式「'+String(st.repoMode||'')+'」工坊不认识,一键安装部署用不了。要重新部署,请先删掉整个沙箱文件夹('+String(st.root||'')+'),再点「🔄 刷新」。'};
+  if(f.ok!==true){
+    if(f.reason==='missing')return {kind:'install',mode:sbSetupCurMode()};
+    return {kind:'none'};
+  }
+  if(!st.rootHasConfig)return {kind:'install',mode:sbSetupCurMode()};
+  if(st.repoReady!==true){
+    if(st.repoMode==='external')return {kind:'warn',text:'⚠ 沙箱配置在,但源码目录不完整(缺 plugin/user_plugin_server.py 或 requirements.txt):一键安装部署用不了。外部模式请检查沙箱配置里的源码目录是不是你的 N.E.K.O 源码文件夹,改好后点「🔄 刷新」;或者删掉沙箱文件夹重新部署。现在登记的源码目录:'+String(st.repoDir||'（配置里没写）')+'。'};
+    return {kind:'warn',text:'⚠ 沙箱配置在,但源码目录不完整(缺 plugin/user_plugin_server.py 或 requirements.txt):一键安装部署用不了。克隆模式下请先删掉整个沙箱文件夹('+String(st.root||'')+'),再点「🔄 刷新」重新一键部署,或者按下面的手动命令准备。'};
+  }
+  if(st.venvExists!==true)return {kind:'complete',mode:sbSetupCurMode()};
+  return {kind:'none'};
+}
+/** 其它操作占着、或者已经在部署时不能开始的原因。 */
+function sbSetupLockWhy(){
+  if(sbRunning())return '试运行进行中,不能安装部署:等它结束或者先按「⏹ 按 PID 停止」。';
+  if(sbOpLive())return '沙箱服务正在启动或停止,等它完成再安装部署。';
+  if(sbSetupBusy)return '正在提交…';
+  if(sbSetupLive())return '正在安装部署,进度见下面。';
+  return '';
+}
+/** 控制区(模式下拉、外部路径、按钮)按当前状态同步灰不灰与原因:不重建节点,切模式、打字、别的操作占着时都不丢焦点。 */
+function sbSetupSyncControls(){
+  const kind=sbSetupCtlKind;
+  if(!kind||!sbSetupCtlGo)return;
+  const hasCfg=!!(sbSt&&sbSt.rootHasConfig),mode=sbSetupCurMode();
+  const lock=!!(sbRunning()||sbBusy||sbOpLive()||sbSetupLive()||sbSetupBusy);
+  if(sbSetupCtlExtRow)sbShow(sbSetupCtlExtRow,!hasCfg&&mode==='external');
+  if(sbSetupCtlExtNote)sbShow(sbSetupCtlExtNote,!hasCfg&&mode==='external');
+  if(sbSetupCtlMode){sbSetupCtlMode.disabled=lock;if(sbSetupCtlMode.value!==mode)sbSetupCtlMode.value=mode}
+  if(sbSetupCtlRepo){sbSetupCtlRepo.disabled=lock;if(sbSetupCtlRepo.value!==sbSetupRepo)sbSetupCtlRepo.value=sbSetupRepo}
+  if(sbSetupCtlBrowse)sbSetupCtlBrowse.disabled=lock;
+  let why=sbSetupLockWhy();
+  if(!why)why=sbSetupDisabledReason(kind,mode);
+  if(!why&&!hasCfg&&mode==='external'&&!String(sbSetupRepo||'').trim())why=SB_SETUP_NO_REPO;
+  sbSetupCtlGo.disabled=!!why;
+  sbSetupCtlGo.title=why;
+  sbSetupCtlGo.textContent=sbSetupBusy?'⏳ 正在准备…':sbSetupLive()?'⏳ 正在部署…':(kind==='complete'?'🧩 一键补齐环境':'🚀 一键安装部署');
+  if(sbSetupCtlMsg)sbSetupCtlMsg.textContent=why||'';
+}
+const SB_SETUP_EXT_HINT='目录选择窗口如果写的是选插件文件夹,请改选 N.E.K.O 源码文件夹(里面有 plugin/user_plugin_server.py 和 requirements.txt);也可以直接把完整路径粘贴到上面的输入框。';
+/** 「浏览…」:POST /api/projects/pick-dir,body 只有固定的 purpose,客户端文字不进命令;没成就在按钮下面写固定那句,不原样回显后端的降级文案。 */
+async function sbSetupBrowse(msgEl){
+  const hint=SB_SETUP_EXT_HINT;
+  try{
+    const r=await fetch('/api/projects/pick-dir',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({purpose:'neko-repo'})});
+    const j=await r.json();
+    if(j&&j.ok===true&&j.canceled===true){if(msgEl)msgEl.textContent=hint;return}
+    if(j&&j.ok===true&&typeof j.dir==='string'&&j.dir){
+      sbSetupRepo=j.dir;
+      if(sbSetupCtlRepo)sbSetupCtlRepo.value=j.dir;
+      if(msgEl)msgEl.textContent=hint;
+      sbSetupSyncControls();
+      return;
+    }
+  }catch(e){}
+  if(msgEl)msgEl.textContent=SB_SETUP_PICK_FAIL;
+}
+/** 接上一次一键部署(刚点完按钮,或者刷新页面之后从 GET /api/sandbox/setup 接):从第 0 行重放,排第一轮轮询。 */
+function sbSetupBegin(op){
+  clearTimeout(sbSetupTimer);
+  sbSetup=op;sbSetupState=sbMod.createSandboxState();sbSetupSince=0;sbSetupFails=0;sbSetupStderr='';sbSetupErr='';sbSetupSay='';sbSetupKilling=false;sbSetupBusy=false;
+  sbRenderSetup();sbRenderFormLock();
+  sbSetupSchedule(0);
+}
+// 一键部署的轮询:照试运行、启停的办法,400 毫秒一次的 setTimeout 链(不重叠);结束拉到最后一行就停;连续 10 次没取到停下
+function sbSetupSchedule(ms){clearTimeout(sbSetupTimer);sbSetupTimer=setTimeout(sbSetupPoll,ms)}
+async function sbSetupPoll(){
+  if(!sbSetup)return;
+  const id=sbSetup.id;
+  try{
+    const r=await fetch('/api/sandbox/run?id='+encodeURIComponent(id)+'&since='+sbSetupSince);
+    if(r.status===404){
+      if(sbSetup&&sbSetup.id===id)sbSetupGone();
+      return;
+    }
+    const j=await r.json();
+    if(!r.ok||!j||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    if(!sbSetup||sbSetup.id!==id)return;
+    sbSetupFails=0;
+    sbSetup=j.run;sbSetupStderr=String(j.stderrTail||'');
+    (j.lines||[]).forEach(function(l){sbMod.applySandboxLine(sbSetupState,l.text,l.stage,l.n)});
+    sbSetupSince=j.run.total;
+    sbRenderSetup();
+    if(j.run.alive){sbSetupSchedule(SB_SETUP_POLL_MS);return}
+    // 结束了:清掉停止的临时状态,解锁表单,再照打开面板的顺序把沙箱状态、插件清单、服务状态都重取一遍
+    clearTimeout(sbSetupTimer);
+    if(sbSetupKilling){sbSetupKilling=false;sbSetupSay=''}
+    sbRenderFormLock();
+    await sbOpen();
+  }catch(e){
+    if(!sbSetup||sbSetup.id!==id)return;
+    if(++sbSetupFails>=10){
+      clearTimeout(sbSetupTimer);
+      sbSetupErr='连着 10 次没取到这次安装部署的进展,页面不等了:结果没拿到。点「重试」接着看,或者点「🔄 刷新」重新打开面板。';
+      sbRenderSetup();sbRenderFormLock();return;
+    }
+    sbSetupSchedule(SB_SETUP_POLL_MS);
+  }
+}
+/** 工坊那边这次一键部署的记录没了(重启过,或者别处又开始了一次新的):作废本地这份,重取面板。 */
+function sbSetupGone(){
+  clearTimeout(sbSetupTimer);
+  sbSetup=null;sbSetupState=null;sbSetupKilling=false;sbSetupSay='';sbSetupBusy=false;
+  sbSetupErr='这次安装部署的记录已经没了(工坊可能重启过)。';
+  sbRenderSetup();sbRenderFormLock();
+  sbOpen();
+}
+/** 取一键部署的状态(GET /api/sandbox/setup,不要 token):旧后端 404 是纯文本,先看 HTTP 码再解析,没这张路由时只隐藏一键区。 */
+async function sbLoadSetup(){
+  let j=null;
+  try{
+    const r=await fetch('/api/sandbox/setup');
+    if(!r.ok){sbSetupAvail=false;sbRenderSetup();return}
+    j=await r.json();
+  }catch(e){sbSetupAvail=false;sbRenderSetup();return}
+  if(!j||!j.ok){sbSetupAvail=false;sbRenderSetup();return}
+  sbSetupAvail=true;
+  if(j.busy&&j.op&&(!sbSetup||sbSetup.id!==j.op.id)){sbSetupBegin(j.op);return}
+  sbRenderSetup();
+}
+/** 提交前从控件和状态算请求体:只有 mode 和 repo;旧配置在时只带 mode(外部模式的路径由后端从配置里取)。 */
+function sbSetupBodyOf(){
+  const st=sbSt||{},hasCfg=!!st.rootHasConfig,mode=sbSetupCurMode();
+  if(hasCfg){
+    if(mode==='cloned')return {body:{mode:'cloned'}};
+    if(mode==='external')return {body:{mode:'external'}};
+    return {err:'沙箱配置里的模式不认识,没法一键安装部署。'};
+  }
+  if(mode==='cloned')return {body:{mode:'cloned'}};
+  if(mode==='external'){
+    const repo=String(sbSetupRepo||'').trim();
+    if(!repo)return {err:SB_SETUP_NO_REPO};
+    if(repo.length>4096)return {err:'源码目录路径太长了(最多 4096 个字符)。'};
+    if(repo.indexOf(String.fromCharCode(10))>=0||repo.indexOf(String.fromCharCode(13))>=0||repo.indexOf(String.fromCharCode(0))>=0)return {err:'源码目录路径里不能有换行或空字符。'};
+    return {body:{mode:'external',repo:repo}};
+  }
+  return {err:'沙箱配置里的模式不认识,没法一键安装部署。'};
+}
+/** 点了「🚀 一键安装部署」或「🧩 一键补齐环境」或结果卡上的「重试」:页面先校验,确认框点确定才发 POST;请求进行中按钮灰着、重复点不重发。 */
+async function sbSetupStart(){
+  if(sbSetupBusy||sbSetupLive())return;
+  const lock=sbSetupLockWhy();
+  if(lock&&!sbSetupLive()){sbSetupErr=lock;sbRenderSetup();return}
+  const picked=sbSetupBodyOf();
+  if(picked.err){sbSetupErr=picked.err;sbRenderSetup();return}
+  const body=picked.body;
+  if(!confirm(SB_SETUP_ASK))return;
+  sbSetupBusy=true;sbSetupErr='';sbSetupSay='';
+  sbRenderSetup();sbRenderFormLock();
+  try{
+    const r=await fetch('/api/sandbox/setup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    let j=null;
+    try{j=await r.json()}catch(e){j=null}
+    if(!r.ok||!j||!j.ok){
+      const err=String((j&&j.error)||('HTTP '+r.status));
+      if(r.status===503&&j&&j.forge){sbSt.forge=j.forge;sbRenderGate()}
+      // 429(试运行/启停/别的页签的一键部署/更新正在跑):只重取一次 GET /api/sandbox/setup 刷新互斥状态,并照旧显示后端那句
+      if(r.status===429)await sbLoadSetup();
+      if(!sbSetupLive()){sbSetupBusy=false;sbSetupErr=err}
+      sbRenderSetup();sbRenderFormLock();return;
+    }
+    sbSetupBusy=false;
+    sbSetupBegin(j.op);
+  }catch(e){
+    sbSetupBusy=false;sbSetupErr='没法开始:'+sbErrText(e);sbRenderSetup();sbRenderFormLock();
+  }
+}
+/** 进行中结果卡上的「⏹ 按 PID 停止」:确认后 POST /api/sandbox/stop 带这次部署的编号,后端杀当前阶段的整棵进程树。 */
+async function sbSetupCancel(){
+  if(!sbSetupLive()||sbSetupKilling)return;
+  if(!confirm(SB_SETUP_ASK_KILL))return;
+  try{
+    const r=await fetch('/api/sandbox/stop',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({runId:sbSetup.id})});
+    const j=await r.json();
+    if(!j||j.ok===false)sbSetupSay='😢 没停掉:'+((j&&j.error)||'未知错误');
+    else if(j.stopped===false&&j.note&&!j.stopFailed)sbSetupSay=j.note;
+    else if(j.stopped===false)sbSetupSay='⏹ 已经发出停止,但还没等到进程退出:可以再点一次停止。';
+    else if(sbSetup&&!sbSetup.alive)sbSetupSay='';
+    else{sbSetupKilling=true;sbSetupSay='⏹ 已经停止,正在取最后的事件…'}
+  }catch(e){
+    sbSetupSay='😢 没停掉:'+sbErrText(e);
+  }
+  sbRenderSetup();
+}
+function sbSetupRootText(){const st=sbSt||{};return typeof st.root==='string'&&st.root?st.root:'(工坊没给)'}
+/** stderr 尾巴里最后一条非空行(最多留前 300 字):事件里没有说明时拿它当摘要,并注明不是事件。 */
+function sbSetupLastStderrLine(){
+  const lines=String(sbSetupStderr||'').split(String.fromCharCode(10));
+  for(let i=lines.length-1;i>=0;i--){const t=lines[i].trim();if(t)return t.length>300?t.slice(0,300)+'…':t}
+  return '';
+}
+function sbSetupIconClass(id){
+  if(id==='done')return 'sb-i-ok';
+  if(id==='failed'||id==='spawn_failed')return 'sb-i-err';
+  if(id==='timed_out'||id==='cancelled')return 'sb-i-warn';
+  return '';
+}
+function sbSetupStepClass(state){
+  if(state==='ok')return 'sb-i-ok';
+  if(state==='fail')return 'sb-i-err';
+  if(state==='running'||state==='cancelled')return 'sb-i-warn';
+  return '';
+}
+/** 原始行(只画这一份):pull-forge 的输出是纯文本,画成折叠块并写明「纯文本」,不套「不是 JSON」;其余行照原始事件流的画法。
+ *  export 行沿用 sbDrawLine 的占位提醒。一律 textContent / sbPre。 */
+function sbSetupDrawLines(box){
+  const lines=(sbSetupState&&Array.isArray(sbSetupState.lines))?sbSetupState.lines:[];
+  lines.forEach(function(rec){
+    if(rec.kind!=='event'&&rec.stage==='pull-forge'){
+      const det=sbPut(box,'details','sb-line rej');
+      sbPut(det,'summary',null,'#'+rec.n+' [pull-forge] 取 forge 输出(纯文本)');
+      sbPre(det,sbMod.clipRawLine(rec.raw));
+    }else sbDrawLine(rec,box);
+  });
+}
+/** 后端没接受请求时那句(原样,前面加 😢);轮询连着 10 次没取到时给一个「重试」接着轮询。 */
+function sbRenderSetupError(){
+  if(!sbSetupErr)return;
+  const box=sbPut(sbSetupEl,'div','sb-note');
+  sbPut(box,'div',null,'😢 '+sbSetupErr);
+  if(sbSetup&&sbSetup.alive&&sbSetupFails>=10){
+    const acts=sbPut(box,'div','sb-acts');
+    sbBtn(acts,'重试',function(){sbSetupFails=0;sbSetupErr='';sbSetupSchedule(0);sbRenderSetup()});
+  }
+}
+/** 一键安装部署的控制区(模式、外部路径、按钮):只在资格成立时画。样式全部复用表单那几条(.sb-form/.frow/.frow2/.sb-info),不新增 CSS。 */
+function sbSetupRenderControls(q){
+  const hasCfg=!!(sbSt&&sbSt.rootHasConfig),mode=sbSetupCurMode(),kind=q.kind;
+  const wrap=sbPut(sbSetupEl,'div','sb-form');
+  sbSetupCtlKind=kind;sbSetupCtlMode=null;sbSetupCtlRepo=null;sbSetupCtlBrowse=null;sbSetupCtlGo=null;sbSetupCtlMsg=null;sbSetupCtlExtRow=null;sbSetupCtlExtNote=null;
+  sbPut(wrap,'div','sb-h',kind==='complete'?'🧩 一键补齐环境':'🚀 一键安装部署');
+  sbPut(wrap,'div','sb-card-s',kind==='complete'
+    ?'沙箱的源码已经就位,只差装依赖的运行环境(沙箱文件夹里还没有 .venv)。点下面的按钮,工坊会按顺序自动做完还没完成的步骤(已经完成的会自动跳过);要联网,开始前会再问你一句。'
+    :'工坊会按顺序自动做五步:取 forge → 环境检查 → 取源码 → 同步源码 → 装依赖(已经就位的步骤会自动跳过)。要联网,期间不要关工坊;开始前会再问你一句。');
+  if(!hasCfg){
+    const row=sbPut(wrap,'div','frow');
+    const lab=sbPut(row,'label',null,'模式');lab.setAttribute('for','sbSetupMode');
+    const sel=sbPut(row,'select');sel.id='sbSetupMode';
+    sbOpt(sel,'cloned','克隆模式:下载一份 N.E.K.O 源码进沙箱文件夹(推荐)');
+    sbOpt(sel,'external','外部模式:直接用你自己的 N.E.K.O 源码文件夹');
+    sel.value=mode;
+    sel.onchange=function(){sbSetupMode=sel.value==='external'?'external':'cloned';sbSetupSyncControls()};
+    sbSetupCtlMode=sel;
+    const erow=sbPut(wrap,'div','frow');
+    const elab=sbPut(erow,'label',null,'源码文件夹');elab.setAttribute('for','sbSetupRepo');
+    const inp=sbPut(erow,'input');inp.id='sbSetupRepo';inp.type='text';inp.spellcheck=false;
+    inp.placeholder='粘贴 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt)';
+    inp.value=sbSetupRepo;
+    inp.oninput=function(){sbSetupRepo=inp.value;sbSetupSyncControls()};
+    const browse=sbBtn(erow,'浏览…',null,'sb-copy');
+    sbSetupCtlRepo=inp;sbSetupCtlBrowse=browse;sbSetupCtlExtRow=erow;
+    sbShow(erow,false);
+    // 浏览没成时的提示写在下面这一行(默认常驻一句怎么选;没成时换成 SB_SETUP_PICK_FAIL)
+    const pnote=sbPut(wrap,'div','sb-info',SB_SETUP_EXT_HINT);
+    sbSetupCtlExtNote=pnote;sbShow(pnote,false);
+    browse.onclick=function(){sbSetupBrowse(pnote)};
+  }else{
+    sbPut(wrap,'div','sb-info','模式:'+(mode==='external'?'外部模式(直接用你自己的 N.E.K.O 源码文件夹)':'克隆模式(源码在沙箱文件夹里)')+'(读自沙箱配置)');
+    if(mode==='external')sbPut(wrap,'div','sb-info','源码文件夹(读自沙箱配置):'+String(sbSt.repoDir||'（配置里没写）'));
+  }
+  if(mode==='external')sbPut(wrap,'div','sb-info','外部模式不会改你的源码文件,但装依赖会在那个目录里执行(可能运行源码里的构建脚本),也不会同步你的源码目录(要更新请自己 git pull)。');
+  const acts=sbPut(wrap,'div','frow2');
+  const go=sbBtn(acts,kind==='complete'?'🧩 一键补齐环境':'🚀 一键安装部署',function(){sbSetupStart()});
+  sbSetupCtlGo=go;
+  sbSetupCtlMsg=sbPut(acts,'span','sb-msg','');
+  sbSetupSyncControls();
+}
+/** 一键部署的进度/结果卡:结论由共享模块的 judgeSandboxSetup 下;步骤清单按固定顺序画成图标加文字(不只靠颜色)。 */
+function sbSetupRenderCard(){
+  if(!sbSetup||!sbMod)return;
+  const v=sbMod.judgeSandboxSetup(sbSetupState,sbSetup);
+  const tone=v.id==='running'?'sb-card-tint':v.id==='done'?'sb-card-ok':(v.id==='cancelled'||v.id==='timed_out')?'sb-card-warn':'sb-card-err';
+  const card=sbPut(sbSetupEl,'div','sb-card '+tone);
+  const t=sbPut(card,'div','sb-card-t');
+  sbPut(t,'span',sbSetupIconClass(v.id),v.icon+' ');
+  sbPut(t,'span',null,v.label);
+  const modeText=v.mode==='external'?'外部模式':v.mode==='cloned'?'克隆模式':String(v.mode||'(工坊没记到)');
+  sbPut(card,'div','sb-card-s','模式:'+modeText+'(工坊记的,不是事件) · 沙箱文件夹:'+sbSetupRootText());
+  const repo=typeof sbSetup.repoDir==='string'&&sbSetup.repoDir?sbSetup.repoDir:((sbSt&&sbSt.repoDir)||'');
+  if(repo)sbPut(card,'div','sb-card-s','源码目录:'+repo+'(工坊记的,不是事件)');
+  (Array.isArray(sbSetup.warnings)?sbSetup.warnings:[]).forEach(function(x){sbPut(card,'div','sb-card-s','⚠ '+String(x))});
+  if(v.id==='running'){
+    const line=sbPut(card,'div','sb-card-s');
+    const pid=typeof sbSetup.pid==='number'?String(sbSetup.pid):'(工坊还没记到)';
+    sbPut(line,'span',null,'当前阶段:'+(v.stageLabel||'准备中')+' · 进程号(PID) '+pid+'(工坊记的,不是事件) · ');
+    sbSetupTickEl=sbPut(line,'span',null,sbSetupElapsedText());
+    if(sbSetup.stopFailed)sbPut(card,'div','sb-card-s','😢 没停掉:'+String(sbSetup.stopFailed)+'。可以再点一次停止。');
+  }
+  if(v.plan.length){
+    sbPut(card,'div','sb-h','步骤(按顺序;跳过会写原因)');
+    const ps=sbPut(card,'div','sb-preps');
+    v.plan.forEach(function(s){
+      const meta=sbMod.SANDBOX_SETUP_STEP_STATES[s.state]||sbMod.SANDBOX_SETUP_STEP_STATES.pending;
+      const chip=sbPut(ps,'span','sb-prep');
+      sbPut(chip,'span',sbSetupStepClass(s.state),meta.icon);
+      sbPut(chip,'span',null,s.label+' · '+meta.label+(s.state==='skipped'&&s.skipReason?'('+s.skipReason+')':''));
+    });
+    const fin=v.plan.filter(function(s){return s.state==='ok'||s.state==='skipped'}).length;
+    const bar=sbPut(card,'div','sb-bar');
+    sbPut(bar,'i').style.width=Math.round(fin*100/v.plan.length)+'%';
+  }
+  if(v.id==='running'){
+    const acts=sbPut(card,'div','sb-acts');
+    const stop=sbBtn(acts,sbSetupKilling?'⏹ 正在停止…':'⏹ 按 PID 停止',sbSetupCancel);stop.disabled=sbSetupKilling;
+  }else if(v.id==='done'){
+    sbPut(card,'div','sb-card-s','沙箱已经准备好:现在可以回到上面选插件试运行'+(v.mode==='external'?'(外部模式要先按上面「手动放入插件」的命令把插件放进去)':'')+'。');
+  }else{
+    if(v.failedStepLabel)sbPut(card,'div','sb-card-s','停在哪一步:'+v.failedStepLabel+'(工坊记的,不是事件)');
+    if(v.aborted)sbPut(card,'div','sb-card-s','后端记下的原因:'+v.aborted);
+    if(v.spawn)sbPut(card,'div','sb-card-s','安装脚本没起来(系统报错 '+v.spawn+')');
+    if(v.id!=='cancelled'){
+      if(v.detail!==null&&v.detail!==undefined&&v.detail!=='')sbPut(card,'div','sb-card-s','说明(事件原文):'+sbMod.clipText(v.detail));
+      else{const last=sbSetupLastStderrLine();sbPut(card,'div','sb-card-s',last?('stderr 最后一行(不是事件):'+last):'事件里没有说明,stderr 也是空的。')}
+    }
+    if(v.procExitCode!==null||v.exitCode!==null)sbPut(card,'div','sb-card-s','进程退出码:'+(v.procExitCode===null?'(工坊没记到)':String(v.procExitCode))+' · 事件里的退出码:'+(v.exitCode===null?'(事件里没有这一项)':String(v.exitCode))+' · 事件状态:'+(v.status===null?'(事件里没有这一项)':String(v.status))+'。');
+    const why=sbSetupLockWhy();
+    const acts=sbPut(card,'div','sb-acts');
+    const rb=sbBtn(acts,'重试',function(){sbSetupStart()});
+    rb.disabled=!!why;rb.title=why;
+    if(why)sbPut(acts,'span','sb-msg',why);
+  }
+  if(sbSetup.overflow)sbPut(card,'div','sb-card-s','⚠ 行太多,后面的没有存下来(丢了 '+String(sbSetup.droppedLines||0)+' 行)。');
+  if(sbSetupSay)sbPut(card,'div','sb-card-s',sbSetupSay);
+  if(sbSetupState&&Array.isArray(sbSetupState.lines)&&(sbSetupState.lines.length||sbSetupStderr!=='')){
+    const raw=sbPut(card,'details','sb-line');
+    sbPut(raw,'summary',null,'这次安装部署的输出(原文,一行一条) · 共 '+sbSetupState.lines.length+' 行');
+    sbSetupDrawLines(raw);
+    const err=sbPut(card,'details','sb-line');
+    sbPut(err,'summary',null,'这次安装部署的 stderr(不参与判断)');
+    sbPre(err,sbSetupStderr===''?'(没有输出)':sbSetupStderr);
+  }
+}
+/** 重画一键安装部署这一块(整块重建,节点不保留):控制区按资格、警告按资格、结果卡只要手里有记录就画(环境就绪后照样留着)。 */
+function sbRenderSetup(){
+  if(!sbSetupEl)return;
+  sbEmpty(sbSetupEl);sbSetupTickEl=null;
+  sbSetupCtlKind='';sbSetupCtlMode=null;sbSetupCtlRepo=null;sbSetupCtlBrowse=null;sbSetupCtlGo=null;sbSetupCtlMsg=null;sbSetupCtlExtRow=null;sbSetupCtlExtNote=null;
+  if(!sbSetupAvail||!sbSt||!sbMod){sbShow(sbSetupEl,false);return}
+  const q=sbSetupQual();
+  sbRenderSetupError();
+  if(q.kind==='warn'){const box=sbPut(sbSetupEl,'div','sb-note');sbPut(box,'div',null,q.text)}
+  if(q.kind==='install'||q.kind==='complete')sbSetupRenderControls(q);
+  if(sbSetup)sbSetupRenderCard();
+  sbShow(sbSetupEl,!!(sbSetupErr||q.kind==='warn'||q.kind==='install'||q.kind==='complete'||sbSetup));
+}
 // ---- 事件绑定(试运行沙箱收尾) ----
-// 服务状态(查看)那一段到「二期·服务状态的启停」那一行为止,启停那一段到上面这一行为止(用例 12 拿这两个位置当边界:前一段里不许有定时器)。
+// 服务状态(查看)那一段到「二期·服务状态的启停」那一行为止,启停那一段到「二期·一键安装部署」那一行为止,
+// 一键部署那一段到上面这一行为止(用例 12 拿这些位置当边界:前两段里不许有定时器,后两段各自只管自己那一次的轮询)。
 // 下面是事件绑定和「已进行 X 分 Y 秒」的走秒
 sbPlugin.onchange=sbOnPlugin;sbEntry.onchange=sbOnEntry;sbArgs.oninput=sbValidate;sbTimeout.oninput=sbValidate;
 // 手填入口:校验照旧;另外停笔之后对一下参数预设(换了入口,预设就是另一对的了)
@@ -4843,8 +5379,8 @@ function sbPresetPicked(){
 sbPreset.onchange=sbPresetPicked;sbPresetApplyBtn.onclick=sbPresetApply;sbPresetDelBtn.onclick=sbPresetDel;sbPresetSaveBtn.onclick=sbPresetSave;
 sbRunBtn.onclick=function(){sbStart()};sbRefresh.onclick=function(){sbOpen()};
 sbErrTitle.textContent='stderr(给排查用的人读的日志,不参与判断) · 没有输出';
-// 运行中的「已进行 X 分 Y 秒」走页面时钟,一秒走一次;平时 sbTickEl 是空的,什么都不做
-setInterval(function(){if(sbTickEl&&sbRun)sbTickEl.textContent=sbElapsedText()},1000);
+// 运行中的「已进行 X 分 Y 秒」走页面时钟,一秒走一次;平时 sbTickEl、sbSetupTickEl 是空的,什么都不做
+setInterval(function(){if(sbTickEl&&sbRun)sbTickEl.textContent=sbElapsedText();if(sbSetupTickEl&&sbSetup&&sbSetup.alive)sbSetupTickEl.textContent=sbSetupElapsedText()},1000);
 // ---------- 试运行沙箱 结束 ----------
 </script>
 </body></html>`

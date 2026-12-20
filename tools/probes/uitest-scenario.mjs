@@ -1,14 +1,19 @@
 /**
  * wb-uitest-scenario - 端到端验证「任务进行中切换会话」不串台
- * 用法: bun test/uitest-scenario.mjs <页面URL>
+ * 用法: bun tools/probes/uitest-scenario.mjs [--url http://127.0.0.1:5199] [页面URL]
+ * 目标:默认是 tools/probes/paths.cjs 的隔离测试实例(WB_TEST_URL 或 http://127.0.0.1:5199);
+ *       真实工坊端口 5099 会被 P.guardTarget() 直接拒绝(退出码 2),不会打开真实实例。
+ * 写副作用:会往目标(隔离)实例的会话里发真实任务(POST /api/task,调模型并写会话历史);只能对隔离实例跑。
  * 场景: 会话A发任务(立即返回不等待) → 切到会话B → 等任务完成 →
  *       断言: B 的聊天区没被串台渲染、侧边栏高亮仍在 B;切回 A 能看到任务结果
  */
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
+import { createRequire } from "node:module"
 import { setTimeout as sleep } from "node:timers/promises"
 
-const URL_TARGET = process.argv[2] || "http://127.0.0.1:5099"
+const P = createRequire(import.meta.url)("./paths.cjs")
+const URL_TARGET = P.guardTarget()
 const CDP_PORT = 9334
 
 const browsers = [

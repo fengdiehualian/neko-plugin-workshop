@@ -2403,13 +2403,20 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
       const aliasDir = join(linkParent, "demo_alias")
       symlinkSync(sbPluginDir, aliasDir, process.platform === "win32" ? "junction" : "dir")
       expect(pathsOverlap(aliasDir, sbPluginDir)).toBe(true)
+      // addLinkedProject 按真实目录去重:别名返回已有关联项,不会再生成第二条
       const aliasLinked = addLinkedProject(projectsFile, aliasDir, { workspace: shop.wsRoot, studioRoot: shop.workshopRoot })
-      if (aliasLinked.ok && aliasLinked.item.slug !== linked.item.slug) {
-        const rAlias = start(shop, createSandboxState(), { pluginRef: `ext:${aliasLinked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
-        expect(rAlias.ok).toBe(false)
-        expect(rAlias.status).toBe(400)
-        expect(rAlias.error).toContain("相同或重叠")
-      }
+      expect(aliasLinked.ok).toBe(true)
+      expect(aliasLinked.alreadyLinked).toBe(true)
+      expect(aliasLinked.item.slug).toBe(linked.item.slug)
+      // 手写一条别名条目(模拟旧清单/手工编辑留下的记录),start 必须同样按真实路径判为重叠并拒绝
+      const rawDoc = JSON.parse(readFileSync(projectsFile, "utf8"))
+      rawDoc.items.push({ slug: "demo_alias", dir: aliasDir, addedAt: new Date().toISOString() })
+      writeFileSync(projectsFile, JSON.stringify(rawDoc, null, 2) + "\n", "utf8")
+      const rAlias = start(shop, createSandboxState(), { pluginRef: "ext:demo_alias", stages: FULL_STAGES }, { projectsFile })
+      expect(rAlias.ok).toBe(false)
+      expect(rAlias.status).toBe(400)
+      expect(rAlias.error).toContain("相同或重叠")
+      expect(existsSync(join(sbPluginDir, "plugin.toml"))).toBe(true)
     } finally {
       try { rmSync(linkParent, { recursive: true, force: true }) } catch {}
     }

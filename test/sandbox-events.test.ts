@@ -12,6 +12,9 @@ import {
   SANDBOX_PREP_LABELS,
   SANDBOX_SERVICE_ACTIONS,
   SANDBOX_SERVICE_LABELS,
+  SANDBOX_SETUP_LABELS,
+  SANDBOX_SETUP_STEP_STATES,
+  SANDBOX_SETUP_STEPS,
   SANDBOX_STEP_STATES,
   SANDBOX_VERDICTS,
   applySandboxLine,
@@ -26,6 +29,7 @@ import {
   extractSandboxRunSummary,
   judgeSandboxRun,
   judgeSandboxServiceOp,
+  judgeSandboxSetup,
   maskSandboxArgValues,
   maskSandboxReasonLabel,
   maskSandboxUserPaths,
@@ -4501,12 +4505,34 @@ describe("共享模块是纯逻辑:能在浏览器里原样加载", () => {
   })
 
   test("导出齐全", () => {
-    for (const name of ["createSandboxLineSplitter", "parseSandboxLine", "createSandboxState", "applySandboxLine", "judgeSandboxRun", "judgeSandboxServiceOp", "clipText", "clipRawLine",
+    for (const name of ["createSandboxLineSplitter", "parseSandboxLine", "createSandboxState", "applySandboxLine", "judgeSandboxRun", "judgeSandboxServiceOp", "judgeSandboxSetup", "clipText", "clipRawLine",
       "extractSandboxRunSummary", "pushSandboxHistory", "compareSandboxRuns", "summaryNoFinal",
       "buildSandboxReproPack", "buildSandboxFixTask", "describeSandboxArgEcho", "sandboxFixDetail", "sandboxQuoteCmdArg", "maskSandboxArgValues", "maskSandboxUserPaths",
       "maskSandboxReasonLabel", "sandboxReasonLine", "sandboxArgsHaveValues"]) {
       expect(typeof (sandboxEvents as Any)[name], name).toBe("function")
     }
+    // 一键安装部署(二期)的三个常量单独断言:五步的先后与名字、界面标签、每一步的状态图标与文字
+    expect(sandboxEvents.SANDBOX_SETUP_STEPS).toBe(SANDBOX_SETUP_STEPS)
+    expect(sandboxEvents.SANDBOX_SETUP_LABELS).toBe(SANDBOX_SETUP_LABELS)
+    expect(sandboxEvents.SANDBOX_SETUP_STEP_STATES).toBe(SANDBOX_SETUP_STEP_STATES)
+    expect(SANDBOX_SETUP_STEPS).toEqual([
+      { key: "pull-forge", name: "取 forge" },
+      { key: "doctor", name: "环境检查" },
+      { key: "prepare", name: "取源码" },
+      { key: "sync", name: "同步源码" },
+      { key: "install", name: "装依赖" },
+    ])
+    expect(Object.keys(SANDBOX_SETUP_LABELS)).toEqual(["pull-forge", "doctor", "prepare", "sync", "install"])
+    for (const s of SANDBOX_SETUP_STEPS) expect(SANDBOX_SETUP_LABELS[s.key as keyof typeof SANDBOX_SETUP_LABELS]).toBe(s.name)
+    expect(Object.keys(SANDBOX_SETUP_STEP_STATES)).toEqual(["pending", "running", "ok", "fail", "skipped", "cancelled", "not_run"])
+    const setupStates = Object.values(SANDBOX_SETUP_STEP_STATES)
+    for (const s of setupStates) {
+      expect(Object.keys(s)).toEqual(["icon", "label"])
+      expect([...s.icon].length, `${s.label} 的图标`).toBe(1)
+      expect(s.label.length).toBeGreaterThan(0)
+    }
+    expect(setupStates.map((s) => s.icon)).toHaveLength(new Set(setupStates.map((s) => s.icon)).size)
+    expect(setupStates.map((s) => s.label)).toHaveLength(new Set(setupStates.map((s) => s.label)).size)
     // 二期(方案 9.4)的两个常量:三个动作的阶段表、阶段在界面上的名字(试运行链里的两个加单独启动的那一个)
     expect(sandboxEvents.SANDBOX_SERVICE_ACTIONS).toBe(SANDBOX_SERVICE_ACTIONS)
     expect(Object.keys(SANDBOX_SERVICE_ACTIONS)).toEqual(["start", "stop", "restart"])
@@ -4557,5 +4583,121 @@ describe("共享模块是纯逻辑:能在浏览器里原样加载", () => {
     const verdictTones = new Set([...Object.values(SANDBOX_VERDICTS), ...Object.values((sandboxEvents as Any).SANDBOX_EXIT_INFO)].map((v: Any) => v.tone))
     for (const t of svc.map((s: Any) => s.tone).filter(Boolean)) expect(verdictTones.has(t), `服务状态的配色 ${t} 要是结果卡那边也有的值`).toBe(true)
     expect(svc.map((s: Any) => s.tone).filter(Boolean).sort()).toEqual(["err", "ok", "warn", "warn"])
+  })
+})
+
+describe("一键安装部署的结论(judgeSandboxSetup)", () => {
+  type Rec = Record<string, any>
+  const NAMES = ["pull-forge", "doctor", "prepare", "sync", "install"]
+  /** 造一份计划快照:states 没写的步骤是 pending */
+  const planOf = (states: Rec = {}, extra: Rec = {}) =>
+    NAMES.map((name) => ({
+      name, label: (SANDBOX_SETUP_LABELS as Rec)[name],
+      state: states[name] || "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null, ...extra,
+    }))
+  const evLine = (step: string, status: string, extra: Rec = {}) => ({
+    schema: "neko-sandbox/run-event@1", ts: "2026-12-21T00:00:00Z", step, status, ...extra,
+  })
+  /** 按页面那样喂事件行(对象自动串成 JSON),带上阶段名 = step */
+  const feed = (lines: Rec[]) => {
+    const st = createSandboxState()
+    lines.forEach((l, i) => applySandboxLine(st, JSON.stringify(l), l.step, i))
+    return st
+  }
+  const empty = createSandboxState()
+
+  test("优先级:alive → spawnError → timedOut → stopped/cancelled → 失败/复核失败 → 全部 ok/skipped 才算 done → 其余兜底 failed", () => {
+    // alive 最优先:同时带着失败计划、spawnError、timedOut 也还是进行中
+    expect(judgeSandboxSetup(empty, { alive: true, spawnError: "X", timedOut: true, stopped: true, stageAborted: "x", plan: planOf({ doctor: "fail" }) }).id).toBe("running")
+    // 首帧只给 GET /api/sandbox/setup 的精简 op(没有 exitCode/stopped/timedOut/spawnError/stageAborted)也只判 alive
+    expect(judgeSandboxSetup(empty, { alive: true, mode: "cloned", plan: planOf({ doctor: "running" }) }).id).toBe("running")
+    expect(judgeSandboxSetup(empty, { spawnError: "ENOENT", timedOut: true, stopped: true, plan: planOf({ doctor: "fail" }) }).id).toBe("spawn_failed")
+    // 超时与取消压在通用失败之前:就算同时带着 stageAborted、计划里也有 fail 步
+    expect(judgeSandboxSetup(empty, { timedOut: true, stopped: true, stageAborted: "环境检查等太久", plan: planOf({ doctor: "fail" }) }).id).toBe("timed_out")
+    expect(judgeSandboxSetup(empty, { stopped: true, stageAborted: "x", plan: planOf({ doctor: "fail" }) }).id).toBe("cancelled")
+    expect(judgeSandboxSetup(empty, { plan: planOf({ doctor: "cancelled" }) }).id).toBe("cancelled")
+    // 失败步 / stageAborted(取完 forge / 取完源码后的复核失败)—— 即使事件是 ok、退出码是 0
+    const okEvent = feed([evLine("doctor", "ok", { exit_code: 0 })])
+    const reviewFail = judgeSandboxSetup(okEvent, { stageAborted: "复核没过", plan: planOf({ "pull-forge": "fail", doctor: "not_run", prepare: "not_run", sync: "not_run", install: "not_run" }) })
+    expect(reviewFail.id).toBe("failed")
+    expect(reviewFail.aborted).toBe("复核没过")
+    expect(judgeSandboxSetup(empty, { stageAborted: "复核没过", plan: planOf({ "pull-forge": "ok", doctor: "ok", prepare: "ok", sync: "skipped", install: "ok" }) }).id).toBe("failed")
+    expect(judgeSandboxSetup(okEvent, { plan: planOf({ "pull-forge": "skipped", doctor: "fail", prepare: "not_run", sync: "not_run", install: "not_run" }) }).id).toBe("failed")
+    // 全 ok / skipped 才是 done(全是 skipped 也算;空计划不算)
+    expect(judgeSandboxSetup(okEvent, { plan: planOf({ "pull-forge": "skipped", doctor: "ok", prepare: "ok", sync: "ok", install: "ok" }) }).id).toBe("done")
+    expect(judgeSandboxSetup(empty, { plan: planOf({ "pull-forge": "skipped", doctor: "skipped", prepare: "skipped", sync: "skipped", install: "skipped" }) }).id).toBe("done")
+    // 其余兜底 failed:计划还没跑完、有空计划、全是 pending
+    expect(judgeSandboxSetup(empty, { plan: [] }).id).toBe("failed")
+    expect(judgeSandboxSetup(empty, { plan: planOf({ "pull-forge": "skipped", doctor: "ok" }) }).id).toBe("failed")
+    expect(judgeSandboxSetup(empty, { plan: planOf({ doctor: "not_run" }) }).id).toBe("failed")
+  })
+
+  test("失败的那一步:name/label、事件 status/exit_code/detail 取那一步最后一条匹配事件;pull-forge 没有事件时 detail 是 null", () => {
+    const st = feed([
+      evLine("doctor", "ok", { exit_code: 0 }),
+      evLine("doctor", "fail", { exit_code: 2, detail: "Python 版本不足" }),
+      evLine("install", "ok", { exit_code: 0, detail: "不该取到这一条" }),
+    ])
+    const proc = { mode: "cloned", stage: "doctor", exitCode: 2, plan: planOf({ "pull-forge": "skipped", doctor: "fail", prepare: "not_run", sync: "not_run", install: "not_run" }) }
+    const v = judgeSandboxSetup(st, proc)
+    expect(v).toMatchObject({
+      id: "failed", label: "没成功", icon: "😢", mode: "cloned", stage: "doctor", stageLabel: "环境检查",
+      failedStep: "doctor", failedStepLabel: "环境检查", status: "fail", exitCode: 2, detail: "Python 版本不足",
+      procExitCode: 2, aborted: "", spawn: "",
+    })
+    expect(v.plan).toHaveLength(5)
+    expect(v.plan[1]).toEqual({ name: "doctor", label: "环境检查", state: "fail", skipReason: "", startedAt: null, endedAt: null, exitCode: null, detail: null })
+    // pull-forge 退 0 但复核失败:没有事件行 → detail/status/exitCode 都是 null,step 的 exitCode 照样读得到
+    const p2 = planOf({ "pull-forge": "fail", doctor: "not_run", prepare: "not_run", sync: "not_run", install: "not_run" })
+    const v2 = judgeSandboxSetup(empty, { stage: "pull-forge", stageAborted: "😢 取完 forge 后复核没过。", plan: p2 })
+    expect(v2).toMatchObject({ id: "failed", failedStep: "pull-forge", failedStepLabel: "取 forge", detail: null, status: null, exitCode: null, aborted: "😢 取完 forge 后复核没过。" })
+    // 成功:取最后一步 install 的事件 detail;没有 detail 时是 null
+    const st3 = feed([evLine("doctor", "ok", { exit_code: 0 }), evLine("prepare", "ok", { exit_code: 0 }), evLine("install", "ok", { exit_code: 0, detail: "依赖安装完成" })])
+    const done = judgeSandboxSetup(st3, { stage: "install", exitCode: 0, mode: "external", plan: planOf({ "pull-forge": "skipped", doctor: "ok", prepare: "ok", sync: "skipped", install: "ok" }) })
+    expect(done).toMatchObject({ id: "done", label: "部署完成", icon: "✅", failedStep: "", failedStepLabel: "", stage: "install", stageLabel: "装依赖", status: "ok", exitCode: 0, detail: "依赖安装完成", procExitCode: 0, mode: "external" })
+    expect(judgeSandboxSetup(feed([evLine("install", "ok", { exit_code: 0 })]), { plan: planOf({ install: "ok" }) }).detail).toBe(null)
+    // 事件行里 exit_code 不是整数 / detail 不是非空字符串:记 null
+    const st4 = feed([evLine("install", "ok", { exit_code: "0", detail: "" })])
+    const odd = judgeSandboxSetup(st4, { stage: "install", plan: planOf({ install: "ok" }) })
+    expect(odd.exitCode).toBe(null)
+    expect(odd.detail).toBe(null)
+  })
+
+  test("六种结论的 id、文字、图标互不相同;异常输入不抛", () => {
+    const ids = {
+      running: { alive: true, plan: planOf({ doctor: "running" }) },
+      spawn_failed: { spawnError: "ENOENT", plan: planOf({}) },
+      timed_out: { timedOut: true, plan: planOf({ doctor: "fail" }) },
+      cancelled: { stopped: true, plan: planOf({ doctor: "cancelled" }) },
+      done: { plan: planOf({ "pull-forge": "skipped", doctor: "ok", prepare: "ok", sync: "skipped", install: "ok" }) },
+      failed: { plan: planOf({ doctor: "fail" }) },
+    }
+    const verdicts = Object.entries(ids).map(([want, proc]) => {
+      const v = judgeSandboxSetup(empty, proc)
+      expect(v.id, want).toBe(want)
+      return v
+    })
+    expect(verdicts.map((v) => v.label)).toHaveLength(new Set(verdicts.map((v) => v.label)).size)
+    expect(verdicts.map((v) => v.icon)).toHaveLength(new Set(verdicts.map((v) => v.icon)).size)
+    expect(verdicts.find((v) => v.id === "done")!.label).toBe("部署完成")
+    for (const v of verdicts) expect([...v.icon].length).toBe(1)
+    // 异常输入:null / 非对象 / 缺 plan / plan 不是数组 / 计划项不是对象 / 不认识的 state
+    for (const [state, proc] of [[undefined, null], [null, undefined], [null, "x"], [null, 42], [null, { plan: "nope" }], [null, { plan: [null, 3, "s", { name: "doctor", state: "weird" }] }]] as Any[]) {
+      const v = judgeSandboxSetup(state, proc)
+      expect(typeof v.id).toBe("string")
+      expect(typeof v.label).toBe("string")
+      expect(typeof v.icon).toBe("string")
+      expect(Array.isArray(v.plan)).toBe(true)
+      expect(v.mode).toBe(null)
+      expect(v.stage).toBe("")
+      expect(v.stageLabel).toBe("")
+      expect(v.failedStep).toBe("")
+      expect(v.aborted).toBe("")
+      expect(v.spawn).toBe("")
+    }
+    const weird = judgeSandboxSetup(null, { plan: [null, 3, "s", { name: "doctor", state: "weird" }] })
+    expect(weird.plan).toEqual([{ name: "doctor", label: "环境检查", state: "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null, detail: null }])
+    // spawn 字段是后端记的 spawnError 原文;没有是空串
+    expect(judgeSandboxSetup(null, { spawnError: "ENAMETOOLONG", stage: "doctor", plan: planOf({ doctor: "fail" }) })).toMatchObject({ id: "spawn_failed", spawn: "ENAMETOOLONG", failedStep: "doctor" })
   })
 })

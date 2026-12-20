@@ -44,12 +44,66 @@ export async function loadPacks(): Promise<Pack[]> {
   return packs
 }
 
-export async function renderProject(packId: string, template: string, vars: Record<string, string>) {
-  const files = await renderTemplate(packId, template, vars)
+function assertSafePathSegment(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} 不合法:必须是字符串(收到 ${JSON.stringify(value)})`)
+  }
+  if (!value || value === "." || value === ".." || value.includes("..") || /[\\/\0]/.test(value)) {
+    throw new Error(`${label} 不合法:${JSON.stringify(value)}(不能为空,不能包含路径分隔符或 "..")`)
+  }
+  return value
+}
+
+/** 校验 packId / template 是否在 packs/ 的合法清单里。
+ *  packId 与 template 会直接拼进 templates/<template>、<pack>/skill 的读取路径,
+ *  不校验时传 "../…" 能读到并复制 packs 目录之外的文件到输出目录;
+ *  所以按 loadPacks() 读到的真实目录与模板清单做白名单,并先拒绝路径分隔符与 ".."。 */
+export async function assertValidPackTemplate(packId: string, template: string): Promise<Pack> {
+  const pid = assertSafePathSegment(packId, "packId")
+  const tpl = assertSafePathSegment(template, "template")
+  const packs = await loadPacks()
+  const pack = packs.find((p) => p.meta.id === pid)
+  if (!pack) {
+    throw new Error(
+      `packId 不合法:${JSON.stringify(packId)}(可用 pack: ${packs.map((p) => p.meta.id).join(", ") || "无"})`,
+    )
+  }
+  if (!pack.templates.includes(tpl)) {
+    throw new Error(
+      `template 不合法:${JSON.stringify(template)}(pack ${pid} 可用模板: ${pack.templates.join(", ") || "无"})`,
+    )
+  }
+  return pack
+}
+
+async function renderTemplateFromPack(pack: Pack, template: string, vars: Record<string, string>) {
+  const { readdir, readFile } = await import("node:fs/promises")
+  const dir = join(pack.dir, "templates", template)
+  const out: Record<string, string> = {}
+  const walk = async (rel: string) => {
+    for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
+      const r = rel ? `${rel}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        await walk(r)
+        continue
+      }
+      let text = await readFile(join(dir, r), "utf8")
+      for (const [k, v] of Object.entries(vars)) {
+        text = text.split(`{{${k}}}`).join(v)
+      }
+      out[r.replace(/\.tpl$/, "")] = text
+    }
+  }
+  await walk("")
+  return out
+}
+
+async function renderProjectFromPack(pack: Pack, template: string, vars: Record<string, string>) {
+  const files = await renderTemplateFromPack(pack, template, vars)
   // 防遗忘层:每个生成的项目自带 Agent 规则与规范手册(opencode 原生识别);
   // references/ 递归复制进项目,Agent 离线可读(不依赖文档站/网络)
   const { readdir, readFile } = await import("node:fs/promises")
-  const skillDir = join(PACKS_DIR, packId, "skill")
+  const skillDir = join(pack.dir, "skill")
   try {
     for (const skill of await readdir(skillDir, { withFileTypes: true })) {
       if (!skill.isDirectory()) continue
@@ -76,26 +130,14 @@ export async function renderProject(packId: string, template: string, vars: Reco
   return files
 }
 
+export async function renderProject(packId: string, template: string, vars: Record<string, string>) {
+  const pack = await assertValidPackTemplate(packId, template)
+  return renderProjectFromPack(pack, template, vars)
+}
+
 export async function renderTemplate(packId: string, template: string, vars: Record<string, string>) {
-  const { readdir, readFile } = await import("node:fs/promises")
-  const dir = join(PACKS_DIR, packId, "templates", template)
-  const out: Record<string, string> = {}
-  const walk = async (rel: string) => {
-    for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
-      const r = rel ? `${rel}/${entry.name}` : entry.name
-      if (entry.isDirectory()) {
-        await walk(r)
-        continue
-      }
-      let text = await readFile(join(dir, r), "utf8")
-      for (const [k, v] of Object.entries(vars)) {
-        text = text.split(`{{${k}}}`).join(v)
-      }
-      out[r.replace(/\.tpl$/, "")] = text
-    }
-  }
-  await walk("")
-  return out
+  const pack = await assertValidPackTemplate(packId, template)
+  return renderTemplateFromPack(pack, template, vars)
 }
 
 /* ------------------------------------------------------------------ *
@@ -370,12 +412,14 @@ export async function scaffoldAndVerify(
       `PLUGIN_ID 不合法:${JSON.stringify(pluginId)}(要求 ^[a-z][a-z0-9_]*$:小写字母开头,仅小写字母/数字/下划线,不能为空)`,
     )
   }
+  // packId / template 同样直接拼进模板与技能的读取路径:按合法清单白名单校验,拒绝 "../" 越界读取
+  const pack = await assertValidPackTemplate(packId, template)
   // 作者身份(Issue #3):PLUGIN_AUTHOR 变量 > 本机 git 身份 > 工坊占位名。
   // 模板 {{PLUGIN_AUTHOR}} 与奠基提交身份都用它,绝不冒挂官方域名
   const gitName = (await runSync("git", ["config", "user.name"], process.cwd())).raw.trim()
   const authorName = String(vars.PLUGIN_AUTHOR ?? "").trim() || gitName || "N.E.K.O. Workshop"
   const renderVars = { ...vars, PLUGIN_AUTHOR: authorName }
-  const files = await renderProject(packId, template, renderVars)
+  const files = await renderProjectFromPack(pack, template, renderVars)
   const targetDir = resolve(opts.targetDir) // 相对路径按进程 cwd 解析一次(Issue #3),与 check/build 的 cwd 无关
   const rootDir = join(targetDir, pluginId)
   // 开发技能(.opencode/**)不写进插件目录:否则被 N.E.K.O build 原样打进 .neko-plugin

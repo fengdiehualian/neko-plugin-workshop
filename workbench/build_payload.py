@@ -78,6 +78,9 @@ REQUIRED = [
     # 「试运行沙箱」面板的两块:事件解析与判定(也原样下发给页面)、核对 forge 与起进程
     ("src/studio/sandbox-events.mjs", 98_000),
     ("src/studio/sandbox-runner.mjs", 77_000),
+    # 一键安装部署(二期):纯逻辑的入参校验/步骤计划/公开快照;缺了它 runner 的 import 失败,试运行面板与 /api/sandbox/setup 全挂
+    # 实际体积约 21 KB,下限留两成余量
+    ("src/studio/sandbox-setup.mjs", 16_000),
     # 二期·参数预设(方案 9.3):按「插件 + 入口」读写几套参数;缺了它,主页里点「保存为预设」就是 500
     ("src/studio/sandbox-presets.mjs", 18_000),
     # 二期·服务状态(方案 9.4):读沙箱根里的 sandbox.json、按端口探宿主;缺了它,面板下方「服务状态」那一条路由就是 500

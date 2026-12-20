@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
+import { parseCheckIssues as agentParseCheckIssues } from "../src/index"
 import {
   PROJECTS_FILE_MAX_BYTES,
   PROJECT_LINK_ID_RE,
@@ -9,9 +10,13 @@ import {
   addLinkedProject,
   inspectLinkedProjects,
   loadLinkedProjects,
+  parseCheckIssues,
+  pickDirectoryNative,
   removeLinkedProject,
   resolveLinkedProject,
   resolvePresetPluginRef,
+  runPicker,
+  runPluginCheck,
 } from "../src/studio/projects.mjs"
 
 const tmps: string[] = []
@@ -251,5 +256,444 @@ describe("src/studio/projects.mjs", () => {
     expect(ins.items[0].missing).toBe(false)
     expect(ins.items[0].validId).toBe(false)
     expect(ins.items[0].warnings.some((w) => w.includes("[plugin].id"))).toBe(true)
+  })
+
+  // ---------------------------------------------------------------- K11:slug 与 linkId 字符空间隔离
+
+  test("resolvePresetPluginRef:slug 命中优先映射为 ext:<linkId>;只有当前登记过的 linkId 可直通;未登记 ext:lnk_* 一律 404", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    mkdirSync(join(root, "runtime"), { recursive: true })
+    const dir = makePlugin(root, "demo", `[plugin]\nid = "demo"\nname = "演示"\nversion = "0.1.0"\n`)
+    // 旧版本/手写清单:slug 本身就是 lnk_ 形态(与 linkId 撞同一个字符空间)
+    expect(PROJECT_SLUG_RE.test("lnk_12345678")).toBe(true)
+    expect(PROJECT_LINK_ID_RE.test("lnk_12345678")).toBe(true)
+    const legacyLinkId = "lnk_AAAAAAAA"
+    const otherLinkId = "lnk_BBBBBBBB"
+    writeFileSync(file, JSON.stringify({
+      version: 1,
+      items: [
+        { slug: "lnk_12345678", linkId: legacyLinkId, dir, addedAt: "2026-01-01T00:00:00.000Z" },
+        { slug: "demo_same", linkId: otherLinkId, dir, addedAt: "2026-01-01T00:00:00.000Z" },
+      ],
+    }, null, 2) + "\n", "utf8")
+
+    // lnk_ 形态的 slug 必须按当前条目的 slug 精确查表映射到 ext:<linkId>,不能当 linkId 原样透传
+    expect(resolvePresetPluginRef(file, "ext:lnk_12345678")).toEqual({ ok: true, pluginRef: `ext:${legacyLinkId}` })
+    expect(resolvePresetPluginRef(file, "ext:demo_same")).toEqual({ ok: true, pluginRef: `ext:${otherLinkId}` })
+    // 当前条目登记过的 linkId 可以直通(历史预设按 linkId 直查)
+    expect(resolvePresetPluginRef(file, `ext:${legacyLinkId}`)).toEqual({ ok: true, pluginRef: `ext:${legacyLinkId}` })
+    expect(resolvePresetPluginRef(file, `ext:${otherLinkId}`)).toEqual({ ok: true, pluginRef: `ext:${otherLinkId}` })
+    // 未登记的 ext:lnk_* 不再凭形态放行
+    const unregistered = resolvePresetPluginRef(file, "ext:lnk_zzzzzzzz")
+    expect(unregistered.ok).toBe(false)
+    expect(unregistered.status).toBe(404)
+    expect(resolvePresetPluginRef(file, "ext:no_such_slug")).toMatchObject({ ok: false, status: 404 })
+    // 形态不合法 400;非 ext: 原样返回
+    expect(resolvePresetPluginRef(file, "ext:")).toMatchObject({ ok: false, status: 400 })
+    expect(resolvePresetPluginRef(file, "ext:bad key!")).toMatchObject({ ok: false, status: 400 })
+    expect(resolvePresetPluginRef(file, "ws:demo")).toEqual({ ok: true, pluginRef: "ws:demo" })
+
+    // 旧条目解绑后,原来的 linkId 也不能再直通(查询预设不会漏出旧项目残留)
+    expect(removeLinkedProject(file, "lnk_12345678").ok).toBe(true)
+    expect(resolvePresetPluginRef(file, `ext:${legacyLinkId}`)).toMatchObject({ ok: false, status: 404 })
+    expect(resolvePresetPluginRef(file, "ext:lnk_12345678")).toMatchObject({ ok: false, status: 404 })
+  })
+
+  test("lnk_ 形态的目录名生成的 slug 避开 linkId 形态;解绑重绑同名新目录时预设映射不再撞到 linkId", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    const dirA = makePlugin(join(root, "a"), "lnk_12345678", `[plugin]\nid = "demo_lnk"\nname = "A"\nversion = "0.1.0"\n`)
+    const dirB = makePlugin(join(root, "b"), "lnk_12345678", `[plugin]\nid = "demo_lnk"\nname = "B"\nversion = "0.2.0"\n`)
+
+    const a = addLinkedProject(file, dirA)
+    expect(a.ok).toBe(true)
+    expect(PROJECT_SLUG_RE.test(a.item.slug)).toBe(true)
+    expect(PROJECT_LINK_ID_RE.test(a.item.slug)).toBe(false)
+    expect(PROJECT_LINK_ID_RE.test(a.item.linkId)).toBe(true)
+    expect(resolvePresetPluginRef(file, `ext:${a.item.slug}`)).toEqual({ ok: true, pluginRef: `ext:${a.item.linkId}` })
+
+    expect(removeLinkedProject(file, a.item.slug).ok).toBe(true)
+    const b = addLinkedProject(file, dirB)
+    expect(b.ok).toBe(true)
+    expect(PROJECT_LINK_ID_RE.test(b.item.slug)).toBe(false)
+    expect(b.item.linkId).not.toBe(a.item.linkId)
+    // 同名目录复用 slug,但映射到新的 linkId;旧 linkId 不再可通过校验
+    expect(resolvePresetPluginRef(file, `ext:${b.item.slug}`)).toEqual({ ok: true, pluginRef: `ext:${b.item.linkId}` })
+    expect(resolvePresetPluginRef(file, `ext:${b.item.linkId}`)).toEqual({ ok: true, pluginRef: `ext:${b.item.linkId}` })
+    expect(resolvePresetPluginRef(file, `ext:${a.item.linkId}`)).toMatchObject({ ok: false, status: 404 })
+  })
+
+  // ---------------------------------------------------------------- K12:无法识别的条目不被写没
+
+  test("无法识别的条目只计 skipped,新增/取消关联写回时原样保留;inspectLinkedProjects 透出 skipped", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    mkdirSync(join(root, "runtime"), { recursive: true })
+    const pGood = makePlugin(root, "good_one", `[plugin]\nid = "good_one"\nname = "好"\nversion = "0.1.0"\n`)
+    const pNew = makePlugin(root, "new_one", `[plugin]\nid = "new_one"\nname = "新"\nversion = "0.1.0"\n`)
+    const badEntries: any[] = [
+      { slug: "bad_link", linkId: "not_lnk", dir: pGood, addedAt: "2026-01-01T00:00:00.000Z" }, // linkId 形态不合法
+      { slug: "rel_dir", dir: "relative/path", addedAt: "2026-01-01T00:00:00.000Z" },          // dir 不是绝对路径
+      { slug: "no_time", dir: pGood },                                                           // 缺 addedAt
+      "not-an-object",
+      null,
+    ]
+    const doc = {
+      version: 1,
+      items: [
+        { slug: "good_one", linkId: "lnk_good_0001", dir: pGood, addedAt: "2026-01-01T00:00:00.000Z" },
+        ...badEntries,
+      ],
+    }
+    writeFileSync(file, JSON.stringify(doc, null, 2) + "\n", "utf8")
+
+    const loaded = loadLinkedProjects(file)
+    expect(loaded.ok).toBe(true)
+    expect(loaded.items.map((x: any) => x.slug)).toEqual(["good_one"])
+    expect(loaded.skipped).toBe(badEntries.length)
+
+    const ins = inspectLinkedProjects(file)
+    expect(ins.ok).toBe(true)
+    expect(ins.skipped).toBe(badEntries.length)
+    expect(ins.items.map((x: any) => x.slug)).toEqual(["good_one"])
+
+    // 新增关联:无法识别的条目一条不少、内容原样
+    const add = addLinkedProject(file, pNew)
+    expect(add.ok).toBe(true)
+    const afterAdd = JSON.parse(readFileSync(file, "utf8"))
+    expect(afterAdd.items).toHaveLength(1 + badEntries.length + 1)
+    expect(afterAdd.items.slice(1, 1 + badEntries.length)).toEqual(badEntries)
+    expect(afterAdd.items[0].slug).toBe("good_one")
+    expect(afterAdd.items[afterAdd.items.length - 1].slug).toBe("new_one")
+
+    // 取消关联:同样不删无法识别的条目
+    expect(removeLinkedProject(file, "good_one").ok).toBe(true)
+    const afterRemove = JSON.parse(readFileSync(file, "utf8"))
+    expect(afterRemove.items.slice(0, badEntries.length)).toEqual(badEntries)
+    expect(afterRemove.items).toHaveLength(badEntries.length + 1)
+    expect(afterRemove.items[afterRemove.items.length - 1].slug).toBe("new_one")
+  })
+
+  // ---------------------------------------------------------------- K45:已存在的 .tmp 不覆盖不删除
+
+  test("预先存在的 .tmp 不被覆盖也不被删除;检查之后被抢占(EEXIST)同样不碰它", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    const p = makePlugin(root, "tmp_guard", `[plugin]\nid = "tmp_guard"\nname = "临时文件保护"\nversion = "0.1.0"\n`)
+    mkdirSync(join(root, "runtime"), { recursive: true })
+    writeFileSync(`${file}.tmp`, "PRE-EXISTING TMP", "utf8")
+
+    // 写之前就存在:直接拒绝,原 .tmp 内容不动,正式文件不生成
+    const r1 = addLinkedProject(file, p)
+    expect(r1.ok).toBe(false)
+    expect(r1.error).toContain("已被占用")
+    expect(readFileSync(`${file}.tmp`, "utf8")).toBe("PRE-EXISTING TMP")
+    expect(existsSync(file)).toBe(false)
+
+    // 模拟检查时没看见、写入时被别的程序抢占:独占创建(wx)报 EEXIST,不覆盖也不删除
+    const r2 = addLinkedProject(file, p, {}, {
+      exists: (x: string) => (x === `${file}.tmp` ? false : existsSync(x)),
+    })
+    expect(r2.ok).toBe(false)
+    expect(r2.error).toContain("已被占用")
+    expect(readFileSync(`${file}.tmp`, "utf8")).toBe("PRE-EXISTING TMP")
+    expect(existsSync(file)).toBe(false)
+  })
+
+  // ---------------------------------------------------------------- K44:生产副本 parseCheckIssues
+
+  test("parseCheckIssues(projects.mjs 生产副本)与 src/index.ts 规则一致,常见错误带 file/hint", () => {
+    const samples = [
+      "[FAIL] demo4_broken: check found 2 error(s), 4 warning(s)\n  [ERROR] Python syntax error in __init__.py: '{' was never closed at line 7\n  [ERROR] Python syntax error in __init__.py: '{' was never closed at line 7",
+      "[FAIL] check: failed to parse TOML file 'C:\\p\\plugin.toml': Invalid statement (at line 1, column 1)",
+      "[ERROR] [plugin].version must be a non-empty string",
+      "[ERROR] plugin.entry class 'NoSuchClass' was not found in __init__.py",
+      "  [WARNING] .vscode/settings.json is missing",
+      "[ERROR] 未识别的普通错误",
+    ]
+    for (const raw of samples) {
+      expect(parseCheckIssues(raw)).toEqual(agentParseCheckIssues(raw))
+    }
+
+    const syn = parseCheckIssues(
+      "[FAIL] demo4_broken: check found 2 error(s), 4 warning(s)\n  [ERROR] Python syntax error in __init__.py: '{' was never closed at line 7\n  [ERROR] Python syntax error in __init__.py: '{' was never closed at line 7",
+    )
+    expect(syn.length).toBe(1) // 重复行去重
+    expect(syn[0]).toMatchObject({ severity: "error", file: "__init__.py", line: 7 })
+    expect(syn[0].hint).toContain("第 7 行")
+
+    const toml = parseCheckIssues("[FAIL] check: failed to parse TOML file 'C:\\p\\plugin.toml': Invalid statement (at line 1, column 1)")
+    expect(toml.length).toBe(1)
+    expect(toml[0].file).toContain("plugin.toml")
+    expect(toml[0].hint).toContain("BOM")
+
+    const field = parseCheckIssues("[ERROR] [plugin].version must be a non-empty string")
+    expect(field[0].hint).toContain("version")
+
+    const cls = parseCheckIssues("[ERROR] plugin.entry class 'NoSuchClass' was not found in __init__.py")
+    expect(cls[0].file).toBe("__init__.py")
+    expect(cls[0].hint).toContain("plugin.plugins.<id>")
+
+    const warn = parseCheckIssues("  [WARNING] .vscode/settings.json is missing")
+    expect(warn).toEqual([{ severity: "warning", message: ".vscode/settings.json is missing" }])
+  })
+
+  // ---------------------------------------------------------------- K32 / K20:runPluginCheck
+
+  function makeCheckRepo(root: string, name: string, cliBody: string) {
+    const repo = join(root, name)
+    mkdirSync(join(repo, "plugin", "neko_plugin_cli"), { recursive: true })
+    writeFileSync(join(repo, "plugin", "neko_plugin_cli", "cli.py"), cliBody, "utf8")
+    return repo
+  }
+
+  function checkCli(stdoutText: string, exitCode = 0, stderrText = "") {
+    return `process.stdout.write(${JSON.stringify(stdoutText)});\n`
+      + `process.stderr.write(${JSON.stringify(stderrText)});\n`
+      + `process.exitCode = ${exitCode};\n`
+  }
+
+  test("runPluginCheck:未配置源码目录/缺 plugin.toml 回 400,坏解释器回 500,超时回 504", async () => {
+    const root = makeTmp()
+    const pluginDir = makePlugin(root, "demo_plugin", `[plugin]\nid = "demo_plugin"\nname = "演示"\nversion = "0.1.0"\n`)
+    const repo = makeCheckRepo(root, "hang_repo", "setInterval(() => {}, 1000)\n")
+
+    const noRepo = await runPluginCheck("", pluginDir)
+    expect(noRepo).toMatchObject({ ok: false, status: 400 })
+    expect(noRepo.error).toContain("N.E.K.O. 源码目录")
+
+    const noPlugin = await runPluginCheck(repo, "")
+    expect(noPlugin).toMatchObject({ ok: false, status: 400 })
+    expect(noPlugin.error).toContain("plugin.toml")
+
+    const badPython = await runPluginCheck(repo, pluginDir, { python: join(root, "no_such_python.exe"), timeoutMs: 5000 })
+    expect(badPython).toMatchObject({ ok: false, status: 500 })
+    expect(badPython.error).toContain("无法运行 Python")
+
+    const t0 = Date.now()
+    const timedOut = await runPluginCheck(repo, pluginDir, { python: process.execPath, timeoutMs: 300 })
+    expect(timedOut).toMatchObject({ ok: false, status: 504 })
+    expect(timedOut.error).toContain("体检超时")
+    expect(Date.now() - t0).toBeLessThan(8000)
+  })
+
+  test("runPluginCheck:exit 0 解析 [ERROR]/[WARNING] 与计数,并把 siteDir 放进 PYTHONPATH", async () => {
+    const root = makeTmp()
+    const pluginDir = makePlugin(root, "demo_plugin", `[plugin]\nid = "demo_plugin"\nname = "演示"\nversion = "0.1.0"\n`)
+    const siteDir = join(root, "_site")
+    mkdirSync(siteDir, { recursive: true })
+    const outText = [
+      "[FAIL] demo: check found 2 error(s), 1 warning(s)",
+      "  [ERROR] Python syntax error in __init__.py: '{' was never closed at line 7",
+      "  [ERROR] [plugin].version must be a non-empty string",
+      "  [WARNING] .vscode/settings.json is missing",
+    ].join("\n") + "\n"
+    const repo = makeCheckRepo(root, "ok_repo",
+      checkCli(outText, 0) + "process.stdout.write('PYTHONPATH=' + (process.env.PYTHONPATH || '') + '|UTF=' + (process.env.PYTHONUTF8 || '') + '\\n');\n")
+
+    const r = await runPluginCheck(repo, pluginDir, { python: process.execPath, siteDir })
+    expect(r.ok).toBe(true)
+    expect(r.passed).toBe(true)
+    expect(r.exitCode).toBe(0)
+    expect(r.errors).toBe(2)
+    expect(r.warnings).toBe(1)
+    expect(r.issues.map((i: any) => [i.severity, i.file || "", i.line || ""])).toEqual([
+      ["error", "__init__.py", 7],
+      ["error", "", ""],
+      ["warning", "", ""],
+    ])
+    expect(r.issues[0].hint).toContain("第 7 行")
+    expect(r.issues[1].hint).toContain("version")
+    expect(r.raw).toContain(`PYTHONPATH=${siteDir}`)
+    expect(r.raw).toContain("|UTF=1")
+  })
+
+  test("runPluginCheck:非零退出时解析结构化错误,无结构化错误/编码错误补 issue 与 hint", async () => {
+    const root = makeTmp()
+    const pluginDir = makePlugin(root, "demo_plugin", `[plugin]\nid = "demo_plugin"\nname = "演示"\nversion = "0.1.0"\n`)
+
+    const structured = await runPluginCheck(
+      makeCheckRepo(root, "structured", checkCli("[ERROR] plugin.entry class 'NoSuchClass' was not found in __init__.py\n", 2)),
+      pluginDir, { python: process.execPath },
+    )
+    expect(structured.ok).toBe(true)
+    expect(structured.passed).toBe(false)
+    expect(structured.exitCode).toBe(2)
+    expect(structured.errors).toBe(1)
+    expect(structured.issues.length).toBe(1)
+    expect(structured.issues[0].file).toBe("__init__.py")
+    expect(structured.issues[0].hint).toContain("plugin.plugins.<id>")
+
+    const crashed = await runPluginCheck(
+      makeCheckRepo(root, "crashed", checkCli("", 3, "Traceback (most recent call last):\n  boom\n")),
+      pluginDir, { python: process.execPath },
+    )
+    expect(crashed.passed).toBe(false)
+    expect(crashed.issues.length).toBe(1)
+    expect(crashed.issues[0].severity).toBe("error")
+    expect(crashed.issues[0].message).toContain("check 异常退出(exit 3)")
+    expect(crashed.issues[0].hint).toContain("plugin.toml")
+
+    const decodeErr = await runPluginCheck(
+      makeCheckRepo(root, "decode", checkCli("", 1, "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff\n")),
+      pluginDir, { python: process.execPath },
+    )
+    expect(decodeErr.passed).toBe(false)
+    expect(decodeErr.issues[0].message).toContain("不是合法 UTF-8")
+    expect(decodeErr.issues[0].hint).toContain("UTF-8")
+  })
+
+  test("runPluginCheck:多字节字符被切在两个 data 块之间时流式解码,文件名/提示不乱码", async () => {
+    const root = makeTmp()
+    const pluginDir = makePlugin(root, "demo_plugin", `[plugin]\nid = "demo_plugin"\nname = "演示"\nversion = "0.1.0"\n`)
+    const line = "  [ERROR] Python syntax error in 中文.py: 括号未闭合 at line 12\n"
+    const warnLine = "  [WARNING] 提示:目录 中文路径正常\n"
+    const cli = [
+      `const out = Buffer.from(${JSON.stringify(line)}, "utf8")`,
+      "const cut = out.indexOf(Buffer.from('中', 'utf8')) + 1",
+      "process.stdout.write(out.subarray(0, cut), () => setTimeout(() => {",
+      "  process.stdout.write(out.subarray(cut))",
+      "}, 40))",
+      `const err = Buffer.from(${JSON.stringify(warnLine)}, "utf8")`,
+      "const ecut = err.indexOf(Buffer.from('中', 'utf8')) + 1",
+      "process.stderr.write(err.subarray(0, ecut), () => setTimeout(() => {",
+      "  process.stderr.write(err.subarray(ecut))",
+      "}, 40))",
+    ].join("\n") + "\n"
+    const r = await runPluginCheck(makeCheckRepo(root, "chunked", cli), pluginDir, { python: process.execPath })
+    expect(r.ok).toBe(true)
+    expect(r.passed).toBe(true)
+    expect(JSON.stringify(r)).not.toContain("\uFFFD")
+    expect(r.issues[0].file).toBe("中文.py")
+    expect(r.issues[0].line).toBe(12)
+    expect(r.issues[0].message).toBe("Python 语法错误:括号未闭合")
+    expect(r.issues[0].hint).toContain("中文.py")
+    expect(r.issues[0].hint).toContain("第 12 行")
+    const warn = r.issues.find((i: any) => i.severity === "warning")
+    expect(warn.message).toBe("提示:目录 中文路径正常")
+  })
+
+  // ---------------------------------------------------------------- K20 / K32:runPicker 与 pickDirectoryNative
+
+  test("runPicker:stdout/stderr 流式解码跨块多字节字符;超时与启动失败返回结构化结果", async () => {
+    const root = makeTmp()
+    const script = join(root, "picker.mjs")
+    writeFileSync(script, [
+      "const out = Buffer.from('/home/用户/插件目录\\n', 'utf8')",
+      "const cut = out.indexOf(Buffer.from('用', 'utf8')) + 1",
+      "process.stdout.write(out.subarray(0, cut), () => setTimeout(() => {",
+      "  process.stdout.write(out.subarray(cut))",
+      "}, 40))",
+      "const err = Buffer.from('提示:路径含中文\\n', 'utf8')",
+      "const ecut = err.indexOf(Buffer.from('中', 'utf8')) + 1",
+      "process.stderr.write(err.subarray(0, ecut), () => setTimeout(() => {",
+      "  process.stderr.write(err.subarray(ecut))",
+      "}, 40))",
+    ].join("\n") + "\n", "utf8")
+    const r = await runPicker(process.execPath, [script], 10_000)
+    expect(r.code).toBe(0)
+    expect(r.stdout).toBe("/home/用户/插件目录\n")
+    expect(r.stderr).toBe("提示:路径含中文\n")
+    expect(JSON.stringify(r)).not.toContain("\uFFFD")
+
+    const hang = join(root, "hang.mjs")
+    writeFileSync(hang, "setInterval(() => {}, 1000)\n", "utf8")
+    const timedOut = await runPicker(process.execPath, [hang], 250)
+    expect(timedOut.timedOut).toBe(true)
+
+    const missing = await runPicker(join(root, "no_such_picker_cmd.exe"), [], 5000)
+    expect(missing.spawnError).toBeTruthy()
+    expect(missing.code).toBe(-1)
+  })
+
+  test("pickDirectoryNative:各平台成功/取消/回退 manual 分支与 prompt 文案", async () => {
+    type PickerCall = { cmd: string; args: string[]; timeoutMs: number }
+    const calls: PickerCall[] = []
+    const fake = (responses: Record<string, any>) => async (cmd: string, args: string[], timeoutMs: number) => {
+      calls.push({ cmd, args, timeoutMs })
+      return responses[cmd] || { spawnError: "ENOENT", code: -1, stdout: "", stderr: "" }
+    }
+    const reset = () => { calls.length = 0 }
+
+    // Linux 无图形会话:不 spawn 直接回退
+    reset()
+    expect(await pickDirectoryNative({ platform: "linux", env: {}, runPicker: fake({}) })).toEqual({
+      ok: false, fallback: "manual", error: "当前无图形桌面环境,请直接粘贴插件目录路径。",
+    })
+    expect(calls).toEqual([])
+
+    // Linux:zenity / kdialog 都起不来 → 回退 manual
+    reset()
+    const missing = await pickDirectoryNative({ platform: "linux", env: { DISPLAY: ":0" }, runPicker: fake({}) })
+    expect(missing.ok).toBe(false)
+    expect(missing.fallback).toBe("manual")
+    expect(missing.error).toContain("zenity/kdialog")
+    expect(calls.map((c) => c.cmd)).toEqual(["zenity", "kdialog"])
+    expect(calls[0].args).toContain("--file-selection")
+    expect(calls[0].args).toContain("--directory")
+
+    // Linux:zenity 取消
+    reset()
+    expect(await pickDirectoryNative({
+      platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" },
+      runPicker: fake({ zenity: { code: 1, stdout: "", stderr: "" } }),
+    })).toEqual({ ok: true, canceled: true })
+    expect(calls.map((c) => c.cmd)).toEqual(["zenity"])
+
+    // Linux:zenity 失败 → 退回 kdialog 成功(中文路径原样返回)
+    reset()
+    expect(await pickDirectoryNative({
+      platform: "linux", env: { DISPLAY: ":0" },
+      runPicker: fake({
+        zenity: { code: 5, stdout: "", stderr: "display error" },
+        kdialog: { code: 0, stdout: "/home/用户/插件目录\n", stderr: "" },
+      }),
+    })).toEqual({ ok: true, canceled: false, dir: "/home/用户/插件目录" })
+    expect(calls.map((c) => c.cmd)).toEqual(["zenity", "kdialog"])
+    expect(calls[1].args[0]).toBe("--getexistingdirectory")
+
+    // win32:成功,且 prompt 文案进入 PowerShell 脚本
+    reset()
+    expect(await pickDirectoryNative({
+      platform: "win32",
+      prompt: { title: "选 N.E.K.O. 源码", pick: "选择已有的 N.E.K.O. 源码目录", manual: "源码文件夹路径" },
+      runPicker: fake({ "powershell.exe": { code: 0, stdout: "D:\\插件\\demo\r\n", stderr: "" } }),
+    })).toEqual({ ok: true, canceled: false, dir: "D:\\插件\\demo" })
+    expect(calls.map((c) => c.cmd)).toEqual(["powershell.exe"])
+    expect(calls[0].args).toContain("-STA")
+    const script = calls[0].args[calls[0].args.length - 1]
+    expect(script).toContain("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
+    expect(script).toContain("$f.Text = '选 N.E.K.O. 源码'")
+    expect(script).toContain("$d.Description = '选择已有的 N.E.K.O. 源码目录'")
+
+    // win32:取消与失败回退(manual 文案跟着 prompt 走)
+    expect(await pickDirectoryNative({
+      platform: "win32",
+      runPicker: fake({ "powershell.exe": { code: 0, stdout: "", stderr: "" } }),
+    })).toEqual({ ok: true, canceled: true })
+    expect(await pickDirectoryNative({
+      platform: "win32",
+      prompt: { manual: "源码文件夹路径" },
+      runPicker: fake({ "powershell.exe": { timedOut: true, code: -1, stdout: "", stderr: "" } }),
+    })).toEqual({ ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴源码文件夹路径。" })
+
+    // darwin:取消(-128)、成功(去掉末尾斜杠)、失败回退
+    reset()
+    expect(await pickDirectoryNative({
+      platform: "darwin",
+      runPicker: fake({ osascript: { code: 1, stdout: "", stderr: "execution error: User canceled. (-128)" } }),
+    })).toEqual({ ok: true, canceled: true })
+    expect(calls.map((c) => c.cmd)).toEqual(["osascript"])
+    expect(calls[0].args[0]).toBe("-e")
+    expect(calls[0].args[1]).toContain("choose folder with prompt")
+    expect(await pickDirectoryNative({
+      platform: "darwin",
+      runPicker: fake({ osascript: { code: 0, stdout: "/Users/me/插件/\n", stderr: "" } }),
+    })).toEqual({ ok: true, canceled: false, dir: "/Users/me/插件" })
+    expect(await pickDirectoryNative({
+      platform: "darwin",
+      runPicker: fake({ osascript: { code: 2, stdout: "", stderr: "boom" } }),
+    })).toEqual({ ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴插件目录路径。" })
   })
 })

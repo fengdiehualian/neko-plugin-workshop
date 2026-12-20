@@ -483,9 +483,9 @@ describe("workflow .github/workflows/linux-package.yml", () => {
 
 describe("打包口径:WP3 的文件该不该进安装包", () => {
   const attrs = read(".gitattributes")
-  test("tools/、test/、.github/ 整目录都是开发件,已有的两行口径把它们挡在外面", () => {
-    for (const line of ["tools export-ignore", "tools/** export-ignore", "test export-ignore", "test/** export-ignore",
-                        ".github export-ignore", ".github/** export-ignore"]) {
+  test("tools/、test/、.github/ 整目录都是开发件,已有的两行口径把它们挡在外面(前导 / 锚定仓库根,不误伤 packs 下的 .github)", () => {
+    for (const line of ["/tools export-ignore", "/tools/** export-ignore", "/test export-ignore", "/test/** export-ignore",
+                        "/.github export-ignore", "/.github/** export-ignore"]) {
       expect(attrs.includes(line), ".gitattributes 缺排除行:" + line).toBe(true)
     }
   })

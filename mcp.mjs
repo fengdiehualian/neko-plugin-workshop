@@ -18,7 +18,7 @@
 import { join, resolve } from "node:path"
 import { homedir } from "node:os"
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs"
-import { scaffoldAndVerify, verifyProject } from "./src/index"
+import { scaffoldAndVerify, verifyProject, assertValidPackTemplate } from "./src/index"
 
 const WORKSHOP_ROOT = import.meta.dir
 const SKILL_SRC = join(WORKSHOP_ROOT, "packs", "neko-plugin", "skill", "neko-plugin-dev")
@@ -41,14 +41,18 @@ function skillTarget(agent, targetDir) {
   }
 }
 
-function toolScaffold(args) {
+async function toolScaffold(args) {
+  const packId = args.packId || "neko-plugin"
+  const template = args.template || "reminder"
+  // packId / template 直接拼进模板读取路径:入口先按 packs/ 的合法清单校验,拒绝 "../" 越界与不存在的名字
+  await assertValidPackTemplate(packId, template)
   const nekoRepoRoot = resolve(String(args.nekoRepo || NEKO_DEFAULT))
   if (!args.nekoRepo && !NEKO_DEFAULT) throw new Error("缺少 nekoRepo(参数或环境变量 WB_NEKO_REPO)")
   // 相对路径按进程 cwd 解析成绝对路径(Issue #3):否则落盘与 check/build 各按各的 cwd 解析
   const out = resolve(String(args.out || PROJECTS_DEFAULT))
   return scaffoldAndVerify(
-    args.packId || "neko-plugin",
-    args.template || "reminder",
+    packId,
+    template,
     {
       PLUGIN_ID: String(args.pluginId ?? ""),
       PLUGIN_NAME: String(args.pluginName ?? ""),

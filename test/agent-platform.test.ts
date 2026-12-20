@@ -2,11 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { getEventListeners } from "node:events"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 // @ts-expect-error js 模块无类型声明
-import { driveAgentCli, driveZcode, killAgentTree } from "../wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, killAgentTree } from "../wb-agent-lib.mjs"
 
 // Linux 版:底座进程的两处平台差异(规格 WP1 第 4、5 条)。
 //   · findOnPath:PATH 的分隔符按平台取,PATHEXT 只在 Windows 上用。写死 ; 的话,Linux 上整条 PATH 被当成一个目录,
@@ -260,6 +261,149 @@ describe("killAgentTree:没起来或已经退出过的底座不动手;停止监�
     await sleep(200)
     expect(getEventListeners(ctrl.signal, "abort").length).toBe(0)
   }, 30_000)
+})
+
+describe("driveAgent v1 协议(无 auth 的 bun dev serve):回复收进 finalReply,每请求带 ?directory= 路由", () => {
+  type Req = { method: string; path: string; directory: string | null; body: string }
+
+  /** 假 v1 引擎:POST /session 建会话;GET /event 保持 SSE;收到 prompt_async 后按序推事件;GET /session/status 报空闲 */
+  const startFakeV1Engine = (sessionID: string, events: Array<Record<string, any>>) => {
+    const requests: Req[] = []
+    const pending: string[] = []
+    let eventRes: any = null
+    const send = (payload: string) => {
+      if (eventRes) eventRes.write(payload)
+      else pending.push(payload)
+    }
+    const server = createServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1")
+      let body = ""
+      req.on("data", (c) => { body += c })
+      req.on("end", () => {
+        requests.push({ method: req.method || "", path: u.pathname, directory: u.searchParams.get("directory"), body })
+        if (req.method === "POST" && u.pathname === "/session") {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(JSON.stringify({ id: sessionID }))
+          return
+        }
+        if (req.method === "GET" && u.pathname === "/event") {
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" })
+          res.flushHeaders?.()
+          eventRes = res
+          for (const p of pending.splice(0)) res.write(p)
+          return
+        }
+        if (req.method === "POST" && /^\/session\/[^/]+\/prompt_async$/.test(u.pathname)) {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end("{}")
+          // 等 prompt 响应先送回,再经事件流推文本增量与空闲状态
+          setTimeout(() => {
+            for (const evt of events) send(`data: ${JSON.stringify(evt)}\n\n`)
+          }, 30)
+          return
+        }
+        if (req.method === "GET" && u.pathname === "/session/status") {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(JSON.stringify({ [sessionID]: { type: "idle" } }))
+          return
+        }
+        res.writeHead(404, { "content-type": "application/json" })
+        res.end("{}")
+      })
+    })
+    return new Promise<{ server: ReturnType<typeof createServer>; port: number; requests: Req[] }>((resolve, reject) => {
+      server.on("error", reject)
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address()
+        const port = typeof addr === "object" && addr ? addr.port : 0
+        resolve({ server, port, requests })
+      })
+    })
+  }
+
+  const part = (sessionID: string, messageID: string, text: string) => ({
+    type: "message.part.updated",
+    properties: { part: { type: "text", sessionID, messageID, text } },
+  })
+  const idle = (sessionID: string) => ({
+    type: "session.status",
+    properties: { sessionID, status: { type: "idle" } },
+  })
+
+  test("事件流里的文本写入 finalReply(取最后一条非空消息),不再恒 ok:false / reply:null;所有请求带 directory", async () => {
+    const dir = tmpDir("v1")
+    const sessionID = "v1-sess-1"
+    const { server, port, requests } = await startFakeV1Engine(sessionID, [
+      part(sessionID, "m1", "先看一下文件"),
+      part(sessionID, "m1", "先看一下文件,再动手"),
+      part(sessionID, "m2", "最终回复:插件做好了"),
+      idle(sessionID),
+    ])
+    try {
+      const res = await driveAgent({
+        text: "帮我做个插件",
+        dir,
+        model: "sensenova/kimi-k3",
+        server: `http://127.0.0.1:${port}`,
+        timeout: 30,
+      })
+      expect(res.ok, "v1 任务应当成功:" + String(res.error)).toBe(true)
+      expect(res.error).toBe(null)
+      expect(res.reply).toBe("最终回复:插件做好了")
+      expect(res.idle).toBe(true)
+      // 每条 v1 请求(含事件流与状态复核)都要带 ?directory= 路由到工作区
+      expect(requests.length).toBeGreaterThan(0)
+      for (const r of requests) expect(r.directory, `${r.method} ${r.path} 缺 directory`).toBe(dir)
+      const paths = requests.map((r) => r.path)
+      expect(paths).toContain("/session")
+      expect(paths).toContain("/event")
+      expect(paths).toContain(`/session/${sessionID}/prompt_async`)
+      expect(paths).toContain("/session/status")
+      expect(requests.find((r) => r.path.endsWith("/prompt_async"))!.body).toContain("帮我做个插件")
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  }, 40_000)
+})
+
+describe("CLI/ZCode 底座:跨块的多字节 UTF-8 输出按流解码,不被劈成 U+FFFD", () => {
+  // 120000 个汉字(360KB)经管道分块送达,块边界会落在 3 字节字符中间;以前逐块 += 会解出 U+FFFD
+  const BIG_CN = "汉".repeat(120000)
+  const script = (dir: string) => {
+    const p = join(dir, "big-utf8.js")
+    writeFileSync(p, 'process.stdout.write("汉".repeat(120000))', "utf8")
+    return p
+  }
+
+  test("CLI 底座:stdout 长中文原样保留", async () => {
+    const dir = tmpDir("utf8-cli")
+    const res = await driveAgentCli({ text: "x", dir, cmd: [process.execPath, script(dir), "{text}"], timeoutSec: 30 })
+    expect(res.ok, String(res.error)).toBe(true)
+    expect(res.reply!.length).toBe(120000)
+    expect(res.reply!.includes("\uFFFD"), "出现了被劈坏的替换字符").toBe(false)
+    expect(res.reply).toBe(BIG_CN)
+  }, 40_000)
+
+  test("CLI 底座:stderr 长中文同样不被劈坏", async () => {
+    const dir = tmpDir("utf8-cli-err")
+    const p = join(dir, "big-err.js")
+    writeFileSync(p, 'process.stderr.write("汉".repeat(120000));process.exit(1)', "utf8")
+    const res = await driveAgentCli({ text: "x", dir, cmd: [process.execPath, p, "{text}"], timeoutSec: 30 })
+    expect(res.ok).toBe(false)
+    expect(String(res.error).includes("\uFFFD"), "stderr 出现了被劈坏的替换字符:" + String(res.error).slice(0, 80)).toBe(false)
+    // 错误信息取 stderr 末尾 800 字:全是「汉」+ 前缀
+    expect(String(res.error).endsWith("汉".repeat(700))).toBe(true)
+  }, 40_000)
+
+  test("ZCode 底座:stdout 长中文原样保留", async () => {
+    const dir = tmpDir("utf8-zcode")
+    const res = await driveZcode({ text: "x", dir, cmd: [process.execPath, script(dir)], timeoutSec: 30, noRetry: true })
+    expect(res.ok, String(res.error)).toBe(true)
+    expect(res.reply!.length).toBe(120000)
+    expect(res.reply!.includes("\uFFFD"), "出现了被劈坏的替换字符").toBe(false)
+    expect(res.reply).toBe(BIG_CN)
+  }, 40_000)
 })
 
 describe("写法钉住(源码断言):Windows 的 taskkill /T 原样,别的平台按进程组发信号", () => {

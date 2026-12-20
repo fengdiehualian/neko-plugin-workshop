@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { stopChildrenScript } from "../src/studio/update.mjs"
 
 // v1.2.94:程序更新包(瘦身包)的解压覆盖链路。
@@ -18,6 +19,42 @@ const between = (a: string, b: string) => {
   expect(i, "找不到片段起点:" + a).toBeGreaterThanOrEqual(0)
   expect(j, "找不到片段终点:" + b).toBeGreaterThan(i)
   return UPDATE_SRC.slice(i, j)
+}
+
+/** 最小 stored zip(给中文路径端到端用例造 payload.zip 用,不依赖外部 zip 工具)。 */
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff
+  for (const b of buf) {
+    c ^= b
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1))
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+function storedZip(files: Array<[string, Buffer]>): Buffer {
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const [name, data] of files) {
+    const nb = Buffer.from(name, "utf8")
+    const crc = crc32(data)
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x800, 6); lh.writeUInt16LE(0, 8)
+    lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0, 12); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22)
+    lh.writeUInt16LE(nb.length, 26); lh.writeUInt16LE(0, 28)
+    locals.push(lh, nb, data)
+    const ch = Buffer.alloc(46)
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x800, 8); ch.writeUInt16LE(0, 10)
+    ch.writeUInt16LE(0, 12); ch.writeUInt16LE(0, 14); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24)
+    ch.writeUInt16LE(nb.length, 28); ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32); ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36)
+    ch.writeUInt32LE(0, 38); ch.writeUInt32LE(offset, 42)
+    centrals.push(ch, nb)
+    offset += lh.length + nb.length + data.length
+  }
+  const cd = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(0, 4); eocd.writeUInt16LE(0, 6); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16); eocd.writeUInt16LE(0, 20)
+  return Buffer.concat([...locals, cd, eocd])
 }
 
 describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口径)", () => {
@@ -76,8 +113,13 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
   })
   test("续装多次失败后不再无限重试:pending.json 记 attempts,>=2 时丢弃待装包并持久化记录版本,重启后检查更新也走完整包", async () => {
     const resume = between("async function resumePendingUpdate()", "function scheduleApply(")
-    expect(resume).toContain('j.kind === "zip" && (Number(j.attempts) || 0) >= 2')
+    expect(resume).toContain("const attempts = Number(j.attempts) || 0")
+    expect(resume).toContain("if (attempts >= 2)")
+    expect(resume).toContain('if (j.kind === "zip")')
     expect(resume).toContain("rememberSlimApplyFailed(j.version)")
+    // exe 安装器失败同样有上限(K04):丢弃待装包、把原因写进状态并提示手动安装,不再每次启动都退出工坊
+    expect(resume).toContain("安装程序连续 ")
+    expect(resume).toContain("手动下载新的安装包")
     expect(resume).toContain("scheduleApply(exe, updateState.kind, (Number(j.attempts) || 0) + 1)")
     const apply = between("function scheduleApply(filePath, kind", "async function runUpdate()")
     expect(apply).toContain("function scheduleApply(filePath, kind, attempts = 0)")
@@ -115,6 +157,117 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 30000)
+
+  test("K04:安装脚本以 UTF-8 写出并切 65001(exe 分支失败不留循环);exe 分支核对退出码与安装后版本,成功才清理", () => {
+    const apply = between("function scheduleApply(filePath, kind", "async function runUpdate()")
+    // 不能再以 ascii 写 helper:中文安装路径会被截成乱码字节(旧写法必须消失)
+    expect(UPDATE_SRC).not.toContain('lines.join("\\r\\n") + "\\r\\n", "ascii"')
+    expect(apply).toContain('writeFileSync(helper, lines.join("\\r\\n") + "\\r\\n", "utf8")')
+    // 批处理先切 UTF-8 代码页,后面才能承载中文路径
+    expect(apply).toContain('chcp.com" 65001 >nul')
+    // exe 分支:直接调用安装器拿退出码(不再用拿不到退出码的 start /wait),失败写日志并 exit /b 1 保住 pending.json
+    expect(apply).toContain('`"${filePath}"`')
+    expect(apply).not.toContain('/c start "" /wait "${filePath}"')
+    expect(apply).toContain('set "APPLY_RC=%errorlevel%"')
+    expect(apply).toContain('if not "%APPLY_RC%"=="0" goto apply_failed')
+    expect(apply).toContain(':apply_failed')
+    expect(apply).toContain("setup installer did not complete: exit code %APPLY_RC%")
+    expect(apply).toContain("exit /b 1")
+    // 装完核对 package.json 版本变成目标版本才算成功
+    expect(apply).toContain('set "NEKO_TARGET_VER=${targetVersion}"')
+    expect(apply).toContain("ConvertFrom-Json).version -eq $env:NEKO_TARGET_VER")
+    expect(apply).toContain(":apply_done")
+    // 清理(payload 与 runtime/update)排在成功标记之后:失败路径走 exit /b 1 不会清 pending.json
+    const iDone = apply.indexOf(":apply_done")
+    expect(apply.indexOf('del /f /q "${filePath}"')).toBeGreaterThan(iDone)
+    expect(apply.indexOf('rd /s /q "${UPDATE_DIR}"')).toBeGreaterThan(iDone)
+    // 非 ASCII 安装目录:不能用 Bun 的 detached spawn(会把路径写坏 / 无控制台 chcp 不生效),改经 PowerShell 编码命令 Start-Process
+    expect(apply).toContain("const nonAsciiRoot = /[^\\x00-\\x7F]/.test(__dirname)")
+    expect(apply).toContain("Start-Process -FilePath '")
+    expect(apply).toContain("-EncodedCommand")
+    expect(apply).toContain("maybeExit")
+    // 启动器失败/提前退出时标记失败、不退出工坊;非 0 退出不再无条件 process.exit(0)
+    expect(apply).toContain("if (launchFailed || !launcherReady || !gracePassed) return")
+    expect(apply).toContain('console.warn("[wb-studio] 安装链没有启动:"')
+    expect(apply).toContain("markLaunchFailed")
+  })
+
+  test.skipIf(!WIN)("exe 分支续装也有上限:attempts>=2 时丢弃安装器与 pending.json、不写安装脚本、不退出工坊,状态给出提示", async () => {
+    const { createUpdater } = await import("../src/studio/update.mjs")
+    const dir = mkdtempSync(join(tmpdir(), "neko_exefail_"))
+    try {
+      const upd = join(dir, "runtime", "update")
+      mkdirSync(upd, { recursive: true })
+      const exe = Buffer.concat([Buffer.from("MZ"), Buffer.from("fake setup payload")])
+      writeFileSync(join(upd, "setup.exe"), exe)
+      writeFileSync(join(upd, "apply-failed.log"), "setup installer did not complete: exit code 2\n", "utf8")
+      writeFileSync(join(upd, "pending.json"), JSON.stringify({
+        version: "9.9.9", sha: createHash("sha256").update(exe).digest("hex"), kind: "exe", verified: true, writtenAt: Date.now(), attempts: 2,
+      }), "utf8")
+      const u = createUpdater({ rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {} })
+      u.armResumeOnce()
+      for (let i = 0; i < 50 && existsSync(upd); i++) await new Promise((r) => setTimeout(r, 150))
+      expect(existsSync(upd), "待装包与 pending.json 应被丢弃(没有调用安装链)").toBe(false)
+      expect(existsSync(join(upd, "apply-update.cmd")), "不该再写出安装脚本").toBe(false)
+      const snap = u.snapshot()
+      expect(snap.phase, "应停在 error 而不是退出工坊").toBe("error")
+      expect(snap.error).toContain("9.9.9")
+      expect(snap.error).toContain("手动下载")
+      expect(snap.running).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 30000)
+
+  test.skipIf(!WIN)("中文安装路径端到端:resume 写出 UTF-8 安装脚本,helper 把 payload 解压进中文目录并清掉 runtime/update", async () => {
+    const base = mkdtempSync(join(tmpdir(), "neko_cn_update_"))
+    const dir = join(base, "中文 工坊 (测试)")
+    const upd = join(dir, "runtime", "update")
+    mkdirSync(upd, { recursive: true })
+    try {
+      // helper 解压成功后会 start "" start.cmd:给一个立刻退出的占位,免得留下等输入的 cmd
+      writeFileSync(join(dir, "start.cmd"), "@echo off\r\nexit\r\n", "ascii")
+      const payload = storedZip([["marker.txt", Buffer.from("ok\n")], ["子目录/文件.txt", Buffer.from("nihao\n")]])
+      writeFileSync(join(upd, "payload.zip"), payload)
+      const sha = createHash("sha256").update(payload).digest("hex")
+      writeFileSync(join(upd, "pending.json"), JSON.stringify({
+        version: "9.9.9", sha, kind: "zip", verified: true, writtenAt: Date.now(), attempts: 0,
+      }), "utf8")
+      const childScript = [
+        `import { createUpdater } from ${JSON.stringify(pathToFileURL(join(ROOT, "src", "studio", "update.mjs")).href)}`,
+        // 安装目录含中文:直接写进脚本字面量,不走 argv(Bun 的 spawn 在 windowsHide 下会写坏非 ASCII 参数)
+        `const rootDir = ${JSON.stringify(dir)}`,
+        `const u = createUpdater({ rootDir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {} })`,
+        `u.armResumeOnce()`,
+        // 兜底:正常路径 scheduleApply 会在安装链启动后自己退出;走到这里说明没退出(测试判失败)
+        `setTimeout(() => { console.log("STILL_ALIVE", JSON.stringify(u.snapshot())); process.exit(0) }, 30000)`,
+      ].join("\n")
+      const scriptPath = join(base, "child.mjs")
+      writeFileSync(scriptPath, childScript, "utf8")
+      const r = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+        const c = spawn(process.execPath, [scriptPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+        let out = "", err = ""
+        c.stdout.on("data", (b) => { out += String(b) })
+        c.stderr.on("data", (b) => { err += String(b) })
+        const killer = setTimeout(() => { try { c.kill() } catch {} }, 35000)
+        c.on("exit", (code) => { clearTimeout(killer); resolve({ code, out, err }) })
+      })
+      expect(r.code, r.out + r.err).toBe(0)
+      expect(r.out, "安装链启动后工坊应自己退出:" + r.out + r.err).not.toContain("STILL_ALIVE")
+      // 非 ASCII 目录经 PowerShell Start-Process 启动隐藏控制台的 helper,解压与清理可能要几秒
+      const deadline = Date.now() + 30000
+      while (Date.now() < deadline && (existsSync(upd) || !existsSync(join(dir, "marker.txt")))) await new Promise((res) => setTimeout(res, 300))
+      expect(existsSync(join(dir, "marker.txt")), "payload 应解压到中文安装目录:" + r.out + r.err).toBe(true)
+      expect(readFileSync(join(dir, "子目录", "文件.txt"), "utf8")).toBe("nihao\n")
+      expect(existsSync(upd), "成功后应清掉 runtime/update(含 pending.json 与 helper)").toBe(false)
+      // helper 最后一步 start "" start.cmd 会新起一个 cmd,等它把占位脚本跑完再删目录,免得撞上目录占用
+      await new Promise((res) => setTimeout(res, 1500))
+    } finally {
+      for (let i = 0; i < 30; i++) {
+        try { rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break } catch (e) { if (i === 29) throw e; await new Promise((res) => setTimeout(res, 250)) }
+      }
+    }
+  }, 120000)
 })
 
 describe("瘦身包选择与回退(源码断言 + 纯逻辑)", () => {

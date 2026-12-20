@@ -94,4 +94,54 @@ function corpusDir() {
   )
 }
 
-module.exports = { REPO, HOME, installDir, testDir, feedDir, gitExe, bunExe, nodeExe, zcodeDir, firstExisting, tmpDir, installRuntimeDir, corpusDir }
+// 真实工坊的默认端口(用户安装实例,见 src/studio/config.mjs):探针/自检的目标绝不允许指向它
+const REAL_PORT = 5099
+// 隔离测试实例(_wb_test,与 tools/verify-security.cjs 的 5199 同一份)的默认地址:探针默认只打这里
+const TEST_URL = "http://127.0.0.1:5199"
+function testUrl() {
+  return process.env.WB_TEST_URL || TEST_URL
+}
+// 目标地址守卫(参照 tools/probes/sandbox-shot.mjs 的 assertNotReal):拒绝 5099 真实实例与非回环地址。
+// 违反时抛错,调用方用 guardTarget() 或 catch 后退出,保证在起浏览器/发请求之前就停住。
+function assertNotRealTarget(raw, what = "目标") {
+  let u
+  try { u = new URL(String(raw)) } catch { throw new Error(`${what}不是合法 URL: ${raw}`) }
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`${what}必须是 http/https 地址: ${raw}`)
+  const port = Number(u.port || (u.protocol === "https:" ? 443 : 80))
+  if (port === REAL_PORT) {
+    throw new Error(`${what} ${raw} 指向真实工坊端口 ${REAL_PORT}(用户真实安装实例),拒绝执行;请改用隔离实例(默认 ${TEST_URL},或用 --url 显式指定隔离实例)`)
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
+    throw new Error(`${what} ${raw} 不是本机回环地址,拒绝执行(只允许隔离实例 ${TEST_URL})`)
+  }
+  return u
+}
+// 从命令行取目标:--url <地址> 优先,其次第一个 http(s) 位置参数,都没有就落到隔离实例默认地址
+function urlFromArgv(argv = process.argv.slice(2)) {
+  const i = argv.indexOf("--url")
+  if (i >= 0) {
+    const v = argv[i + 1]
+    if (!v || v.startsWith("--")) throw new Error("--url 需要给出隔离实例地址")
+    return v
+  }
+  return argv.find((a) => /^https?:\/\//i.test(a)) || testUrl()
+}
+// 解析并校验目标(去掉尾斜杠);校验不过抛错
+function targetUrl(argv = process.argv.slice(2)) {
+  const raw = urlFromArgv(argv)
+  assertNotRealTarget(raw, "目标")
+  return raw.replace(/\/+$/, "")
+}
+// 探针入口直接用:校验不过打印原因并以退出码 2 中止(不碰真实实例)
+function guardTarget(argv = process.argv.slice(2)) {
+  try { return targetUrl(argv) } catch (e) {
+    console.error("[target-guard] " + ((e && e.message) || e))
+    process.exit(2)
+  }
+}
+
+module.exports = {
+  REPO, HOME, installDir, testDir, feedDir, gitExe, bunExe, nodeExe, zcodeDir, firstExisting, tmpDir, installRuntimeDir, corpusDir,
+  REAL_PORT, TEST_URL, testUrl, assertNotRealTarget, urlFromArgv, targetUrl, guardTarget,
+}

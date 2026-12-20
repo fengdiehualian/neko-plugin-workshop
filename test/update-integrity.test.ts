@@ -200,6 +200,22 @@ describe("isLocalUpdateFeed:WB_UPDATE_FEED 只认本机源", () => {
     expect(isLocalUpdateFeed("http://127.0.0.1:80@evil.com/feed.json")).toBe(false)
     expect(isLocalUpdateFeed("http://localhost.evil.com/feed.json")).toBe(false)
   })
+  test("拒绝以 127. 开头的公网域名(只有纯 IPv4 的 127/8 才是回环)", () => {
+    for (const u of [
+      "http://127.evil.com/feed.json",
+      "http://127.0.0.1.evil.com/feed.json",
+      "https://127.0.1.2.3.nip.io/feed.json",
+      "http://127.evil.com:5199/feed.json",
+      "http://127.0.0.1.nip.io/feed.json",
+      "http://127.0.0.256/feed.json",
+    ]) {
+      expect(isLocalUpdateFeed(u), u).toBe(false)
+    }
+    // 边界:127/8 里的合法点分四段仍接受
+    for (const u of ["http://127.0.0.1/feed.json", "http://127.255.255.254:8080/feed.json"]) {
+      expect(isLocalUpdateFeed(u), u).toBe(true)
+    }
+  })
 })
 
 // Linux 版:同一个 release 以后会同时放 Windows 与 Linux 的包。客户端「zip 优先」,名字里带 workshop 的
@@ -427,9 +443,25 @@ describe("码云分卷(v1.2.90 起):认卷、拼包", () => {
     expect(one).toContain("outFailed")
     expect(one).toContain("waitDrain()")
     expect(one).toContain("out.end((err)")
+    // K22:失效 HTTP_PROXY 下下载也要像 fetchJSON / probeSourceSpeed 一样换 proxy:'' 重试,
+    // 首次 fetch 放 try/catch + 连接/响应头超时(AbortController),取消信号贯穿读循环
+    expect(one).toContain('for (const opt of [{}, { proxy: "" }])')
+    expect(one).toContain("new AbortController()")
+    expect(one).toContain("clearTimeout(headTimer)")
+    expect(one).toContain("catch (e)")
+    expect(one).toContain("下载连接超时")
+    expect(one).toContain('new Error("已取消下载")')
+    expect(one).toContain("cancelSignal.addEventListener")
+    expect(one).toContain("if (!r.ok || !r.body)")
+    // 新的首 fetch 必须在 try 里(旧代码是裸 await fetch,代理拒绝直接抛出去、不会走 proxy:'' 重试)
+    const fetchAt = one.indexOf("await fetch(")
+    const tryAt = one.indexOf("try {")
+    expect(tryAt).toBeGreaterThan(0)
+    expect(tryAt).toBeLessThan(fetchAt)
     // 安装链没起来时要接住那个 error 事件(不接的话工坊带着未捕获异常退出;分卷演练里撞到过)
     const apply = between("function scheduleApply(filePath, kind", "async function runUpdate()")
-    expect(apply).toContain('child.on("error", (e) => console.warn("[wb-studio] 安装链没有启动:"')
+    expect(apply).toContain('child.on("error"')
+    expect(apply).toContain("[wb-studio] 安装链没有启动:")
     // v1.2.94:瘦身包失败回退完整安装包 —— 只换用已验签清单的 full 顶层字段,并重置 trustSize/total/received
     const run = between("async function runUpdate()", "// 断点续装的武装")
     expect(run).toContain('updateTracks.chosen === "slim"')

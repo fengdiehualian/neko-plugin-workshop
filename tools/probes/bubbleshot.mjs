@@ -1,10 +1,16 @@
 /**
  * bubbleshot - 验证成功气泡底色随主题变化 + 截图
+ * 目标:默认是 tools/probes/paths.cjs 的隔离测试实例(WB_TEST_URL 或 http://127.0.0.1:5199);
+ *       真实工坊端口 5099 会被 P.guardTarget() 直接拒绝(退出码 2)。
  */
 import { spawn } from "node:child_process"
 import { existsSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { setTimeout as sleep } from "node:timers/promises"
 
+const require = createRequire(import.meta.url)
+const P = require("./paths.cjs")
+const TARGET = P.guardTarget()
 const CDP_PORT = 9339
 const browser = ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find((p) => existsSync(p))
 const proc = spawn(browser, [
@@ -16,7 +22,7 @@ let version = null
 for (let i = 0; i < 40; i++) {
   try { version = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json(); break } catch { await sleep(500) }
 }
-const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent("http://127.0.0.1:5099")}`, { method: "PUT" })).json()
+const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(TARGET)}`, { method: "PUT" })).json()
 const ws = new WebSocket(created.webSocketDebuggerUrl)
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 let msgId = 0

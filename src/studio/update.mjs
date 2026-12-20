@@ -22,9 +22,12 @@ export function stopChildrenScript() {
     "exit 0\r\n"
 }
 
-export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) {
+export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, canExit }) {
   const __dirname = rootDir
   const APP_VERSION = appVersion
+  // 退出前的互斥闸:沙箱正在一键安装部署时,更新安装链与断点续装都不许退出本进程(会把正在跑的部署杀掉)。
+  // 没传(F 的既有单测与别的调用方)一律当作可以退出
+  const canLeave = typeof canExit === "function" ? canExit : () => true
 
   // ---------- 内置更新:共享状态必须放在模块作用域 ----------
   // 这些声明原先写在 createServer 回调里面:每来一个请求就重新生成一份 updateState,
@@ -73,6 +76,8 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
   }
   let updateTimer = null
   let updateRunning = false
+  // 断点续装在查 pending.json / 复核哈希的这段时间里置真:snapshot().running 与一键部署的预检据此互斥
+  let resumeBusy = false
   // 下载取消闸(POST /api/update {action:"cancel"} 置位并 abort):downloadOne 的 fetch 与读循环挂同一 signal,
   // 取消时挂起的 reader.read() 立刻以 AbortError 退出——连接停滞(无新数据)也即时生效,不用等 30s 停滞看门狗。
   // 每次 runUpdate 开始时重建,取消后不换源、状态复位 idle,让界面回到可重试状态
@@ -133,6 +138,8 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
       blockReason: updateState.blockReason,
       checkedAt: updateState.checkedAt,
       hasUpdate: !!updateState.latest && cmpVersion(updateState.latest, updateState.current) > 0,
+      // 更新正在跑,或者断点续装正在检查/复核(一键安装部署的预检据此 429 update_running);追加在末尾,不动既有键序
+      running: !!(updateRunning || resumeBusy),
     }
   }
 
@@ -456,12 +463,44 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
   async function downloadOne(url, dest, solo = true) {
     // 取消信号贯穿 fetch 与读循环:abort 时挂起的 read() 立即退出,不必等停滞看门狗兜底
     const cancelSignal = updateCancelFlag && updateCancelFlag.ctrl ? updateCancelFlag.ctrl.signal : undefined
-    let res = await fetch(url, { headers: { "user-agent": "neko-workshop/" + APP_VERSION }, redirect: "follow", signal: cancelSignal })
-    if (!res.ok || !res.body) {
-      // 代理挡了直连/大文件时,换绕过代理再试一次
-      res = await fetch(url, { headers: { "user-agent": "neko-workshop/" + APP_VERSION }, redirect: "follow", proxy: "", signal: cancelSignal })
+    const headers = { "user-agent": "neko-workshop/" + APP_VERSION }
+    // 环境里可能有失效的 HTTP_PROXY(公司代理/加速器残留):它会让 fetch 直接抛错,或者一直挂着等响应头。
+    // 与 fetchJSON / probeSourceSpeed 同一个口径:每次尝试都放 try/catch 并挂连接/响应头超时,
+    // 先按默认走,网络异常、非 2xx、没有 body 都换显式 proxy:"" 绕过代理再试一次。
+    let res = null
+    let lastErr = null
+    let onDone = null
+    for (const opt of [{}, { proxy: "" }]) {
+      if (cancelSignal && cancelSignal.aborted) throw new Error("已取消下载")
+      const ctrl = new AbortController()
+      const onCancel = () => { try { ctrl.abort() } catch {} }
+      if (cancelSignal) cancelSignal.addEventListener("abort", onCancel, { once: true })
+      let timedOut = false
+      const headTimer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch {} }, 30000)
+      try {
+        const r = await fetch(url, { ...opt, headers, redirect: "follow", signal: ctrl.signal })
+        clearTimeout(headTimer)
+        if (!r.ok || !r.body) {
+          try { const p = r.body && r.body.cancel && r.body.cancel(); if (p && p.catch) p.catch(() => {}) } catch {}
+          lastErr = new Error("下载失败 HTTP " + r.status)
+          if (cancelSignal) cancelSignal.removeEventListener("abort", onCancel)
+          continue
+        }
+        // 响应头已到:看门狗撤掉(后面的读循环有 30 秒停滞看门狗);取消监听保留到读完(或本次尝试失败),
+        // 用户点取消时 abort 让挂着的 reader.read() 立刻退出
+        res = r
+        onDone = () => { if (cancelSignal) cancelSignal.removeEventListener("abort", onCancel) }
+        break
+      } catch (e) {
+        clearTimeout(headTimer)
+        if (cancelSignal) cancelSignal.removeEventListener("abort", onCancel)
+        if (cancelSignal && cancelSignal.aborted) throw new Error("已取消下载")
+        lastErr = timedOut
+          ? new Error("下载连接超时(30 秒没有响应)")
+          : new Error("下载失败:" + String((e && e.message) || e))
+      }
     }
-    if (!res.ok || !res.body) throw new Error("下载失败 HTTP " + res.status)
+    if (!res) throw lastErr || new Error("下载失败")
     // 进度分母兜底:清单没给 size、资产声明也为空(码云 latest 的常态)时,用首响应的 content-length。
     // 只做显示:content-length 与 release API 报的字节数不同源(重定向那一跳尤其如此),完整性仍由 SHA256 硬校验把关。
     // 分卷(solo 为 false)时这里不设分母 —— 那只是其中一卷的长度,当分母会让进度条第一卷就冲到 100%;
@@ -517,6 +556,7 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
         if (!out.write(Buffer.from(value))) await Promise.race([waitDrain(), outFailed])
       }
     } finally {
+      if (onDone) onDone()
       // reader.cancel() 返回 Promise:流已因 abort/停滞出错时会以 rejection 收场,
       // try/catch 接不住异步拒绝(实测 abort 取消后 bun 会报 unhandled rejection),必须 .catch
       try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {}
@@ -645,6 +685,12 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
   async function resumePendingUpdate() {
     // 非 Windows 没有安装链,也就没有什么可续的:什么都不做(runtime/update 里就算留着 pending.json 也不碰)
     if (process.platform !== "win32") return
+    // 沙箱正在一键安装部署:现在续装会把工坊退出、把正在跑的部署杀掉 —— 先不碰 pending.json,留到下次启动再续
+    if (!canLeave()) {
+      console.log("[wb-studio] 断点续装暂停:沙箱正在安装部署")
+      return
+    }
+    resumeBusy = true
     try {
       const p = join(UPDATE_DIR, "pending.json")
       if (!existsSync(p)) return
@@ -655,11 +701,26 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
         rmSync(UPDATE_DIR, { recursive: true, force: true })
         return
       }
-      // v1.2.94:瘦身包(zip)解压覆盖若多次续装仍失败(文件被 _zcode/_py 等子进程占用等),
-      // 不再无限重试 —— 丢弃待装包并记下版本,下一次「检查更新」改走完整安装包
-      if (j.kind === "zip" && (Number(j.attempts) || 0) >= 2) {
-        console.warn("[wb-studio] 程序更新包连续解压失败,已丢弃待装包;下一次检查更新将改用完整安装包")
-        rememberSlimApplyFailed(j.version)
+      // 续装次数上限(zip 与 exe 都算):连续多次续装仍失败就放弃自动安装、丢弃待装包并说明原因,
+      // 不再让每次启动都调度安装器然后退出工坊(进程树被杀/文件被占用/安装器失败会无限循环)
+      const attempts = Number(j.attempts) || 0
+      if (attempts >= 2) {
+        if (j.kind === "zip") {
+          // v1.2.94:瘦身包(zip)解压覆盖若多次续装仍失败(文件被 _zcode/_py 等子进程占用等),
+          // 不再无限重试 —— 丢弃待装包并记下版本,下一次「检查更新」改走完整安装包
+          console.warn("[wb-studio] 程序更新包连续解压失败,已丢弃待装包;下一次检查更新将改用完整安装包")
+          rememberSlimApplyFailed(j.version)
+        } else {
+          // exe 安装器失败:以前没有上限,每次启动 resumePendingUpdate 都会再调度安装器再退出工坊。
+          // 现在丢弃待装包并把原因写进更新状态,让界面提示用户手动安装
+          let detail = ""
+          try { detail = readFileSync(join(UPDATE_DIR, "apply-failed.log"), "utf8").trim().slice(0, 200) } catch {}
+          console.warn("[wb-studio] 安装程序连续 " + attempts + " 次没有完成安装,已放弃自动更新" + (detail ? "(" + detail + ")" : "") + ";请到发布页手动下载安装包")
+          updateState.latest = String(j.version)
+          updateState.phase = "error"
+          updateState.error = `自动更新 v${j.version} 没有完成安装(安装程序已重试 ${attempts} 次仍未成功)。` +
+            `请到发布页手动下载新的安装包:https://github.com/${GH_REPO}/releases(打不开就用码云:https://gitee.com/${GITEE_REPO}/releases)`
+        }
         rmSync(UPDATE_DIR, { recursive: true, force: true })
         return
       }
@@ -676,9 +737,16 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
       updateState.kind = j.kind === "zip" ? "zip" : "exe"
       updateState.verified = true
       updateState.actualSha = String(got)
+      // 读文件/复核哈希期间沙箱可能刚开始安装部署:交给 scheduleApply 之前再查一次
+      if (!canLeave()) {
+        console.log("[wb-studio] 断点续装暂停:沙箱正在安装部署")
+        return
+      }
       scheduleApply(exe, updateState.kind, (Number(j.attempts) || 0) + 1)
     } catch (e) {
       console.warn("[wb-studio] 断点续装检查失败:", (e && e.message) || e)
+    } finally {
+      resumeBusy = false
     }
   }
 
@@ -700,12 +768,21 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
       console.warn("[wb-studio] scheduleApply 被拒绝:verified=false", filePath)
       return
     }
+    // 兜底闸三:沙箱正在一键安装部署时不许走安装链(它要退出本进程,会把正在跑的部署杀掉)。
+    // 正常路径在 runUpdate 进门、resumePendingUpdate 进门与调用这里之前都拦了,这里防的是以后新增调用方
+    if (!canLeave()) {
+      updateState.phase = "idle"
+      console.warn("[wb-studio] scheduleApply 被拒绝:沙箱正在安装部署")
+      return
+    }
     const helper = join(UPDATE_DIR, "apply-update.cmd")
     const sys = "%SystemRoot%\\System32"
     // 瘦身包(zip)解压前停掉本文件夹里残留的子进程(与 install.cmd :stop_workshop 同一个思路,只管可执行文件在
     // 安装目录里的那些:_zcode\\node.exe、_py\\python.exe 等),否则占着文件时 tar 覆盖会失败。
     // 写成独立的 .ps1(纯 ASCII,无引号/百分号转义问题),找不到 PowerShell 也无妨,后续 tar 照常按 errorlevel 处理。
     const stopScript = join(UPDATE_DIR, "stop-children.ps1")
+    // exe 分支装完要核对的版本号:只留版本号字符,免得拼进批处理/命令行时带进特殊字符
+    const targetVersion = String(updateState.latest || "").replace(/[^0-9A-Za-z._-]/g, "")
     const apply =
       kind === "zip"
         ? [
@@ -722,12 +799,31 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
             ")",
             `"${sys}\\cmd.exe" /c start "" "${join(__dirname, "start.cmd")}"`,
           ]
-        : [`"${sys}\\cmd.exe" /c start "" /wait "${filePath}"`]
+        : [
+            // 整包 Setup.exe:直接调用。批处理里 cmd 会等 GUI 程序退出并把退出码放进 errorlevel
+            // (经 cmd /c start "" /wait 包一层拿不到退出码,失败也成了 0);装完还要核对 package.json
+            // 的版本真的变成目标版本(同版本重装走不到这里)才算成功。失败时不删 setup.exe / pending.json,
+            // 留着由下次启动的 resumePendingUpdate 续装,并在续装次数上限后放弃并提示手动安装
+            `"${filePath}"`,
+            `set "APPLY_RC=%errorlevel%"`,
+            `if not "%APPLY_RC%"=="0" goto apply_failed`,
+            `set "NEKO_PKG_JSON=${join(__dirname, "package.json")}"`,
+            `set "NEKO_TARGET_VER=${targetVersion}"`,
+            `"${sys}\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { if ([string](Get-Content -Raw -LiteralPath $env:NEKO_PKG_JSON | ConvertFrom-Json).version -eq $env:NEKO_TARGET_VER) { exit 0 } else { exit 1 } } catch { exit 1 }"`,
+            `if errorlevel 1 goto apply_failed`,
+            "goto apply_done",
+            ":apply_failed",
+            `echo setup installer did not complete: exit code %APPLY_RC% > "${join(UPDATE_DIR, "apply-failed.log")}"`,
+            "exit /b 1",
+            ":apply_done",
+          ]
     if (kind === "zip") {
       writeFileSync(stopScript, stopChildrenScript(), "ascii")
     }
     const lines = [
       "@echo off",
+      // 批处理按当前控制台代码页解码:先切到 UTF-8,下面写进脚本的中文安装路径(目录/用户名)才不会被截断写坏
+      `"%SystemRoot%\\System32\\chcp.com" 65001 >nul`,
       "setlocal",
       "set /a n=0",
       ":wait",
@@ -745,11 +841,14 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
       ":apply",
       `del /f /q "%TEMP%\\neko_upd_chk.tmp" >nul 2>&1`,
       ...apply,
+      // 只有安装/解压成功才会走到这里:清理待装包与 pending.json;失败路径在上面 exit /b 1,留着续装
       `del /f /q "${filePath}" >nul 2>&1`,
       `rd /s /q "${UPDATE_DIR}" >nul 2>&1`,
       "exit /b 0",
     ]
-    writeFileSync(helper, lines.join("\r\n") + "\r\n", "ascii")
+    // 必须以 UTF-8 写盘(配合上面的 chcp 65001):ascii 编码会把中文路径截成乱码字节,路径写坏后
+    // tar/安装器全都找不到文件,而且失败清理那几行也跟着对不上路径,留下 pending.json 造成每次启动都退出
+    writeFileSync(helper, lines.join("\r\n") + "\r\n", "utf8")
     // 断点续装凭证:安装链万一没跑成(进程树被杀/管道卡死等),下次启动凭它自愈,不用让用户重新下
     try {
       writeFileSync(join(UPDATE_DIR, "pending.json"), JSON.stringify({
@@ -757,19 +856,65 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer }) 
         verified: true, writtenAt: Date.now(), attempts: Number(attempts) || 0,
       }))
     } catch {}
-    const child = spawn("cmd.exe", ["/c", helper], { detached: true, stdio: "ignore", cwd: __dirname, windowsHide: true })
-    child.unref()
-    // 安装链没起来时(极端情况:PATH 里找不到 cmd.exe)记一行。不接这个 error 事件的话它是个没人处理的异常,
-    // 工坊会带着未捕获异常退出;接住以后走下面正常的退出流程,下次启动由 resumePendingUpdate 续装
-    child.on("error", (e) => console.warn("[wb-studio] 安装链没有启动:", (e && e.message) || e))
-    updateState.phase = kind === "zip" ? "extracting" : "applying"
-    console.log("[wb-studio] 更新包已就绪,退出后由安装器接管:", filePath)
-    // 给前端留出最后一次状态轮询的时间,再退出(bun.exe 解锁后安装器/解压才能覆盖文件)
-    setTimeout(() => {
+    let launchFailed = false
+    let launcherReady = false
+    let gracePassed = false
+    const markLaunchFailed = (why) => {
+      if (launchFailed) return
+      launchFailed = true
+      updateState.phase = "error"
+      updateState.error = "更新安装链没有跑起来(" + why + "),已取消本次自动安装;请到发布页手动下载新的安装包"
+      console.warn("[wb-studio] 安装链没有启动:", why)
+      try { rmSync(UPDATE_DIR, { recursive: true, force: true }) } catch {}
+    }
+    const maybeExit = () => {
+      if (launchFailed || !launcherReady || !gracePassed) return
+      // 给前端留出最后一次状态轮询的时间,再退出(bun.exe 解锁后安装器/解压才能覆盖文件)
       try { stopEngine() } catch {}
       try { closeServer() } catch {}
       setTimeout(() => process.exit(0), 300)
-    }, 1500)
+    }
+    // 启动安装链:
+    // · 安装目录是纯 ASCII 时照旧 detached 起 cmd.exe(helper 自身等 bun.exe 退出再动手);
+    // · 含非 ASCII 字符(中文用户名/安装目录)时不能这样起:Bun 在 Windows 上 detached spawn 非 ASCII 参数/cwd
+    //   会把路径写坏(直接「找不到路径」),而且 detached 的 cmd 没有控制台,chcp 65001 不生效、UTF-8 的 helper
+    //   里中文路径会按 OEM 代码页解坏。改用 PowerShell 的 -EncodedCommand(纯 ASCII 参数,脚本 UTF-16)调
+    //   Start-Process -WindowStyle Hidden 启动 helper:新进程有隐藏控制台(代码页切换生效)且独立于本进程,
+    //   工坊退出后它继续等 bun.exe 退出再解压 / 跑安装器。
+    const nonAsciiRoot = /[^\x00-\x7F]/.test(__dirname)
+    let child = null
+    let launchTimer = null
+    if (!nonAsciiRoot) {
+      child = spawn("cmd.exe", ["/c", helper], { detached: true, stdio: "ignore", cwd: __dirname, windowsHide: true })
+      child.unref()
+      launcherReady = true // 启动命令已发出;helper 自己会等本进程退出
+      // 安装链没起来/提前失败时接住事件,不跟着退出工坊,而是停在 error 状态给出提示
+      child.on("error", (e) => markLaunchFailed((e && e.message) || String(e)))
+      child.on("exit", (code) => { if (code !== 0 && code !== null) markLaunchFailed("安装脚本提前退出,退出码 " + code) })
+    } else {
+      const psScript = "try { Start-Process -FilePath '" + helper.replace(/'/g, "''") + "' -WindowStyle Hidden -ErrorAction Stop; exit 0 } catch { exit 1 }"
+      const psEncoded = Buffer.from(psScript, "utf16le").toString("base64")
+      const psExe = (process.env.SystemRoot || "C:\\Windows") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+      child = spawn(psExe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncoded],
+        { stdio: "ignore", cwd: __dirname, windowsHide: true })
+      child.unref()
+      child.on("error", (e) => { if (launchTimer) clearTimeout(launchTimer); markLaunchFailed((e && e.message) || String(e)) })
+      child.on("exit", (code) => {
+        if (launchTimer) clearTimeout(launchTimer)
+        if (code === 0) {
+          launcherReady = true
+          maybeExit()
+        } else {
+          markLaunchFailed("安装链启动器退出码 " + code)
+        }
+      })
+      // 启动器最多给 30 秒;超时按失败处理,不退出工坊
+      launchTimer = setTimeout(() => { if (!launcherReady) markLaunchFailed("启动安装链超时") }, 30000)
+      launchTimer.unref?.()
+    }
+    updateState.phase = kind === "zip" ? "extracting" : "applying"
+    console.log("[wb-studio] 更新包已就绪,退出后由安装器接管:", filePath)
+    setTimeout(() => { gracePassed = true; maybeExit() }, 1500)
   }
 
   async function runUpdate() {

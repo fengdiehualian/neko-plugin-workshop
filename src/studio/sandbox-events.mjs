@@ -670,6 +670,141 @@ export function judgeSandboxServiceOp(state, proc) {
   }
 }
 
+// ---------------------------------------------------------------- 一键安装部署的结论(二期)
+
+/** 一键安装部署的五个步骤,先后固定:取 forge → 环境检查 → 取源码 → 同步源码 → 装依赖。
+ *  key 是执行链里的阶段名(doctor / prepare / sync / install 就是 forge 的子命令名;pull-forge 是工坊自己的取 forge 脚本),
+ *  name 是界面上的名字。 */
+export const SANDBOX_SETUP_STEPS = [
+  { key: "pull-forge", name: "取 forge" },
+  { key: "doctor", name: "环境检查" },
+  { key: "prepare", name: "取源码" },
+  { key: "sync", name: "同步源码" },
+  { key: "install", name: "装依赖" },
+]
+
+/** 五个步骤在界面上的名字:键是阶段名,值与 SANDBOX_SETUP_STEPS 的 name 一致。 */
+export const SANDBOX_SETUP_LABELS = {
+  "pull-forge": "取 forge",
+  doctor: "环境检查",
+  prepare: "取源码",
+  sync: "同步源码",
+  install: "装依赖",
+}
+
+/** 一键部署计划里每一步的状态 → 图标、文字。图标与文字成对给出,进度条不只靠图标或颜色区分:
+ *  pending 待开始 / running 进行中 / ok 完成 / fail 失败 / skipped 已跳过 / cancelled 已取消 / not_run 未执行。 */
+export const SANDBOX_SETUP_STEP_STATES = {
+  pending: { icon: "○", label: "待开始" },
+  running: { icon: "⏳", label: "进行中" },
+  ok: { icon: "✓", label: "完成" },
+  fail: { icon: "✕", label: "失败" },
+  skipped: { icon: "⏭", label: "已跳过" },
+  cancelled: { icon: "⏹", label: "已取消" },
+  not_run: { icon: "·", label: "未执行" },
+}
+
+/** 一键安装部署的结论 id → 文字、图标(judgeSandboxSetup 的返回用)。六种的文字、图标互不相同。 */
+const SETUP_VERDICTS = {
+  running: { label: "进行中", icon: "⏳" },
+  spawn_failed: { label: "安装脚本没起来", icon: "🚫" },
+  timed_out: { label: "等太久了", icon: "💔" },
+  cancelled: { label: "已取消", icon: "⏹" },
+  done: { label: "部署完成", icon: "✅" },
+  failed: { label: "没成功", icon: "😢" },
+}
+
+/** 一键安装部署的结论。只有页面用,后端不拿它做判断。
+ *  state 是页面喂过这次安装部署事件行的状态;proc 是后端给页面的操作对象(POST /api/sandbox/setup 应答里的 op,
+ *  或轮询应答里的 run —— 形状同试运行的进程状态,多 kind: "setup"、mode、warnings、plan)。
+ *  缺的字段按「没有」处理:proc 不是对象按 {},缺 plan 按 [],GET /api/sandbox/setup 的精简 op 只有 alive/plan 等几个键。
+ *  结论按下面的顺序判,先中先得(把 timed_out / cancelled 放在通用失败之前,免得同时带着 stageAborted 的它们被当成普通失败):
+ *    running         proc.alive
+ *    spawn_failed    proc.spawnError 非空:脚本根本没起来
+ *    timed_out       proc.timedOut 为真
+ *    cancelled       proc.stopped 为真,或计划里有取消掉的步骤
+ *    failed          计划里有失败的步骤,或后端记了 stageAborted(取完 forge / 取完源码后的复核失败也算在这里,即使事件是 ok、退出码是 0)
+ *    done            计划非空且每一步都是完成 / 已跳过
+ *    failed          其余兜底(没执行完就结束了、步骤状态对不上)
+ *  返回一份新的结论对象,不改 state 和 proc:
+ *    id、label、icon             上面那张表(SETUP_VERDICTS)
+ *    mode                        后端记的模式(cloned / external);没有是 null
+ *    stage、stageLabel           后端记的当前(或最后)阶段名和界面名字;没有是空串
+ *    failedStep、failedStepLabel 计划里第一个失败/取消的步骤名和界面名字;没有是空串
+ *    status、exitCode、detail     那一步最后一条事件里的状态、退出码、说明;没有就是 null(取不到事件时 detail 是 null,
+ *                                页面可看 stderr 的最后一条非空行)
+ *    procExitCode                后端记下的进程退出码;没有是 null
+ *    aborted                     后端记的 stageAborted;没有是空串
+ *    spawn                       后端记的 spawnError;没有是空串
+ *    plan                        计划快照(每步 name / label / state / skipReason / startedAt / endedAt / exitCode / detail) */
+export function judgeSandboxSetup(state, proc) {
+  const s = state || createSandboxState()
+  const p = proc && typeof proc === "object" ? proc : {}
+  const steps = Array.isArray(p.plan) ? p.plan.filter((x) => x && typeof x === "object") : []
+  const aborted = typeof p.stageAborted === "string" ? p.stageAborted : ""
+  const stage = typeof p.stage === "string" ? p.stage : ""
+  const hasFailStep = steps.some((x) => x.state === "fail")
+  const hasCancelStep = steps.some((x) => x.state === "cancelled")
+  const allOkOrSkipped = steps.length > 0 && steps.every((x) => x.state === "ok" || x.state === "skipped")
+  const cancelled = p.stopped === true || hasCancelStep
+  let id
+  if (p.alive === true) id = "running"
+  else if (p.spawnError) id = "spawn_failed"
+  else if (p.timedOut === true) id = "timed_out"
+  else if (cancelled) id = "cancelled"
+  else if (hasFailStep || aborted) id = "failed"
+  else if (allOkOrSkipped) id = "done"
+  else id = "failed"
+  const meta = SETUP_VERDICTS[id]
+  const failedRec = steps.find((x) => x.state === "fail" || x.state === "cancelled") || null
+  const failedName = failedRec && typeof failedRec.name === "string" && failedRec.name
+    ? failedRec.name
+    : (id !== "running" && id !== "done" && stage ? stage : "")
+  const failedStepLabel = failedName
+    ? (failedRec && typeof failedRec.label === "string" && failedRec.label
+      ? failedRec.label
+      : (lookup(SANDBOX_SETUP_LABELS, failedName) || failedName))
+    : ""
+  let focus = failedName || stage
+  if (!focus) {
+    const seenStep = [...steps].reverse().find((x) => typeof x.state === "string" && x.state !== "pending" && x.state !== "not_run")
+    focus = seenStep && typeof seenStep.name === "string" ? seenStep.name : (steps[0] && typeof steps[0].name === "string" ? steps[0].name : "")
+  }
+  const rec = focus ? lastLineOf(s, (l) => l.kind === "event" && (l.step === focus || l.stage === focus)) : null
+  const ev = rec ? rec.ev : {}
+  const plan = steps.map((x) => {
+    const name = typeof x.name === "string" ? x.name : ""
+    const label = typeof x.label === "string" && x.label ? x.label : (lookup(SANDBOX_SETUP_LABELS, name) || name)
+    return {
+      name,
+      label,
+      state: typeof x.state === "string" && Object.prototype.hasOwnProperty.call(SANDBOX_SETUP_STEP_STATES, x.state) ? x.state : "pending",
+      skipReason: strOr(x.skipReason, ""),
+      startedAt: intOr(x.startedAt, null),
+      endedAt: intOr(x.endedAt, null),
+      exitCode: intOr(x.exitCode, null),
+      detail: strOr(x.detail, null),
+    }
+  })
+  return {
+    id,
+    label: meta.label,
+    icon: meta.icon,
+    mode: strOr(p.mode, null),
+    stage,
+    stageLabel: stage ? (lookup(SANDBOX_SETUP_LABELS, stage) || stage) : "",
+    failedStep: failedName,
+    failedStepLabel,
+    status: rec ? rec.status : null,
+    exitCode: rec ? intOr(ev.exit_code, null) : null,
+    detail: rec ? strOr(ev.detail, null) : null,
+    procExitCode: intOr(p.exitCode, null),
+    aborted,
+    spawn: strOr(p.spawnError, ""),
+    plan,
+  }
+}
+
 // ---------------------------------------------------------------- 运行摘要与运行历史(二期,方案 9.1)
 
 /** 有总结事件(step=run)的只有这四种结论:下面「总结事件里写了什么」那一组字段,也只在这四种结论下才去取 */

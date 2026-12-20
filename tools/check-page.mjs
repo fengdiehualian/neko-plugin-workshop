@@ -5,12 +5,24 @@
 // 整段脚本静默失效(按钮全点不动),而 node --check 只能查语法、查不出「找不到元素」。
 // 这里用无头 Chrome 真加载页面、真派发点击/回车,再看 DOM 与请求,逐项给结论。
 //
-// 用法:
-//   node tools/check-page.mjs                     # 默认 http://127.0.0.1:5199
-//   node tools/check-page.mjs --url http://127.0.0.1:5099
-//   node tools/check-page.mjs --chrome "C:\...\chrome.exe" --verbose
+// 用法(目标必须是隔离实例;真实安装实例端口 5099 会被拒绝):
+//   node tools/check-page.mjs                       # 默认 http://127.0.0.1:5199(隔离测试实例,见 tools/probes/paths.cjs)
+//   node tools/check-page.mjs --url http://127.0.0.1:5199 --chrome "C:\...\chrome.exe" --verbose
+//   node tools/check-page.mjs --mutate              # 额外跑会改写隔离实例的用例(见下「写副作用」)
 //
-// 退出码:0=全绿;1=有失败项;2=环境问题(起不来浏览器/连不上服务)
+// 目标保护:目标端口若是真实工坊的默认端口 5099(用户安装实例,见 src/studio/config.mjs),
+// 无论是 --url 传的还是默认值,直接拒绝并以退出码 2 结束,不会连它、点它、写它。
+// 只能对隔离实例(默认 5199;或用 --url 显式指定一个隔离实例地址)运行。
+//
+// 写副作用(重要):
+//   · 不加 --mutate:只跑不改写持久化数据的只读页面用例(另有几项校验类 POST 会发出去:
+//     空 /api/task、无令牌 /api/task、/api/stop、非法值 /api/experts、非法地址 PUT /api/apis、/api/probe_models 探测)。
+//   · 加 --mutate 后,页面侧会真实改写目标隔离实例:长期记忆增删、底座切到 ZCode 并持久化 userPicked 后再切回、
+//     运行参数保存/恢复默认、手动压缩当前会话、专家团开关与成员绑定、字体/字号与上下文容量写库、
+//     新建/编辑/删除测试 API、新建/归档/重命名/删除侧栏会话、思考强度档位落库等;
+//     服务端 5b 段还会临时增删 API/记忆/会话。只允许对隔离实例使用。
+//
+// 退出码:0=全绿;1=有失败项;2=环境问题(起不来浏览器/连不上服务/目标端口被拒绝)
 
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
@@ -20,7 +32,53 @@ import { request as httpRequest, createServer as createHttpServer } from "node:h
 
 // 本机服务探测走 node:http 直连:undici 的 fetch 会受 http_proxy 环境影响,
 // 在装了代理的机器上连 127.0.0.1 也要绕一圈(实测 2.7s),超时容易误判成"服务没起来"
-const U = new URL((process.argv.find((a) => a.startsWith("http")) || "http://127.0.0.1:5199"))
+
+// ---------- 0. 命令行参数与目标保护(在任何网络/浏览器动作之前) ----------
+// 真实工坊默认端口(用户安装实例):本脚本会改写目标实例(尤其 --mutate),目标绝不允许指向它。
+const REAL_PORT = 5099
+const DEFAULT_URL = "http://127.0.0.1:5199"
+const C = { g: "\x1b[32m", r: "\x1b[31m", y: "\x1b[33m", d: "\x1b[2m", x: "\x1b[0m" }
+const argv = process.argv.slice(2)
+const arg = (k, d) => {
+  const i = argv.indexOf("--" + k)
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : d
+}
+// 目标地址守卫(参照 tools/probes/sandbox-shot.mjs 的 assertNotReal):5099 真实实例直接拒绝。
+function assertTargetIsIsolated(raw) {
+  let u
+  try { u = new URL(String(raw)) } catch { throw new Error("目标不是合法的 URL:" + JSON.stringify(raw)) }
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("目标必须是 http/https 地址:" + raw)
+  const port = Number(u.port || (u.protocol === "https:" ? 443 : 80))
+  if (port === REAL_PORT) {
+    throw new Error(`目标 ${raw} 是真实工坊的端口 ${REAL_PORT}(用户安装实例)。本脚本会改写目标实例(尤其 --mutate),` +
+      `已拒绝执行;请改用隔离实例(默认 ${DEFAULT_URL},或用 --url 显式指定隔离实例 URL)`)
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
+    throw new Error(`目标 ${raw} 不是本机回环地址,拒绝执行(只允许隔离实例 ${DEFAULT_URL})`)
+  }
+  return u
+}
+let U = null
+let BASE = ""
+try {
+  const rawTarget = (() => {
+    const i = argv.indexOf("--url")
+    if (i >= 0) {
+      const v = argv[i + 1]
+      if (!v || v.startsWith("--")) throw new Error("--url 需要给出隔离实例地址")
+      return v
+    }
+    return argv.find((a) => /^https?:\/\//i.test(a)) || DEFAULT_URL
+  })()
+  U = assertTargetIsIsolated(rawTarget)
+  BASE = rawTarget.replace(/\/$/, "")
+} catch (e) {
+  console.error(`${C.r}✗ ${e.message}${C.x}`)
+  process.exit(2)
+}
+const MUTATE = argv.includes("--mutate")
+
 function localReq(path, { method = "GET", body = null, timeout = 20000, host = U.hostname, port = U.port || 80, headers = {} } = {}) {
   return new Promise((resolve) => {
     const h = { ...headers }
@@ -42,12 +100,6 @@ function localReq(path, { method = "GET", body = null, timeout = 20000, host = U
   })
 }
 
-const argv = process.argv.slice(2)
-const arg = (k, d) => {
-  const i = argv.indexOf("--" + k)
-  return i >= 0 && argv[i + 1] ? argv[i + 1] : d
-}
-const BASE = (arg("url", "http://127.0.0.1:5199")).replace(/\/$/, "")
 const VERBOSE = argv.includes("--verbose")
 const CHROME = arg("chrome", [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -57,7 +109,6 @@ const CHROME = arg("chrome", [
 ].find((p) => existsSync(p)) || "")
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const C = { g: "\x1b[32m", r: "\x1b[31m", y: "\x1b[33m", d: "\x1b[2m", x: "\x1b[0m" }
 
 // ---------- 0. 服务活不活 ----------
 {
@@ -552,6 +603,9 @@ result = await evalJs(`(async () => {
   const R = [];
   const pass = (n, d = '') => R.push({ name: n, ok: true, detail: d });
   const fail = (n, d = '') => R.push({ name: n, ok: false, detail: d });
+  // 写实例的页面用例统一由 --mutate 打开(默认只跑只读用例);跳过的项记 skip:true,不算失败
+  const ALLOW_WRITE = ${MUTATE};
+  const skipWrite = (name) => R.push({ name, ok: true, skip: true, detail: '未加 --mutate(会写实例),跳过' });
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => [...document.querySelectorAll(s)];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -737,7 +791,7 @@ result = await evalJs(`(async () => {
     lookShown && apiShown ? pass('设置面板 分类标签切换', tabs.length + ' 个标签') : fail('设置面板 分类标签切换', 'look=' + lookShown + ' api=' + apiShown);
   } else fail('设置面板 分类标签', '只有 ' + tabs.length + ' 个');
 
-  // 11.5) 长期记忆:页签能开、能加、能删(状态以服务端为准,DOM 只验证渲染)
+  // 11.5) 长期记忆:页签能开、能加、能删(状态以服务端为准,DOM 只验证渲染;写实例:增删 /api/memory → 只在 --mutate 跑)
   const memTab = tabs.find((x) => x.dataset && x.dataset.tab === 'mem');
   const wbWait = async (fn, ms = 4000) => {
     const t0 = Date.now();
@@ -751,7 +805,8 @@ result = await evalJs(`(async () => {
     const j = await (await fetch('/api/memory')).json();
     return ((j || {}).items || []).length;
   };
-  if (memTab) {
+  if (!ALLOW_WRITE) skipWrite('长期记忆 页签/添加/删除(写实例)');
+  else if (memTab) {
     memTab.click();
     const shown = await wbWait(() => {
       const el = $('#tab-mem');
@@ -782,8 +837,9 @@ result = await evalJs(`(async () => {
     tabs[0].click(); await sleep(50);
   } else fail('长期记忆页签', '找不到 data-tab=mem');
 
-  // 11.5) 底座页:OpenCode / ZCode 可切换,保存即生效
-  {
+  // 11.5) 底座页:OpenCode / ZCode 可切换,保存即生效(写实例:POST /api/backend 会持久化 userPicked → 只在 --mutate 跑)
+  if (!ALLOW_WRITE) skipWrite('底座切换/切回/竞态回归(写实例)');
+  else {
     const baseTab = tabs.find((x) => x.dataset && x.dataset.tab === 'base');
     baseTab.click(); await sleep(200);
     const shown = getComputedStyle($('#tab-base')).display !== 'none';
@@ -849,6 +905,9 @@ result = await evalJs(`(async () => {
   }
 
   // 11.6) 重试页签:参数独立成页,四个输入能改、能保存、能恢复默认
+  // 写实例:POST /api/retry 保存/恢复默认、#compactSide 会真实压缩当前会话 → 只在 --mutate 跑
+  if (!ALLOW_WRITE) skipWrite('重试页签 保存/恢复默认 + 手动压缩(写实例)');
+  else {
   const runTab = tabs.find((x) => x.dataset && x.dataset.tab === 'run');
   if (runTab) { runTab.click(); await sleep(80); }
   const runShown = !!$('#tab-run') && getComputedStyle($('#tab-run')).display !== 'none';
@@ -910,7 +969,7 @@ result = await evalJs(`(async () => {
     !$('#compactNow') ? pass('设置页旧压缩按钮已移除') : fail('设置页旧压缩按钮已移除', '#compactNow 仍在');
     tabs[0].click(); await sleep(50);
   } else fail('运行参数输入框', [!!tT, !!tS, !!tR, !!tD].join(','));
-
+  }
   // 11.7) 更新页签:面板存在、当前版本可读、能点检查(不发真实下载)
   const updTab = tabs.find((x) => x.dataset && x.dataset.tab === 'update');
   if (updTab) {
@@ -967,6 +1026,10 @@ ${AP_PROBE_SRC}
     exShown && chips.length >= 5 && exBtn
       ? pass('专家团页签 面板/成员名单/开关', '成员 ' + chips.length + ' 人')
       : fail('专家团页签 面板/成员名单/开关', 'shown=' + exShown + ' chips=' + chips.length + ' btn=' + exBtn);
+    // 写实例:POST /api/experts 开关往返、专家调用来源绑定、成员开关 → 只在 --mutate 跑
+    if (!ALLOW_WRITE) {
+      skipWrite('专家团开关/调用来源/成员开关(写实例)');
+    } else {
     // 开关往返:先读当前态,点一下应翻到另一态,再点回原态(别留下污染)
     const j0 = await (await fetch('/api/experts')).json();
     const firstWant = j0.enabled ? '未开启' : '已开启';
@@ -1038,6 +1101,7 @@ ${AP_PROBE_SRC}
         ? pass('专家团 单个成员开关往返', memId)
         : fail('专家团 单个成员开关往返', 'flipped=' + flipped + ' restored=' + restored + ' id=' + memId);
     } else fail('专家团 单个成员开关往返', '没有成员卡片');
+    }
     tabs[0].click(); await sleep(50);
   } else fail('专家团页签', '找不到 data-tab=expert');
 
@@ -1058,7 +1122,9 @@ ${AP_PROBE_SRC}
     localStorage.getItem('wb_theme') !== null ? pass('主题记忆 (localStorage)') : fail('主题记忆', '没有写入');
   } else fail('主题切换', '没有 .themeopt');
 
-  // 12.5) 界面字体与字号:选字体 / 拉字号 / 落库 / 还原
+  // 12.5) 界面字体与字号:选字体 / 拉字号 / 落库 / 还原(写实例:POST /api/ui 改字体/字号 → 只在 --mutate 跑)
+  if (!ALLOW_WRITE) skipWrite('字体与字号 切换/缩放/还原(写实例)');
+  else {
   if (tabs.length > 1) { tabs[1].click(); await sleep(60); }
   const fontChips = $$('.fontopt');
   if (fontChips.length >= 4) {
@@ -1113,6 +1179,7 @@ ${AP_PROBE_SRC}
       ? pass('字体与字号 切换/缩放/还原', '衡水体 + 130% → 默认 + 100%')
       : fail('字体与字号 切换/缩放/还原', 'fam=' + fam.slice(0, 40) + ' cur=' + curOk + ' zoom=' + zoomed + ' label=' + labelOk + ' saved=' + applied + ' back=' + backFam + '/' + backZoom + ' ' + JSON.stringify(saved || {}).slice(0, 80));
   } else fail('字体选项', '只有 ' + fontChips.length + ' 个');
+  }
 
   // 13) 主动测试按钮(只测不存)
   const n4 = calls().filter((c) => c.url.includes('/api/test')).length;
@@ -1134,12 +1201,15 @@ ${AP_PROBE_SRC}
   await sleep(300);
   calls().filter((c) => c.url.includes('/api/stop')).length > n5 ? pass('停止按钮 → /api/stop') : fail('停止按钮', '没发出 /api/stop');
 
-  // 15) 新对话
+  // 15) 新对话(写实例:POST /api/sessions 真建一条会话 → 只在 --mutate 跑)
+  if (!ALLOW_WRITE) skipWrite('新对话按钮 → 新建会话(写实例)');
+  else {
   const n6 = calls().filter((c) => c.url.includes('/api/sessions') && c.method === 'POST').length;
   $('#newbtn').click();
   await sleep(600);
   calls().filter((c) => c.url.includes('/api/sessions') && c.method === 'POST').length > n6
     ? pass('新对话按钮 → 新建会话') : fail('新对话按钮', '没发出建会话请求');
+  }
 
   // 16) 严格校验开关
   const st = $('#strictToggle');
@@ -1184,11 +1254,32 @@ ${AP_PROBE_SRC}
   // 19) 单 API 上下文:行内有 🧠 chip,表单里有 #apiCtx
   $('#apiCtx') ? pass('API 表单含「上下文窗口」字段') : fail('API 表单含「上下文窗口」字段', '找不到 #apiCtx');
   $('#setbtn').click(); await sleep(400);
-  const ctxChip = $('.apirow .ctxchip');
-  ctxChip ? pass('API 行显示上下文 chip', ctxChip.textContent.trim()) : pass('API 行显示上下文 chip', '(当前无 API,跳过)');
+  await wbWait(() => $$('.apirow').length > 0, 2000);
+  {
+    // 空列表时页面渲染一条占位行 .apirow>.ad(「还没有配置…」,没有 .an);真实 API 行一定有 .an 和 .ctxchip(见 main-page.mjs)。
+    // 所以「有真实 API 行却缺 .ctxchip」必须是 fail;只有「确实没有 API(仅占位行)」才跳过。
+    const rows = $$('.apirow');
+    const realRows = rows.filter((r) => r.querySelector('.an'));
+    const withChip = realRows.filter((r) => { const c = r.querySelector('.ctxchip'); return !!(c && (c.textContent || '').trim()); });
+    if (rows.length === 0) {
+      fail('API 行显示上下文 chip', '找不到 .apirow(API 列表没渲染)');
+    } else if (realRows.length === 0) {
+      const placeholder = rows.some((r) => (r.textContent || '').indexOf('还没有配置') >= 0);
+      placeholder
+        ? pass('API 行显示上下文 chip', '(当前无 API,仅占位行,跳过)')
+        : fail('API 行显示上下文 chip', '.apirow 有 ' + rows.length + ' 行但没有一行带 .an(真实 API 行结构变了?)');
+    } else if (withChip.length === realRows.length) {
+      pass('API 行显示上下文 chip', withChip[0].querySelector('.ctxchip').textContent.trim() + (realRows.length > 1 ? ' 等 ' + realRows.length + ' 条' : ''));
+    } else {
+      fail('API 行显示上下文 chip', realRows.length + ' 条 API 行里只有 ' + withChip.length + ' 条带 .ctxchip(缺 ' + (realRows.length - withChip.length) + ' 条)');
+    }
+  }
   $('#setclose').click(); await sleep(100);
 
   // 19.5) 上下文快捷按钮(外观页的全局默认)+ API「仅保存」→ 列表 → 清理
+  // 写实例:点 .ctxpreset 会 POST /api/context 改全局上下文容量;新建/编辑/删除测试 API → 只在 --mutate 跑
+  if (!ALLOW_WRITE) skipWrite('上下文快捷/API 增删改(写实例)');
+  else {
   $('#setbtn').click(); await sleep(300);
   const lookTab = $$('.sptab').find((b) => b.dataset.tab === 'look');
   lookTab && lookTab.click(); await sleep(200);
@@ -1282,6 +1373,7 @@ ${AP_PROBE_SRC}
     } else fail('编辑 API 回填表单/进入编辑模式', '创建临时 API 失败');
   }
   $('#setclose').click(); await sleep(100);
+  }
 
   // 20) 侧边栏会话列表
   const side = $('#slist');
@@ -1303,6 +1395,9 @@ ${AP_PROBE_SRC}
   const sess = async () => (await (await fetch('/api/sessions')).json()).items || [];
   const archCount = async () => (await sess()).filter((s) => s.archived).length;
   const waitFor = async (fn, ms = 3000) => { const t0 = Date.now(); let v = await fn(); while (!v && Date.now() - t0 < ms) { await sleep(150); v = await fn() } return v };
+  // 写实例:归档/取消归档、重命名、删除侧栏第一个会话 → 只在 --mutate 跑
+  if (!ALLOW_WRITE) skipWrite('侧边栏 归档/取消归档/重命名/删除(写实例)');
+  else {
   // 上一轮可能把「归档视图」记进了 localStorage,先归位到对话列表,否则行内只有 📤/🗑
   if ($('#archbtn').classList.contains('on')) { $('#archbtn').click(); await sleep(600); }
 
@@ -1344,10 +1439,13 @@ ${AP_PROBE_SRC}
     calls().filter((c) => c.method === 'DELETE' && c.url.includes('/api/sessions/')).length > n8
       ? pass('侧边栏「删除」→ DELETE') : fail('侧边栏「删除」', '没发出 DELETE');
   } else fail('侧边栏「删除」', '没找到 .del 按钮');
+  }
 
   // 21.5) 会话搜索框:输入即过滤(范围含已归档)、归档命中带徽标+「取消归档」按钮、
   // 点归档命中行直接加载、Esc 清空恢复、搜索中点「查看已归档」清空搜索并切视图
-  {
+  // 写实例:POST /api/sessions 造两条会话再重命名/归档/删除 → 只在 --mutate 跑
+  if (!ALLOW_WRITE) skipWrite('侧边栏会话搜索框(写实例)');
+  else {
     const inp = $('#sessSearch');
     if (!inp) {
       fail('侧边栏会话搜索框', '找不到 #sessSearch');
@@ -1422,7 +1520,9 @@ ${AP_PROBE_SRC}
 
   // 21.6) 思考强度滑杆(v1.2.75 绿→青→蓝改版):真实计算样式 + 档位状态机(填宽/.flow/变速/auto·关静止/拖动即存)
   // CSS 字面量钉在 wb-studio-surface 快照里;这里看浏览器真实渲染与 paintThink 行为,顺带测 /api/think 往返
-  {
+  // 写实例:change 走真实 POST /api/think 落库 → 只在 --mutate 跑
+  if (!ALLOW_WRITE) skipWrite('思考强度滑杆/档位/落库(写实例)');
+  else {
     const bar = $('#thinkbar'), fill = $('#thinkfill'), range = $('#thinkRange'), val = $('#thinkVal');
     if (!bar || !fill || !range || !val) {
       fail('思考强度滑杆', '缺件 bar=' + !!bar + ' fill=' + !!fill + ' range=' + !!range + ' val=' + !!val);
@@ -1682,8 +1782,9 @@ await probe("GET /api/expert-progress", "/api/expert-progress", {}, (s, j) => s 
   await probeOnce("探测 openai 兼容 baseURL+/models", { baseURL: stubBase + "/v1", apiKey: "sk-stub", protocol: "openai" }, "/v1/models")
 }
 
-// ---------- 5b. 单 API 上下文(加 --mutate 才跑:会临时增删测试实例里的 API) ----------
-if (argv.includes("--mutate")) {
+// ---------- 5b. 单 API 上下文(加 --mutate 才跑:会临时增删目标隔离实例里的 API/记忆/会话) ----------
+// --mutate 同时是页面侧写实例用例的总开关(见头部「写副作用」);5b 段服务端直连也归它管。
+if (MUTATE) {
   // 专家团开关往返(真实 POST,结束还原为关)
   {
     const on = await localReq("/api/experts", { method: "POST", body: JSON.stringify({ enabled: true }), timeout: 20000, headers: H })
@@ -1831,19 +1932,21 @@ if (argv.includes("--mutate")) {
 // ---------- 6. 汇总 ----------
 const all = [...result, ...apiChecks]
 const failed = all.filter((r) => !r.ok)
+const skipped = all.filter((r) => r.skip)
 const w = Math.max(...all.map((r) => [...r.name].length)) + 2
 const report = []
 report.push(`== 工坊页面体检 @ ${BASE} ==`, "")
 for (const r of all) {
   const pad = " ".repeat(Math.max(0, w - [...r.name].length))
-  const detail = r.detail && (VERBOSE || !r.ok) ? `  ${r.detail}` : ""
-  report.push(`${r.ok ? "✓" : "✗"} ${r.name}${pad}${detail}`)
+  const detail = r.detail && (VERBOSE || !r.ok || r.skip) ? `  ${r.detail}` : ""
+  report.push(`${r.skip ? "○" : r.ok ? "✓" : "✗"} ${r.name}${pad}${detail}`)
 }
 if (pageErrors.length) {
   report.push("", `页面运行时报错 ${pageErrors.length} 条:`)
   for (const e of pageErrors.slice(0, 8)) report.push("  " + e.split("\n")[0])
 }
-report.push("", `${failed.length ? "失败 " + failed.length + " 项" : "全部通过"} / 共 ${all.length} 项`, "")
+const skipNote = skipped.length ? `(其中跳过 ${skipped.length} 项:会写实例,加 --mutate 才跑)` : ""
+report.push("", `${failed.length ? "失败 " + failed.length + " 项" : "全部通过"} / 共 ${all.length} 项${skipNote}`, "")
 
 const OUT = arg("out", join(process.cwd(), "check-report.txt"))
 try { writeFileSync(OUT, report.join("\n"), "utf8") } catch {}
@@ -1851,6 +1954,7 @@ try { writeFileSync(OUT, report.join("\n"), "utf8") } catch {}
 for (const line of report) {
   if (line.startsWith("✓")) console.log(C.g + "✓" + C.x + line.slice(1))
   else if (line.startsWith("✗")) console.log(C.r + "✗" + C.x + line.slice(1))
+  else if (line.startsWith("○")) console.log(C.y + "○" + C.x + line.slice(1))
   else console.log(line)
 }
 console.log(`${C.d}报告已写入 ${OUT}${C.x}\n`)

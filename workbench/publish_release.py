@@ -30,6 +30,9 @@ GT = ("maple-butterfly-flower-love", "neko-plugin-workshop")
 # 仓库根由脚本位置推导,别写死本机绝对路径(issue #6:换台机器就跑不了,而且日志里泄露本机目录)
 REPO_DIR = os.environ.get("NEKO_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+# make-setup-iexpress.py 出包时在 Setup.exe 旁边写的旁路构建信息(后缀)。publish_release.py 用它把手里这份
+# Setup.exe 的字节与本次构建的 version/ref/commit/payload 绑定起来,防止旧 Setup.exe 配新瘦身包被当成新版本发布。
+SETUP_INFO_SUFFIX = ".buildinfo.json"
 # 安装包上传 GitHub 的超时(秒)。Python 把它当成整次发送的总预算,不是「多久没动静」:v1.2.89 起安装包从 40 MB 变成
 # 230 MB 上下,按 2026-12-06 实测的节点速度(不到 150 KB/s)要传二三十分钟,原来一律 900 秒会在半路报 write operation timed out
 EXE_UPLOAD_TIMEOUT = 7200
@@ -98,6 +101,30 @@ def read_zip_build_info(zip_path):
         return info
     except Exception as e:  # noqa: BLE001
         raise ValueError("读不到程序更新包里的 BUILD_INFO.json:%s" % str(e)[:140])
+
+
+def read_setup_build_info(exe_path, blob):
+    """读 make-setup-iexpress.py 写在 Setup.exe 旁的旁路构建信息,并核对它绑定的就是手里这份 exe 字节。
+    找不到/读不了/不是 JSON/与字节不符都抛 ValueError(旧 Setup.exe 或来路不明的包不能发布)。"""
+    p = exe_path + SETUP_INFO_SUFFIX
+    if not os.path.isfile(p):
+        raise ValueError("找不到安装包的旁路构建信息 %s:请用 make-setup-iexpress.py 重新出包(旧 Setup.exe / 来路不明的包不能发布)" % p)
+    try:
+        with open(p, encoding="utf-8") as f:
+            info = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("读不到安装包的旁路构建信息 %s:%s" % (p, str(e)[:140]))
+    if not isinstance(info, dict):
+        raise ValueError("安装包的旁路构建信息 %s 不是 JSON 对象" % p)
+    want_sha = hashlib.sha256(blob).hexdigest().lower()
+    got_sha = str(info.get("setupSha256") or "").lower()
+    if not HEX64_RE.match(got_sha) or got_sha != want_sha:
+        raise ValueError("安装包与旁路构建信息对不上(记录 sha256=%s…,文件实算 %s…):这份 %s 不是该构建信息对应的包,拒绝发布"
+                         % (got_sha[:12] or "(空)", want_sha[:12], os.path.basename(exe_path)))
+    sz = info.get("setupSize")
+    if not isinstance(sz, int) or sz != len(blob):
+        raise ValueError("安装包与旁路构建信息体积对不上(记录 %r,实际 %d 字节),拒绝发布" % (sz, len(blob)))
+    return info
 
 
 def repo_extras(repo_dir=None):
@@ -272,6 +299,26 @@ def main():
         refuse(2, "!! 程序更新包里的 BUILD_INFO 与本次发布对不上:包内 version=%s ref=%s,期望 v%s / %s\n"
                   "   先用 build_payload.py --tag %s 重出载荷与程序更新包再发(别拿旧包凑数)。"
                   % (binfo.get("version"), binfo.get("ref"), ver, tag, tag))
+    # Setup.exe 本身的出身核对(K27):以前只核 --update-zip,BUILD_INFO 与版本号都对得上的旧 Setup.exe 配上新瘦身包
+    # 也能过全部闸门被当新版本发布。make-setup-iexpress.py 出包时在 exe 旁写 .buildinfo.json(这份 exe 的 sha256/体积、
+    # version/ref/commit,以及打进 exe 的 payload.zip 的 sha256);这里要求它和手里这份字节、本次版本、瘦身包都对得上。
+    slim_sha = hashlib.sha256(slim_blob).hexdigest().upper()
+    try:
+        sinfo = read_setup_build_info(a.exe, blob)
+    except ValueError as e:
+        refuse(2, "!! " + str(e))
+    if norm_ver(sinfo.get("version")) != norm_ver(ver) or str(sinfo.get("ref") or "") != tag:
+        refuse(2, "!! 安装包的构建信息与本次发布对不上:旁路记录 version=%s ref=%s,期望 v%s / %s\n"
+                  "   请用 make-setup-iexpress.py 重新出包再发(别拿旧 Setup.exe 配新版本发布)。"
+                  % (sinfo.get("version"), sinfo.get("ref"), ver, tag))
+    if str(sinfo.get("commit") or "") != str(binfo.get("commit") or ""):
+        refuse(2, "!! 安装包与程序更新包不是同一次构建:Setup.exe 旁路 commit=%s,update-zip BUILD_INFO.commit=%s\n"
+                  "   确认两者出自同一个提交(重跑 build_payload.py --update-out 与 make-setup-iexpress.py)再发。"
+                  % (str(sinfo.get("commit") or "")[:12], str(binfo.get("commit") or "")[:12]))
+    if str(sinfo.get("payloadSha256") or "").lower() != slim_sha.lower():
+        refuse(2, "!! 安装包里的载荷与程序更新包不是同一份字节(Setup.exe 旁路 payloadSha256=%s…,update-zip 实算 %s…)\n"
+                  "   两者必须由同一次 build_payload.py 产出(payload.zip 与 --update-out 逐字节相同),重新出包再发。"
+                  % (str(sinfo.get("payloadSha256") or "")[:12] or "(空)", slim_sha[:12]))
     # 瘦身包约 40 MB,远小于码云单个附件上限:必须整包上传、不分卷;万一超了直接拒发而不是悄悄切 .partN
     if volume_plan(len(slim_blob)):
         refuse(2, "!! 程序更新包 %s 字节超过码云单个附件分卷上限(%s 字节):瘦身包必须整包上传、不分卷,拒绝发布"
@@ -280,11 +327,17 @@ def main():
         extras = repo_extras()
     except ValueError as e:
         refuse(2, "!! 运行环境登记读不到,无法签 slim.extras:%s" % str(e)[:200])
+    # 安装包旁路记录里带了随包运行环境登记时一并核对(旧登记出的 Setup.exe 不配新版本发布)
+    sextras = sinfo.get("extras") if isinstance(sinfo.get("extras"), dict) else {}
+    for k in ("forgeTree", "gitSha256", "engineSha256"):
+        sv = str(sextras.get(k) or "").lower()
+        if sv and sv != str(extras.get(k) or "").lower():
+            refuse(2, "!! 安装包里带的运行环境登记与仓库当前登记对不上:%s Setup.exe 旁路=%s… 仓库=%s…\n"
+                      "   安装包可能是旧登记出的包;重新出包再发。" % (k, sv[:12], str(extras.get(k) or "")[:12]))
     # 大小与哈希都从同一份字节里算:发布说明、上传的资产、后面核对清单,说的必须是同一份东西
     size = len(blob)
     sha = hashlib.sha256(blob).hexdigest().upper()
     slim_size = len(slim_blob)
-    slim_sha = hashlib.sha256(slim_blob).hexdigest().upper()
     body = notes + f"\n\n## 校验\n\n- 大小:{size:,} 字节\n- SHA256:`{sha}`\n"
     if len(HEX_ANY_RE.findall(body)) != 1:
         refuse(2, "!! 发布正文里的 64 位十六进制串不是恰好一个(Setup.exe 的 SHA256),拒绝发布")
@@ -322,7 +375,14 @@ def main():
         # ls-remote 输出是 "<sha>\trefs/tags/<tag>"[annotated 还会多一行 ^{}]:
         # 要取 peeled 行(^{})的提交号来和 local_sha 比;只有轻量 tag 才没有第二行。
         # 码云只按精确 pattern 返回行:必须同时问 refs/tags/<tag> 与 ^{},否则只拿到 tag 对象那一行。
-        r = git_tls_run(["ls-remote", remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"], cwd=REPO_DIR, timeout=180)
+        # 返回 (提交号或空串, 错误说明)。ls-remote 自己失败(网络/认证/退出码非 0)时不能当成「远端没有这个 tag」:
+        # 那样会去推 tag 甚至建 release,所以单独把错误带回来给调用方中止/记入 fails。
+        try:
+            r = git_tls_run(["ls-remote", remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"], cwd=REPO_DIR, timeout=180)
+        except Exception as e:  # noqa: BLE001
+            return "", "ls-remote 异常:%s" % str(e)[:120]
+        if r.returncode != 0:
+            return "", "ls-remote 失败(退出码 %s):%s" % (r.returncode, last_line(r.stderr) or last_line(r.stdout) or "git 没有输出")
         want = "refs/tags/" + tag
         raw = ""
         peeled = ""
@@ -332,7 +392,7 @@ def main():
                 peeled = parts[0]
             elif len(parts) >= 2 and parts[1] == want and not raw:
                 raw = parts[0]
-        return peeled or raw
+        return peeled or raw, ""
 
     def release_references_tag(url, headers=None):
         """这个 tag 有没有被 release 引用。
@@ -353,8 +413,14 @@ def main():
             # 查不动就当作「已被引用」:宁可卡住发布,也不能悄悄挪走别人可能在用的 tag
             return True, "查询异常 " + str(e)[:60], ""
 
+    tag_fails = []
     for remote in ("gitee", "origin"):
-        cur = remote_tag_sha(remote)
+        cur, ls_err = remote_tag_sha(remote)
+        if ls_err:
+            # 远端状态未知:不能当成「远端没有这个 tag」继续推/建 release
+            tag_fails.append("%s:%s" % (remote, ls_err))
+            print(f"  !! 查不到 {remote} 上的 {tag}:{ls_err};远端状态未知,不继续发布")
+            continue
         if cur and cur != local_sha:
             if not a.allow_tag_move:
                 print(f"  !! {remote} 上的 {tag} 指向 {cur[:7]},与本地 {local_sha[:7]} 不同 —— 已发布的 tag 不重写。"
@@ -368,18 +434,64 @@ def main():
                 raise SystemExit(2)
             print(f"  ~ 核实两端均无 release 引用 {tag}(GitHub={gh_used} / Gitee={gt_used}),"
                   f"按 --allow-tag-move 挪动 {cur[:7]} → {local_sha[:7]}")
-            r = git_tls_run(["push", "--force", remote, "refs/tags/" + tag], cwd=REPO_DIR, timeout=900)
+            try:
+                r = git_tls_run(["push", "--force", remote, "refs/tags/" + tag], cwd=REPO_DIR, timeout=900)
+            except Exception as e:  # noqa: BLE001
+                tag_fails.append("%s:tag 强推异常:%s" % (remote, str(e)[:120]))
+                print(f"  !! {remote} 上的 {tag} 强推异常:{str(e)[:120]}")
+                continue
             print(f"  tag→{remote}(挪动):", (last_line(r.stderr) or last_line(r.stdout) or "(git 没有输出)")[:90])
+            if r.returncode != 0:
+                tag_fails.append("%s:tag 强推失败(退出码 %s):%s" % (remote, r.returncode, last_line(r.stderr) or last_line(r.stdout) or "git 没有输出"))
+                continue
+            # 强推成功也要回读确认远端指向 local_sha
+            after, after_err = remote_tag_sha(remote)
+            if after_err or after != local_sha:
+                tag_fails.append("%s:tag 强推后回读不一致(远端=%s 本地=%s%s)" % (remote, (after or "无")[:7], local_sha[:7], (":" + after_err) if after_err else ""))
+                continue
+            print(f"  tag→{remote}: 已挪到 {local_sha[:7]}(回读确认)")
             continue
         if cur == local_sha:
             print(f"  tag→{remote}: 已在 {cur[:7]},无需重复推送")
             continue
+        # 远端还没有这个 tag:普通推送最多 4 次;循环结束后必须检查是否真的成功
+        pushed = False
+        last_rc = None
+        last_msg = ""
         for i in range(4):
-            r = git_tls_run(["push", remote, tag], cwd=REPO_DIR, timeout=900)
-            print(f"  tag→{remote}:", (last_line(r.stderr) or last_line(r.stdout) or "(git 没有输出)")[:90])
+            try:
+                r = git_tls_run(["push", remote, tag], cwd=REPO_DIR, timeout=900)
+            except Exception as e:  # noqa: BLE001
+                last_msg = "推送异常:%s" % str(e)[:120]
+                print(f"  tag→{remote}: 第 {i + 1} 次{last_msg}")
+                if i < 3:
+                    time.sleep(8)
+                continue
+            last_rc = r.returncode
+            last_msg = last_line(r.stderr) or last_line(r.stdout) or "(git 没有输出)"
+            print(f"  tag→{remote}:", last_msg[:90])
             if r.returncode == 0:
+                pushed = True
                 break
-            time.sleep(8)
+            if i < 3:
+                time.sleep(8)
+        if not pushed:
+            tag_fails.append("%s:tag 推送 4 次均失败(最后一次退出码 %s):%s" % (remote, last_rc, last_msg[:120]))
+            continue
+        # 推送后回读远端 tag,确认它真的指向 local_sha(防推到别处/服务端按默认分支建 tag)
+        after, after_err = remote_tag_sha(remote)
+        if after_err or after != local_sha:
+            tag_fails.append("%s:tag 推送后回读不一致(远端=%s 本地=%s%s)" % (remote, (after or "无")[:7], local_sha[:7], (":" + after_err) if after_err else ""))
+            continue
+        print(f"  tag→{remote}: 已推到 {local_sha[:7]}(回读确认)")
+
+    if tag_fails:
+        # tag 没在远端正确就位时绝不建 release:GitHub/Gitee 遇到不存在的 tag 会拿默认分支 HEAD 建 tag,
+        # 导致已发布 tag 与构建提交 / BUILD_INFO.commit / 清单 sourceCommit 对不上
+        print("\n!! tag 没有在两端正确就位,停止发布(不建 release、不传资产、不签清单):")
+        for f in tag_fails:
+            print("   - " + f)
+        return 1
 
     # 2) GitHub —— 一端不通绝不能挡另一端:原来 GitHub 一失败就 raise SystemExit,
     #    结果 github.com 周期性抖动的时段里,码云明明能发也被一起卡住。
@@ -431,6 +543,9 @@ def main():
         return gh_upload_asset(SLIM_UPDATE_NAME, slim_blob)
 
     fails = []
+    # K26:重试成功就是成功 —— 只在重试全部用尽后把最终失败记进 fails(以前每次失败都 append,
+    # 后面重试成功了也不移除,结果把已经补齐的发布误报成「未全部完成」并 return 1)
+    err = ""
     for attempt in range(1, 7):
         try:
             err = do_github()
@@ -438,10 +553,11 @@ def main():
             err = "异常 %s" % str(e)[:150]
         if not err:
             break
-        fails.append("github:%s" % err)
         print("  GitHub 第 %d 次没成功:%s" % (attempt, err))
-        time.sleep(min(45, 6 * attempt))
-    else:
+        if attempt < 6:
+            time.sleep(min(45, 6 * attempt))
+    if err:
+        fails.append("github:%s" % err)
         print("  ! GitHub 最终未发布,继续发码云(事后重跑本脚本会补上 GitHub)")
 
     # 3) Gitee(同样不让它因一次抖动就中断;附件名必须是精确名,安装器插件按精确名回退)
@@ -471,7 +587,7 @@ def main():
             print("  Gitee 发行版已存在", gid)
         else:
             code, rel = gitee("releases", {"tag_name": tag, "name": title, "body": body,
-                                           "target_commitish": "main", "prerelease": False}, method="POST")
+                                           "target_commitish": local_sha, "prerelease": False}, method="POST")
             print("  Gitee 建发行版:", code)
             if code not in (200, 201) or not isinstance(rel, dict) or not rel.get("id"):
                 return "建发行版失败 HTTP %s %s" % (code, str(rel)[:160])
@@ -521,6 +637,8 @@ def main():
             return "程序更新包上传失败 HTTP %s %s" % (c, str(res)[:160])
         return ""
 
+    # 同 K26:只在 4 次重试全部失败后记入 fails;重试成功不残留旧错误
+    err = ""
     for attempt in range(1, 5):
         try:
             err = do_gitee()
@@ -528,9 +646,11 @@ def main():
             err = "异常 %s" % str(e)[:150]
         if not err:
             break
-        fails.append("gitee:%s" % err)
         print("  Gitee 第 %d 次没成功:%s" % (attempt, err))
-        time.sleep(min(30, 5 * attempt))
+        if attempt < 4:
+            time.sleep(min(30, 5 * attempt))
+    if err:
+        fails.append("gitee:%s" % err)
 
     # 4) 签名清单(issue #12)——客户端的自更新信任根。
     #    私钥只在这台发布机上(%USERPROFILE%\.neko-workshop\update-sign-ed25519),仓库里没有;
@@ -624,12 +744,12 @@ def main():
         print("  ! 签名清单没发全:" + err)
 
     if fails:
-        # 去重:重试循环里同一端会留多条
+        # 去重:同一端只保留最终失败(重试成功的旧错误在 append 前就被排除了)
         uniq = []
         for f in fails:
-            if not any(f.split(":")[0] == u.split(":")[0] and f == u for u in uniq):
+            if f not in uniq:
                 uniq.append(f)
-        print("\n!! 发布未全部完成:%s" % "; ".join(uniq[-2:]))
+        print("\n!! 发布未全部完成:%s" % "; ".join(uniq))
         print("   两端都是「已存在就改、缺附件就传」的幂等写法,重跑本脚本即可补齐。")
         return 1
     print("\n双端发布完成:%s(%s 字节;程序更新包 %s 字节)" % (tag, format(size, ","), format(slim_size, ",")))

@@ -12,8 +12,8 @@
   },
   "scripts": {
     "test": "bun test",
-    "check:page": "node tools/check-page.mjs",
-    "check:plugin": "python tools/plugin_conformance.py",
+    "check:page": "node tools/check-page.mjs --mutate",
+    "check:plugin": "python tools/plugin_conformance.py test/fixtures/conformance_plugin",
     "check:syntax": "python tools/syntax_check.py",
     "check:static": "python tools/static_check.py",
     "check:security": "node tools/verify-security.cjs"

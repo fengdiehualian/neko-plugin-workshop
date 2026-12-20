@@ -30,7 +30,7 @@
 // 不调用 process.exit():它可能截断还没写完的 stdout,一律设 process.exitCode 等进程自己结束。
 
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -38,10 +38,12 @@ import { fileURLToPath } from "node:url"
 const SELF = fileURLToPath(import.meta.url)
 const LIFE_MS = 25_000
 const FIRST_SIX = ["doctor", "prepare", "install", "dry_load", "guard", "start"]
+const WIN = process.platform === "win32"
 const DEFAULT_PORT = 43117 // sandbox.py:47
 const STATE_FILE = "sandbox.json"
 const CALLED_FILE = "fake-start-called" // start 被调过的标记(内容是进程号)
 const PORT_FILE = "fake-port" // 里面是一个整数:假脚本往 sandbox.json 里写的端口
+const SETUP_CMDS = ["doctor", "prepare", "sync", "install"]
 
 function parse(argv) {
   const a = argv.slice(2)
@@ -56,6 +58,12 @@ function parse(argv) {
     else if (k === "--port") o.port = a[++i]
     else if (k === "--python") o.python = a[++i]
     else if (k === "--plugin-startup-timeout" || k === "--start-timeout") a[++i]
+    // 一键安装部署的开关:照真脚本(以及真 forge)收下;--hard 只记下来,假脚本不执行 git
+    else if (k === "--repo") o.repo = a[++i]
+    else if (k === "--hard") o.hard = true
+    else if (k === "--no-uv") o.noUv = true
+    else if (k === "--insecure-pip") o.insecurePip = true
+    else if (k === "--py-version") o.pyVersion = a[++i]
     else if (!k.startsWith("--")) o.pos.push(k)
   }
   return o
@@ -77,6 +85,33 @@ const seen = (o) => ({
     PYTHONIOENCODING: process.env.PYTHONIOENCODING ?? null,
     PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? null,
     PYTHONPATH: process.env.PYTHONPATH ?? null,
+  },
+})
+
+/** 一键安装部署四个子命令(doctor / prepare / sync / install)收到的命令行与环境(抽样)。
+ *  单独一份、不改 seen():既有试运行用例钉着 seen().env 正好是四个键(sandbox-runner.test.ts:468)。 */
+const seenSetup = (o) => ({
+  script: SELF,
+  cmd: o.cmd,
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  env: {
+    PYTHONUTF8: process.env.PYTHONUTF8 ?? null,
+    PYTHONIOENCODING: process.env.PYTHONIOENCODING ?? null,
+    PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? null,
+    PYTHONPATH: process.env.PYTHONPATH ?? null,
+    NEKO_CORPUS_DIR: process.env.NEKO_CORPUS_DIR ?? null,
+    PIP_PROGRESS_BAR: process.env.PIP_PROGRESS_BAR ?? null,
+    PIP_DISABLE_PIP_VERSION_CHECK: process.env.PIP_DISABLE_PIP_VERSION_CHECK ?? null,
+    UV_NO_PROGRESS: process.env.UV_NO_PROGRESS ?? null,
+    GIT_TERMINAL_PROMPT: process.env.GIT_TERMINAL_PROMPT ?? null,
+    WB_GIT_STRICT_TLS: process.env.WB_GIT_STRICT_TLS ?? null,
+    WB_GIT_SSL_BACKEND: process.env.WB_GIT_SSL_BACKEND ?? null,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+    GH_TOKEN: process.env.GH_TOKEN ?? null,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+    HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+    HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
   },
 })
 
@@ -308,6 +343,99 @@ function cmdPluginAdd(o) {
   return 0
 }
 
+/** 一键安装部署(二期)的四个子命令。沙箱根里的标记:
+ *    fail-<cmd>         发 fail、退 2   hang-<cmd>  先挂着不退(25 秒后返回 0)
+ *    delay-<cmd>        内容是毫秒数:先睡这么久再发 ok(给「进行中」轮询用)
+ *    prepare-bad-config prepare 写一份 mode/repo 不对的 config.json 再退 0(给「退 0 但复核失败」用) */
+async function cmdSetup(o, cmd) {
+  const root = o.root ? resolve(o.root) : ""
+  if (root && marker(root, "big-stderr")) {
+    process.stderr.write("甲".repeat(30000) + "乙".repeat(20000))
+  }
+  if (root && cmd === "doctor" && marker(root, "flood-doctor")) {
+    for (let i = 0; i < 2100; i++) emit("doctor", "ok", { i })
+  }
+  if (root && marker(root, `delay-${cmd}`)) {
+    let ms = 200
+    try { ms = Number.parseInt(readFileSync(join(root, `delay-${cmd}`), "utf8").trim(), 10) || 200 } catch {}
+    await sleep(ms)
+  }
+  if (root && marker(root, `hang-${cmd}`)) {
+    await sleep(LIFE_MS)
+    return 0
+  }
+  if (root && marker(root, `fail-${cmd}`)) {
+    emit(cmd, "fail", { exit_code: 2, detail: `${cmd} 失败（沙箱根里有 fail-${cmd} 标记，是测试让它失败的）`, data: seenSetup(o) })
+    return 2
+  }
+  if (cmd === "doctor") {
+    process.stderr.write("[sandbox] 环境检查（fake）\n")
+    emit("doctor", "ok", { duration_ms: 1, exit_code: 0, data: seenSetup(o) })
+    return 0
+  }
+  if (cmd === "prepare") {
+    if (!root) { emit("prepare", "fail", { exit_code: 2, detail: "缺 --root" }); return 2 }
+    if (marker(root, "prepare-bad-config")) {
+      mkdirSync(root, { recursive: true })
+      writeFileSync(join(root, "config.json"), JSON.stringify({ repo: join(root, "repo-wrong"), mode: "external" }), "utf8")
+      emit("prepare", "ok", { duration_ms: 1, exit_code: 0, detail: "写了不对的 config（marker）", data: seenSetup(o) })
+      return 0
+    }
+    if (marker(root, "prepare-bad-repo")) {
+      // 模式对、config 也写出来了,但登记的 repoDir 和这次准备的不是同一个(canonical 比对要抓出来)
+      mkdirSync(root, { recursive: true })
+      writeFileSync(join(root, "config.json"), JSON.stringify({ repo: join(root, "repo-other"), mode: "cloned" }), "utf8")
+      emit("prepare", "ok", { duration_ms: 1, exit_code: 0, detail: "写了 repo 不对的 config（marker）", data: seenSetup(o) })
+      return 0
+    }
+    if (o.repo) {
+      const repo = resolve(o.repo)
+      if (!existsSync(join(repo, "plugin", "user_plugin_server.py"))) {
+        emit("prepare", "fail", { exit_code: 2, detail: `${repo} 下没有 plugin/user_plugin_server.py，不是 N.E.K.O 源码目录`, data: seenSetup(o) })
+        return 2
+      }
+      mkdirSync(root, { recursive: true })
+      writeFileSync(join(root, "config.json"), JSON.stringify({ repo, mode: "external" }), "utf8")
+      emit("prepare", "ok", { duration_ms: 1, exit_code: 0, detail: `已挂载外部源码: ${repo}`, data: seenSetup(o) })
+      return 0
+    }
+    const repo = join(root, "repo")
+    if (!existsSync(join(repo, "plugin", "user_plugin_server.py"))) {
+      mkdirSync(join(repo, "plugin"), { recursive: true })
+      writeFileSync(join(repo, "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+      writeFileSync(join(repo, "requirements.txt"), "# fake requirements\n", "utf8")
+      mkdirSync(join(repo, ".git"), { recursive: true })
+    }
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, "config.json"), JSON.stringify({ repo, mode: "cloned" }), "utf8")
+    emit("prepare", "ok", { duration_ms: 1, exit_code: 0, detail: `克隆(fake) ${repo}`, data: seenSetup(o) })
+    return 0
+  }
+  if (cmd === "sync") {
+    emit("sync", "ok", { duration_ms: 1, exit_code: 0, detail: `已是最新（fake sync，--hard=${o.hard ? "1" : "0"}）`, data: seenSetup(o) })
+    return 0
+  }
+  if (cmd === "install") {
+    if (!root) { emit("install", "fail", { exit_code: 2, detail: "缺 --root" }); return 2 }
+    let repo = join(root, "repo")
+    try {
+      const c = JSON.parse(readFileSync(join(root, "config.json"), "utf8"))
+      if (c && typeof c.repo === "string" && c.repo) repo = c.repo
+    } catch {}
+    if (!existsSync(join(repo, "requirements.txt"))) {
+      emit("install", "fail", { exit_code: 2, detail: "仓库不完整，先 prepare", data: seenSetup(o) })
+      return 2
+    }
+    const venvDir = join(root, ".venv", WIN ? "Scripts" : "bin")
+    mkdirSync(venvDir, { recursive: true })
+    writeFileSync(join(venvDir, WIN ? "python.exe" : "python"), "fake venv python\n", "utf8")
+    process.stderr.write("[sandbox] 依赖安装完成（fake install，未联网）\n")
+    emit("install", "ok", { duration_ms: 1, exit_code: 0, detail: "依赖安装完成（fake install，未联网）", data: seenSetup(o) })
+    return 0
+  }
+  return 2
+}
+
 async function main() {
   const o = parse(process.argv)
   if (o.cmd === "grandchild") return sleep(LIFE_MS).then(() => 0) // 长命的孙进程,等别人来收
@@ -332,6 +460,7 @@ async function main() {
   if (o.cmd === "stop") return cmdStop(o)
   if (o.cmd === "start") return cmdStart(o)
   if (o.cmd === "plugin-add") return cmdPluginAdd(o)
+  if (SETUP_CMDS.includes(o.cmd)) return cmdSetup(o, o.cmd)
   if (o.cmd === "run") {
     // 入口 id 形如 case.ok:前缀之后是剧本名
     const fn = CASES[String(o.pos[1] || "").replace(/^case\./, "")]

@@ -582,7 +582,18 @@ lock["entries"]["p"]["files"] = 9999
 lock["entries"]["local-extra"] = {"files": 1}
 open(lp, "w", encoding="utf-8").write(json.dumps(lock, ensure_ascii=False, indent=2) + "\n")
 out["up"] = run_helper("forge", new, d, new_hash)
-out["marker"] = open(os.path.join(d, "market-corpus/plugin-forge/.neko-bundled"), encoding="ascii").read()
+marker_path = os.path.join(d, "market-corpus/plugin-forge/.neko-bundled")
+out["marker"] = open(marker_path, encoding="ascii").read()
+out["marker_raw_hex"] = open(marker_path, "rb").read().hex()
+# K28:install.cmd 用 findstr /X 整行匹配标记文件;Windows 的 findstr /X 对 LF-only 文件匹配失败
+out["marker_findstr_rc"] = None
+if sys.platform == "win32":
+    out["marker_findstr_rc"] = subprocess.run(["findstr", "/X", "/C:" + new_hash, os.path.normpath(marker_path)], capture_output=True).returncode
+    lf_path = os.path.join(d, "lf-only-marker.txt")
+    with open(lf_path, "wb") as f:
+        f.write((new_hash + "\n").encode("ascii"))
+    out["lf_findstr_rc"] = subprocess.run(["findstr", "/X", "/C:" + new_hash, lf_path], capture_output=True).returncode
+    os.remove(lf_path)
 out["forge_files"] = tree(os.path.join(d, "market-corpus/plugin-forge"))
 out["other_keep"] = open(os.path.join(d, "market-corpus/other/keep.txt"), encoding="utf-8").read()
 out["p_sample"] = open(os.path.join(d, "market-corpus/p/0000.md"), encoding="utf-8").read()
@@ -623,6 +634,12 @@ emit(out)
     expect(r.up[0], r.up[1]).toBe(0)
     expect(r.up[1]).toContain("plugin-forge ready: 62 files (tree sha256 verified)")
     expect(r.marker.trim(), "新目录下写标记文件,内容是树哈希").toBe(r.new_hash)
+    // K28:标记文件必须是 CRLF(install.cmd 的 findstr /X 整行匹配才认);LF-only 的会匹配失败导致每次安装都重放 forge
+    expect(r.marker_raw_hex, "标记文件应以 CRLF 结尾").toBe(Buffer.from(r.new_hash + "\r\n", "ascii").toString("hex"))
+    if (r.marker_findstr_rc !== null) {
+      expect(r.marker_findstr_rc, "findstr /X 应能匹配 forge 写出的标记文件").toBe(0)
+      expect(r.lf_findstr_rc, "前提:Windows findstr /X 对 LF-only 文件返回非 0").not.toBe(0)
+    }
     expect(r.forge_files).toContain(".neko-bundled")
     expect(r.forge_files).toContain("src/new_59.py")
     expect(r.forge_files).toContain("src/docs/说明.md")

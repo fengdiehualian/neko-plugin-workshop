@@ -1,0 +1,783 @@
+import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+// 主页(src/studio/pages/main-page.mjs 的 PAGE)里不依赖后端实例的那几段交互,放进最小替身 DOM 里跑:
+//   · K03 发送表单 form.onsubmit:任务进行中切走会话,收尾(复原发送按钮/收起停止键)也必须执行
+//   · K05 更新弹窗 updShowModal:服务端/远端来的错误文本与版本号先 esc 再拼 innerHTML,不能构成 DOM XSS
+//   · K15/K36/K37/K41 已有插件弹窗:重绘保留在途体检状态与焦点、读取列表代次、打开时加载标注、
+//       关联刷新失败提示、回车组合态/连按保护、背景 inert / Tab 焦点陷阱 / Esc 关闭 / 「去试运行」记 ref
+// 结构与接线另在 test/wb-studio-surface.test.ts 钉住;沙箱面板那一段在 test/wb-studio-sandbox.test.ts。
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const MAIN_PAGE_PATH = join(ROOT, "src", "studio", "pages", "main-page.mjs")
+
+function pageHtml(): string {
+  const src = readFileSync(MAIN_PAGE_PATH, "utf8")
+  const marker = "const PAGE = `"
+  const start = src.indexOf(marker)
+  if (start < 0) throw new Error("PAGE 模板没找到")
+  const bodyStart = start + marker.length
+  const bodyEnd = src.indexOf("`", bodyStart)
+  if (bodyEnd < 0) throw new Error("PAGE 的收尾反引号没找到")
+  return eval("var PROVIDER_PRESETS=[];(`" + src.slice(bodyStart, bodyEnd) + "`)") as string
+}
+
+const HTML = pageHtml()
+const MAIN_SCRIPT =
+  [...HTML.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((s) => s.trim()).at(-1) || ""
+if (!MAIN_SCRIPT) throw new Error("主页脚本没解析到")
+
+type Rec = Record<string, any>
+type Handler = (ev: any) => any
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+/** 跑完排队的微任务和一轮宏任务(替身 fetch 的应答都是立即 resolve 的 Promise) */
+async function flush(n = 40) {
+  for (let i = 0; i < n; i++) await Promise.resolve()
+  await sleep(0)
+  for (let i = 0; i < n; i++) await Promise.resolve()
+}
+function deferred<T = any>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: any) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+const jsonResponse = (body: Rec, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
+
+/** 最小替身元素:只够主页这几段脚本跑起来 */
+class El {
+  tagName: string
+  id = ""
+  className = ""
+  style: Rec = {}
+  attrs: Rec = {}
+  dataset: Rec = {}
+  children: El[] = []
+  parentNode: El | null = null
+  disabled = false
+  value = ""
+  title = ""
+  type = ""
+  text = ""
+  placeholder = ""
+  focused = 0
+  scrollTop = 0
+  scrollHeight = 0
+  onclick: null | ((ev?: any) => any) = null
+  onchange: null | ((ev?: any) => any) = null
+  listeners: Rec<Handler[]> = {}
+  doc: Doc | null = null
+  private _html = ""
+  private _cl: Rec | null = null
+  constructor(tag: string) { this.tagName = tag }
+  get textContent(): string { return this.text + this.children.map((c) => c.textContent).join("") }
+  set textContent(v: string) {
+    for (const c of this.children) c.parentNode = null
+    this.children = []
+    this.text = String(v)
+    this._html = ""
+  }
+  get innerHTML(): string { return this._html }
+  set innerHTML(v: string) {
+    this._html = String(v)
+    if (v === "") {
+      for (const c of this.children) c.parentNode = null
+      this.children = []
+      this.text = ""
+    }
+  }
+  get childNodes(): El[] { return this.children }
+  get firstChild(): El | null { return this.children[0] || null }
+  get classList(): Rec {
+    if (this._cl) return this._cl
+    const self = this
+    const list = () => self.className.split(/\s+/).filter(Boolean)
+    this._cl = {
+      contains: (c: string) => list().includes(c),
+      add: (...cs: string[]) => { const s = new Set(list()); cs.forEach((c) => s.add(c)); self.className = [...s].join(" ") },
+      remove: (...cs: string[]) => { const s = new Set(list()); cs.forEach((c) => s.delete(c)); self.className = [...s].join(" ") },
+      toggle: (c: string, force?: boolean) => {
+        const has = list().includes(c)
+        const want = force === undefined ? !has : !!force
+        const s = new Set(list())
+        if (want) s.add(c); else s.delete(c)
+        self.className = [...s].join(" ")
+        return want
+      },
+    }
+    return this._cl
+  }
+  appendChild(n: El) {
+    if (n.parentNode) n.parentNode.removeChild(n)
+    n.parentNode = this
+    this.children.push(n)
+    return n
+  }
+  removeChild(n: El) {
+    const i = this.children.indexOf(n)
+    if (i >= 0) { this.children.splice(i, 1); n.parentNode = null }
+    return n
+  }
+  insertBefore(n: El, ref: El | null) {
+    if (n.parentNode) n.parentNode.removeChild(n)
+    n.parentNode = this
+    const i = ref ? this.children.indexOf(ref) : -1
+    if (i < 0) this.children.push(n); else this.children.splice(i, 0, n)
+    return n
+  }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this) }
+  setAttribute(k: string, v: string) { this.attrs[k] = String(v) }
+  getAttribute(k: string) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null }
+  removeAttribute(k: string) { delete this.attrs[k] }
+  addEventListener(t: string, fn: Handler) { (this.listeners[t] ||= []).push(fn) }
+  removeEventListener(t: string, fn: Handler) {
+    const a = this.listeners[t] || []
+    const i = a.indexOf(fn)
+    if (i >= 0) a.splice(i, 1)
+  }
+  fire(t: string, ev: any = {}) { for (const fn of [...(this.listeners[t] || [])]) fn(ev) }
+  focus() { this.focused++; if (this.doc) this.doc.activeElement = this }
+  select() {}
+  scrollIntoView() {}
+  click() {
+    if (this.disabled) return undefined
+    if (!this.onclick) return undefined
+    return this.onclick({ preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this })
+  }
+  contains(n: El | null): boolean {
+    for (let c: El | null = n; c; c = c.parentNode) if (c === this) return true
+    return false
+  }
+  all(out: El[] = []): El[] {
+    for (const c of this.children) { out.push(c); c.all(out) }
+    return out
+  }
+  /** 只够这两段脚本用到的选择器:逗号分隔的简单标签 / :not(:disabled) / [tabindex]:not([tabindex="-1"]) */
+  querySelectorAll(sel: string): El[] {
+    const parts = sel.split(",").map((s) => s.trim())
+    return this.all().filter((el) => parts.some((p) => {
+      if (p === "button:not(:disabled)") return el.tagName === "button" && !el.disabled
+      if (p === "input:not(:disabled)") return el.tagName === "input" && !el.disabled
+      if (p === '[tabindex]:not([tabindex="-1"])') return el.attrs.tabindex !== undefined && el.attrs.tabindex !== "-1"
+      return el.tagName.toLowerCase() === p.toLowerCase()
+    }))
+  }
+}
+
+/** 最小替身 document:按页面 HTML 里的 id 建一张元素表(不解析嵌套,需要嵌套的用例自己 appendChild) */
+class Doc {
+  activeElement: El | null = null
+  body: El
+  els: Rec<El> = {}
+  listeners: Rec<Handler[]> = {}
+  header: El | null = null
+  constructor(html: string) {
+    this.body = new El("body")
+    this.body.doc = this
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+      const el = new El("div")
+      el.id = m[1]
+      el.doc = this
+      this.els[m[1]] = el
+    }
+  }
+  getElementById(id: string): El | null { return this.els[id] || null }
+  createElement(tag: string): El { const el = new El(tag); el.doc = this; return el }
+  querySelector(sel: string): El | null {
+    if (sel === "header") {
+      if (!this.header) { this.header = new El("header"); this.header.doc = this }
+      return this.header
+    }
+    return null
+  }
+  addEventListener(t: string, fn: Handler) { (this.listeners[t] ||= []).push(fn) }
+  removeEventListener(t: string, fn: Handler) {
+    const a = this.listeners[t] || []
+    const i = a.indexOf(fn)
+    if (i >= 0) a.splice(i, 1)
+  }
+  fire(t: string, ev: any = {}) { for (const fn of [...(this.listeners[t] || [])]) fn(ev) }
+}
+
+// ---------------------------------------------------------------- K03: form.onsubmit
+
+/** 从主页脚本里原样抠出 form.onsubmit=async e=>{...}; 放在一个带 with(scope) 的幽灵作用域里求值:
+ *  函数体里读写的页面级变量(t/b/stopbtn/curSession/pendingFiles...)都落在 scope 上,别的状态照常。 */
+function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>) {
+  const a = MAIN_SCRIPT.indexOf("form.onsubmit=async e=>{")
+  const b = MAIN_SCRIPT.indexOf("// 回车发送(", a)
+  if (a < 0 || b < a) throw new Error("找不到 form.onsubmit")
+  const src = MAIN_SCRIPT.slice(a, b)
+  const doc = {
+    createElement: (tag: string) => new El(tag),
+    getElementById: () => null,
+  }
+  const messages: Array<{ cls: string; html: string }> = []
+  const chat = new El("chat")
+  const scope: Rec = {
+    form: { onsubmit: null as any },
+    t: new El("textarea"),
+    b: new El("button"),
+    stopbtn: new El("button"),
+    chat,
+    curSession: "s1",
+    pendingFiles: [] as Rec[],
+    tyTimer: null,
+    workMode: "build",
+    ctxUsed: 0,
+    add: (cls: string, html: string) => {
+      messages.push({ cls, html })
+      const d = new El("div")
+      d.className = "msg " + cls
+      d.innerHTML = html
+      chat.appendChild(d)
+    },
+    esc: (s: any) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+    parseExtras: (s: any) => ({ text: String(s == null ? "" : s), qOpts: null, isPlan: false }),
+    modFilesHtml: () => "",
+    extrasHtml: () => "",
+    panelLine: () => "",
+    usageLine: () => "",
+    errHtml: (m: any) => "ERR:" + String(m),
+    retryText: () => "",
+    apText: () => "",
+    fmtCtx: (n: any) => String(n),
+    updateCtxBar: () => {},
+    renderAttach: () => {},
+    refreshList: () => {},
+    loadCurrent: () => {},
+  }
+  const fn = new Function(
+    "document", "fetch", "navigator", "setInterval", "clearInterval", "setTimeout", "clearTimeout", "FileReader", "__scope",
+    "with(__scope){" + src + "} return __scope.form.onsubmit;",
+  )
+  const onsubmit = fn(
+    doc, fetchImpl, { onLine: true },
+    () => 1, () => {}, () => 0, () => {}, class {},
+    scope,
+  ) as (e: any) => Promise<void>
+  return { onsubmit, scope, messages, chat }
+}
+
+describe("form.onsubmit 收尾(K03)", () => {
+  const mkFetch = () => {
+    const taskD = deferred<any>()
+    const calls: string[] = []
+    const impl = async (url: string) => {
+      calls.push(String(url))
+      if (url === "/api/task") return taskD.promise
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }
+    return { taskD, calls, impl }
+  }
+  const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
+
+  test("任务进行中切走会话:任务结束后发送按钮复原、停止键收起、输入框可再用(旧代码在这里提前 return,页面卡死在不能发送)", async () => {
+    const f = mkFetch()
+    const rt = submitRuntime(f.impl)
+    rt.scope.t.value = "做个插件"
+    rt.scope.b.disabled = false
+    const p = run(rt)
+    await flush()
+    // 任务在途:发送按钮灰着、停止键显示、输入框清空
+    expect(rt.scope.b.disabled).toBe(true)
+    expect(rt.scope.t.value).toBe("")
+    expect(rt.scope.stopbtn.style.display).toBe("")
+    expect(f.calls).toContain("/api/task")
+    // 任务进行中用户切到别的会话(switchTo/newChat 只改 curSession)
+    rt.scope.curSession = "s2"
+    f.taskD.resolve(jsonResponse({ ok: true, reply: "完成!", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
+    await p
+    expect(rt.scope.b.disabled, "切走会话后发送按钮必须复原(否则回车发送也发不出去)").toBe(false)
+    expect(rt.scope.stopbtn.style.display).toBe("none")
+    expect(rt.scope.t.disabled).toBe(false)
+    expect(rt.scope.t.focused).toBeGreaterThan(0)
+    // 结果不渲染进切过去的会话聊天区:只有发送时那条用户气泡
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user"])
+  })
+
+  test("留在原会话:结果正常渲染,收尾照旧(对照)", async () => {
+    const f = mkFetch()
+    const rt = submitRuntime(f.impl)
+    rt.scope.t.value = "做个插件"
+    const p = run(rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: true, reply: "做好了", modifiedFiles: [], artifacts: [], usage: { input: 10, output: 5 } }))
+    await p
+    expect(rt.scope.b.disabled).toBe(false)
+    expect(rt.scope.stopbtn.style.display).toBe("none")
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "ok"])
+    expect(rt.messages[1].html).toContain("做好了")
+  })
+
+  test("任务请求失败(断网):发送按钮复原、停止键收起、错误气泡照出", async () => {
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") throw new TypeError("Failed to fetch")
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    })
+    rt.scope.t.value = "做个插件"
+    await run(rt)
+    expect(rt.scope.b.disabled).toBe(false)
+    expect(rt.scope.stopbtn.style.display).toBe("none")
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "err"])
+    expect(rt.messages[1].html).toContain("网络连接断了")
+  })
+
+  test("附件预检失败提前 return:发送按钮与输入框也复原,不发任务", async () => {
+    const f = mkFetch()
+    const rt = submitRuntime(f.impl)
+    rt.scope.t.value = "发个附件"
+    rt.scope.pendingFiles = [{ name: "big.bin", file: { size: 7 * 1000 * 1000 } }]
+    await run(rt)
+    expect(rt.scope.b.disabled).toBe(false)
+    expect(rt.scope.t.disabled).toBe(false)
+    expect(rt.scope.t.focused).toBeGreaterThan(0)
+    expect(rt.messages.map((m) => m.cls)).toEqual(["err"])
+    expect(rt.messages[0].html).toContain("太大")
+    expect(f.calls).not.toContain("/api/task")
+  })
+})
+
+// ---------------------------------------------------------------- K05: 更新弹窗转义
+
+function updRuntime(doc: Doc, fetchImpl: (url: string, init?: Rec) => Promise<any>) {
+  const a = MAIN_SCRIPT.indexOf("const UPD={")
+  const b = MAIN_SCRIPT.indexOf("updLoad();", a)
+  if (a < 0 || b < a) throw new Error("找不到更新弹窗那一段脚本")
+  const src = MAIN_SCRIPT.slice(a, b)
+  const esc = (s: any) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  const fn = new Function(
+    "document", "fetch", "esc", "AbortController", "setTimeout", "clearTimeout",
+    src + "\nreturn {updShowModal,updCheck,updRenderModal};",
+  )
+  return fn(doc, fetchImpl, esc, AbortController, setTimeout, clearTimeout) as Rec
+}
+
+describe("更新弹窗转义(K05)", () => {
+  const mk = (replies: Array<() => any>) => {
+    const doc = new Doc(HTML)
+    let n = 0
+    const fetchImpl = async () => replies[Math.min(n++, replies.length - 1)]()
+    const inst = updRuntime(doc, fetchImpl)
+    return { doc, inst, body: () => doc.els.updModalBody.innerHTML }
+  }
+
+  test("检查失败的错误文本含 HTML 标签:先 esc 再拼进弹窗,不形成 DOM XSS", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({ ok: false, error: '<img src=x onerror=alert(1)>检查失败' })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("检查更新失败")
+    expect(body()).not.toContain("<img")
+    expect(body()).toContain("&lt;img src=x onerror=alert(1)&gt;检查失败")
+  })
+
+  test("有新版时远端版本号 current / latest 含 HTML:转义后进弹窗(更新说明 notes 也照旧转义)", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({
+      ok: true, phase: "idle", source: "github", hasUpdate: true,
+      current: '1.0.0<img src=x onerror=alert(1)>',
+      latest: '2.0.0<svg onload=alert(1)>',
+      notes: "修复 <b>x</b> 与 <script>alert(1)</script>\n第二行",
+    })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("发现新版本")
+    const h = body()
+    expect(h).not.toContain("<img")
+    expect(h).not.toContain("<svg")
+    expect(h).not.toContain("<script")
+    expect(h).toContain("当前版本 v1.0.0&lt;img src=x onerror=alert(1)&gt; → 最新版本 <b>v2.0.0&lt;svg onload=alert(1)&gt;</b>")
+    expect(h).toContain("&lt;b&gt;x&lt;/b&gt;")
+    expect(h).toContain("&lt;script&gt;alert(1)&lt;/script&gt;")
+  })
+
+  test("已是最新版本的 current 含 HTML:转义后进弹窗", async () => {
+    const { inst, body } = mk([async () => jsonResponse({
+      ok: true, phase: "idle", source: "gitee", hasUpdate: false,
+      current: '1.0.0<img src=x onerror=alert(1)>', latest: '1.0.0<img src=x onerror=alert(1)>',
+    })])
+    await inst.updCheck()
+    const h = body()
+    expect(h).not.toContain("<img")
+    expect(h).toContain("当前 v1.0.0&lt;img src=x onerror=alert(1)&gt;,已是最新")
+  })
+
+  test("抛出的错误消息含 HTML(网络层 / HTTP 错误文案):转义后进弹窗", async () => {
+    const { inst, body } = mk([async () => { throw new Error("<script>alert(1)</script> 断网了") }])
+    await inst.updCheck()
+    const h = body()
+    expect(h).not.toContain("<script")
+    expect(h).toContain("&lt;script&gt;alert(1)&lt;/script&gt; 断网了")
+    // HTTP 非 2xx 时 updApi 把服务端 error 当人话抛出来:同样要转义
+    const http = mk([async () => jsonResponse({ ok: false, error: '<img src=x onerror=alert(2)>' }, 500)])
+    await http.inst.updCheck()
+    const h2 = http.body()
+    expect(h2).not.toContain("<img")
+    expect(h2).toContain("&lt;img src=x onerror=alert(2)&gt;")
+  })
+
+  test("更新进度轮询到失败相位的 error 含 HTML:转义后进弹窗", () => {
+    const { inst, body } = mk([async () => jsonResponse({})])
+    inst.updRenderModal({ phase: "error", error: "<svg onload=alert(1)>下载失败" })
+    const h = body()
+    expect(h).not.toContain("<svg")
+    expect(h).toContain("&lt;svg onload=alert(1)&gt;下载失败")
+  })
+})
+
+// ---------------------------------------------------------------- 已有插件弹窗(K15/K36/K37/K41)
+
+const PROJ_BEG = "// ---------- 已有插件 / 项目(独立弹窗,不放进设置面板;Phase 1,Issue #55) ----------"
+const PROJ_END = "// ---------- Agent 底座:"
+
+function projRuntime(doc: Doc, fetchImpl: (url: string, init?: Rec) => Promise<any>) {
+  const a = MAIN_SCRIPT.indexOf(PROJ_BEG)
+  const b = MAIN_SCRIPT.indexOf(PROJ_END, a)
+  if (a < 0 || b < a) throw new Error("找不到已有插件弹窗那一段脚本")
+  const src = MAIN_SCRIPT.slice(a, b)
+  // sbPendingRef 在沙箱那一段里声明;这一段只用到它的赋值(「去试运行」记 ref),给个同名变量接住
+  const prelude = "let sbPendingRef='';\n"
+  const tail = "\nreturn {renderProjects,loadProjects,openProjects,closeProjects,doLinkProject,projSay,projOpenSandbox," +
+    "get state(){return projState},get pending(){return projPending},get gen(){return projCheckGen},get sbPendingRef(){return sbPendingRef}};"
+  const fn = new Function("document", "fetch", prelude + src + tail)
+  return fn(doc, fetchImpl) as Rec
+}
+
+/** 把弹窗里的元素按真实嵌套挂起来(替身 document 只按 id 建了平表):Tab 焦点陷阱遍历的是 projModal 的后代 */
+function wireModal(doc: Doc) {
+  const modal = doc.els.projectsModal
+  for (const id of ["projClose", "projDirInput", "projPickBtn", "projLinkBtn", "projMsg", "projList"]) {
+    const el = doc.els[id]
+    if (el && el.parentNode !== modal) modal.appendChild(el)
+  }
+  for (const id of ["wrap", "setpanel"]) {
+    const el = doc.els[id]
+    if (el && !el.parentNode) doc.body.appendChild(el)
+  }
+}
+
+const linkedItem = (slug: string, extra: Rec = {}): Rec => ({
+  slug, linkId: "lnk_" + slug.padEnd(8, "0"), ref: `ext:${slug}`, id: slug, name: "插件" + slug, version: "1.0.0",
+  dir: "C:/ext/" + slug, missing: false, validId: true, warnings: [], ...extra,
+})
+
+/** 路由表式替身 fetch:handlers 的键是 "METHOD /path" 或 "/path";回调返回应答体(自动包成 jsonResponse)或一个 Response 形状的对象 */
+function projWorld(opts: {
+  linked: Rec[]
+  checkImpl?: (init: Rec, n: number) => any
+  linkImpl?: (init: Rec, n: number) => any
+  getImpl?: (n: number) => any
+  unlinkImpl?: (init: Rec, n: number) => any
+} = { linked: [] }) {
+  const doc = new Doc(HTML)
+  wireModal(doc)
+  const state = {
+    linked: [...opts.linked], checkCalls: 0, linkCalls: 0, getCalls: 0, unlinkCalls: 0,
+    calls: [] as Array<{ method: string; url: string; body: Rec }>,
+  }
+  const bodyOf = (init?: Rec) => {
+    try { return JSON.parse(String((init && init.body) || "{}")) as Rec } catch { return {} }
+  }
+  const wrap = (out: any) => (out && typeof out.json === "function" ? out : jsonResponse(out))
+  const fetchImpl = async (url: string, init?: Rec) => {
+    const method = (init && init.method ? String(init.method) : "GET").toUpperCase()
+    const body = bodyOf(init)
+    state.calls.push({ method, url: String(url), body })
+    if (url === "/api/projects" && method === "GET") {
+      state.getCalls++
+      if (opts.getImpl) return wrap(await opts.getImpl(state.getCalls))
+      return jsonResponse({ ok: true, linked: state.linked.map((x) => ({ ...x })), workspace: [], broken: "" })
+    }
+    if (url === "/api/projects/check" && method === "POST") {
+      state.checkCalls++
+      if (opts.checkImpl) return wrap(await opts.checkImpl(init as Rec, state.checkCalls))
+      return jsonResponse({ ok: true, passed: true, errors: 0, warnings: 0, issues: [] })
+    }
+    if (url === "/api/projects/unlink" && method === "POST") {
+      state.unlinkCalls++
+      if (opts.unlinkImpl) return wrap(await opts.unlinkImpl(init as Rec, state.unlinkCalls))
+      state.linked = state.linked.filter((x) => x.slug !== body.slug)
+      return jsonResponse({ ok: true, slug: body.slug })
+    }
+    if (url === "/api/projects/link" && method === "POST") {
+      state.linkCalls++
+      if (opts.linkImpl) return wrap(await opts.linkImpl(init as Rec, state.linkCalls))
+      return jsonResponse({ ok: true, item: { slug: "gamma", dir: "C:/ext/gamma" } })
+    }
+    if (url === "/api/projects/pick-dir" && method === "POST") return jsonResponse({ ok: true, canceled: true })
+    throw new Error("替身没有这条路由的桩:" + method + " " + url)
+  }
+  const inst = projRuntime(doc, fetchImpl)
+  return { doc, inst, state, bodyOf }
+}
+
+describe("已有插件弹窗交互(K15/K36/K37/K41)", () => {
+  const btnByFocus = (root: El, tok: string) => root.all().find((e) => e.tagName === "button" && e.getAttribute("data-proj-focus") === tok)
+
+  test("打开弹窗(K41):加载期间保留旧列表并标出「正在刷新列表…」、卡片按钮灰着,加载完恢复;背景 inert、焦点进输入框;Tab 焦点陷阱;Esc 关闭并还焦点;「🐾 去试运行」记下 ref 并关弹窗", async () => {
+    const alpha = linkedItem("alpha")
+    const beta = linkedItem("beta")
+    const row = (x: Rec) => ({ ...x })
+    let openLoadD: ReturnType<typeof deferred> | null = null
+    let getN = 0
+    const w = projWorld({
+      linked: [alpha, beta],
+      getImpl: () => {
+        getN++
+        if (getN === 1) return jsonResponse({ ok: true, linked: [row(alpha), row(beta)], workspace: [], broken: "" })
+        openLoadD = deferred()
+        return openLoadD.promise
+      },
+    })
+    await flush()
+    const { doc, inst } = w
+    // 初始 loadProjects(true) 已画好两张卡
+    expect(doc.els.projList.textContent).toContain("插件alpha")
+    expect(doc.els.projList.textContent).toContain("插件beta")
+    const trigger = new El("button")
+    trigger.doc = doc
+    // 打开弹窗:请求还没回来(openLoadD 挂着)
+    inst.openProjects({ currentTarget: trigger })
+    await flush()
+    expect(doc.els.projectsModal.classList.contains("open")).toBe(true)
+    // 背景 inert:header / #wrap / #setpanel
+    expect(doc.querySelector("header")!.getAttribute("inert")).toBe("")
+    expect(doc.els.wrap.getAttribute("inert")).toBe("")
+    expect(doc.els.setpanel.getAttribute("inert")).toBe("")
+    // 焦点进目录输入框
+    expect(doc.activeElement).toBe(doc.els.projDirInput)
+    // 加载期间:旧列表先留着(没清空),但标出正在刷新、卡片按钮灰着、aria-busy
+    expect(doc.els.projList.textContent).toContain("正在刷新列表…")
+    expect(doc.els.projList.textContent).toContain("插件alpha")
+    expect(doc.els.projList.getAttribute("aria-busy")).toBe("true")
+    const loadingBtns = doc.els.projList.all().filter((e) => e.tagName === "button")
+    expect(loadingBtns.length).toBeGreaterThan(0)
+    expect(loadingBtns.every((b) => b.disabled), "加载期间卡片按钮全灰着").toBe(true)
+    // 列表回来:标注消失,按钮恢复可点
+    openLoadD!.resolve(jsonResponse({ ok: true, linked: [row(alpha), row(beta)], workspace: [], broken: "" }))
+    await flush()
+    expect(doc.els.projList.textContent).not.toContain("正在刷新列表…")
+    expect(doc.els.projList.getAttribute("aria-busy")).toBeNull()
+    const checkBtns = doc.els.projList.all().filter((e) => e.tagName === "button" && e.textContent === "🩺 体检 check")
+    expect(checkBtns).toHaveLength(2)
+    expect(checkBtns.every((b) => !b.disabled)).toBe(true)
+    // Tab 焦点陷阱:在最后一个可聚焦元素上按 Tab → 回到第一个;在第一个上按 Shift+Tab → 到最后一个
+    const modal = doc.els.projectsModal
+    const focusables = modal.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex]:not([tabindex="-1"])')
+    expect(focusables.length).toBeGreaterThan(3)
+    const first = focusables[0], last = focusables[focusables.length - 1]
+    doc.activeElement = last
+    let prevented = false
+    modal.fire("keydown", { key: "Tab", shiftKey: false, preventDefault() { prevented = true } })
+    expect(prevented).toBe(true)
+    expect(doc.activeElement).toBe(first)
+    prevented = false
+    modal.fire("keydown", { key: "Tab", shiftKey: true, preventDefault() { prevented = true } })
+    expect(prevented).toBe(true)
+    expect(doc.activeElement).toBe(last)
+    // Esc 关闭:背景去掉 inert,焦点还给打开弹窗的触发按钮
+    doc.fire("keydown", { key: "Escape" })
+    expect(doc.els.projectsModal.classList.contains("open")).toBe(false)
+    expect(doc.querySelector("header")!.getAttribute("inert")).toBeNull()
+    expect(doc.els.wrap.getAttribute("inert")).toBeNull()
+    expect(doc.els.setpanel.getAttribute("inert")).toBeNull()
+    expect(doc.activeElement).toBe(trigger)
+    // 「🐾 去试运行」:记下 ref、关弹窗、打开设置面板(不还原焦点)
+    inst.openProjects({ currentTarget: trigger })
+    await flush()
+    expect(openLoadD, "第二次打开又发了一次 GET").toBeTruthy()
+    openLoadD!.resolve(jsonResponse({ ok: true, linked: [row(alpha), row(beta)], workspace: [], broken: "" }))
+    await flush()
+    const runBtn = btnByFocus(doc.els.projList, "run:lnk_" + "alpha".padEnd(8, "0"))!
+    expect(runBtn, "alpha 卡片上应有「🐾 去试运行」").toBeTruthy()
+    expect(runBtn.disabled).toBe(false)
+    runBtn.click()
+    await flush()
+    expect(doc.els.projectsModal.classList.contains("open")).toBe(false)
+    expect(inst.sbPendingRef).toBe("ext:alpha")
+    expect(doc.els.setpanel.classList.contains("open")).toBe(true)
+  })
+
+  test("体检在途状态跨重绘保留(K15):B 在途时 A 完成重绘,B 仍是「体检中…」且灰着不可再点;焦点回到 A 的新体检按钮;完成后 B 恢复", async () => {
+    const alpha = linkedItem("alpha")
+    const beta = linkedItem("beta")
+    const checkA = deferred<any>()
+    const checkB = deferred<any>()
+    const w = projWorld({
+      linked: [alpha, beta],
+      checkImpl: (init) => {
+        const ref = w.bodyOf(init).ref
+        return ref === "ext:alpha" ? checkA.promise : checkB.promise
+      },
+    })
+    await flush()
+    const { doc, inst } = w
+    inst.openProjects({ currentTarget: new El("button") })
+    await flush()
+    const keyA = "lnk_" + "alpha".padEnd(8, "0")
+    const keyB = "lnk_" + "beta".padEnd(8, "0")
+    // 先后点 B(2.5s 那条)与 A(120ms 那条):都还在途
+    const oldB = btnByFocus(doc.els.projList, "chk:" + keyB)!
+    const oldA = btnByFocus(doc.els.projList, "chk:" + keyA)!
+    expect(oldA && oldB).toBeTruthy()
+    doc.activeElement = oldB
+    oldB.click()
+    expect(oldB.disabled).toBe(true)
+    expect(oldB.textContent).toBe("🩺 体检中…")
+    doc.activeElement = oldA
+    oldA.click()
+    expect(oldA.disabled).toBe(true)
+    expect(inst.pending[keyA]).toBe(true)
+    expect(inst.pending[keyB]).toBe(true)
+    // A 先回来:重绘后 A 的卡有体检结果、A 按钮恢复可点;焦点回到 A 的新按钮(旧按钮已被销毁)
+    checkA.resolve(jsonResponse({ ok: true, passed: true, errors: 0, warnings: 1, issues: [{ severity: "warn", message: "小提醒" }] }))
+    await flush()
+    expect(inst.pending[keyA]).toBeUndefined()
+    expect(inst.pending[keyB], "B 仍在途").toBe(true)
+    expect(doc.els.projList.textContent).toContain("✅ 体检通过")
+    const newA = btnByFocus(doc.els.projList, "chk:" + keyA)!
+    const newB = btnByFocus(doc.els.projList, "chk:" + keyB)!
+    expect(newA).not.toBe(oldA)
+    expect(newA.disabled).toBe(false)
+    expect(newA.textContent).toBe("🩺 体检 check")
+    expect(doc.activeElement, "焦点回到同一 linkId 的体检按钮,不掉到 BODY").toBe(newA)
+    // B 的按钮在重绘里没被复原成可点:仍是「体检中…」且灰着;点它不会并发第二个体检请求
+    expect(newB.disabled, "在途的 B 重绘后仍灰着").toBe(true)
+    expect(newB.textContent).toBe("🩺 体检中…")
+    newB.click()
+    await flush()
+    expect(w.state.checkCalls, "在途时再点不并发第二次体检").toBe(2)
+    // B 回来:恢复可点、出结果
+    checkB.resolve(jsonResponse({ ok: true, passed: false, errors: 2, warnings: 0, issues: [{ severity: "error", message: "坏了" }] }))
+    await flush()
+    expect(inst.pending[keyB]).toBeUndefined()
+    const afterB = btnByFocus(doc.els.projList, "chk:" + keyB)!
+    expect(afterB.disabled).toBe(false)
+    expect(afterB.textContent).toBe("🩺 体检 check")
+    expect(doc.els.projList.textContent).toContain("❌ 体检未通过")
+    expect(doc.activeElement, "B 完成重绘后焦点仍在 A 的体检按钮上").toBe(btnByFocus(doc.els.projList, "chk:" + keyA))
+  })
+
+  test("取消关联(K15/K36):成功后卡片消失、角标清零、焦点不落到 BODY(回到目录输入框);解绑后晚到的旧 GET 不会让卡片/角标复活", async () => {
+    const alpha = linkedItem("alpha")
+    const beta = linkedItem("beta")
+    const staleGet = deferred<any>()
+    let getN = 0
+    const w = projWorld({
+      linked: [alpha, beta],
+      getImpl: () => {
+        getN++
+        if (getN === 1) return jsonResponse({ ok: true, linked: [alpha, beta], workspace: [], broken: "" })
+        if (getN === 2) return jsonResponse({ ok: true, linked: [alpha, beta], workspace: [], broken: "" }) // openProjects 打开时的刷新
+        if (getN === 3) return staleGet.promise // 晚到的旧请求(先发、后回)
+        return jsonResponse({ ok: true, linked: w.state.linked.map((x: Rec) => ({ ...x })), workspace: [], broken: "" })
+      },
+    })
+    await flush()
+    const { doc, inst } = w
+    inst.openProjects({ currentTarget: new El("button") })
+    await flush()
+    // 先发起一次旧的 loadProjects(false)(#2 挂着)
+    const oldLoad = inst.loadProjects(false)
+    // 用户取消关联 beta:本地立刻移除并重绘,随后的同步 GET(#3)回只剩 alpha
+    const keyB = "lnk_" + "beta".padEnd(8, "0")
+    const delB = btnByFocus(doc.els.projList, "del:" + keyB)!
+    doc.activeElement = delB
+    delB.click()
+    await flush()
+    expect(w.state.unlinkCalls).toBe(1)
+    expect(inst.state.linked.map((x: Rec) => x.slug)).toEqual(["alpha"])
+    expect(doc.els.projList.textContent).not.toContain("插件beta")
+    expect(doc.els.projList.textContent).toContain("插件alpha")
+    expect(doc.els.projBadge.textContent).toBe("1")
+    expect(doc.activeElement, "取消关联后焦点回到目录输入框,不掉到 BODY").toBe(doc.els.projDirInput)
+    // 晚到的旧 GET(#2)带回两张卡(含已解绑的 beta):代次不对,直接丢掉,不覆盖较新的列表
+    staleGet.resolve(jsonResponse({ ok: true, linked: [alpha, beta], workspace: [], broken: "" }))
+    await oldLoad
+    await flush()
+    expect(inst.state.linked.map((x: Rec) => x.slug), "晚到的旧响应不复活已解绑的卡片").toEqual(["alpha"])
+    expect(doc.els.projList.textContent).not.toContain("插件beta")
+    expect(doc.els.projBadge.textContent).toBe("1")
+    // 再解绑最后一个:角标清零、芯片文案回到「📂 已有插件」;列表为空时也走还焦点
+    w.state.linked = []
+    const keyA = "lnk_" + "alpha".padEnd(8, "0")
+    const delA = btnByFocus(doc.els.projList, "del:" + keyA)!
+    doc.activeElement = delA
+    delA.click()
+    await flush()
+    expect(inst.state.linked).toEqual([])
+    expect(doc.els.projBadge.textContent).toBe("")
+    expect(doc.els.projBadge.style.display).toBe("none")
+    expect(doc.els.projChip.textContent).toBe("📂 已有插件")
+    expect(doc.els.projList.textContent).toContain("还没有关联外部插件目录")
+    expect(doc.activeElement).toBe(doc.els.projDirInput)
+  })
+
+  test("doLinkProject(K36):关联成功但随后刷新列表失败时,提示「已关联…但列表未同步」,不再只显示「已关联」", async () => {
+    let getN = 0
+    const w = projWorld({
+      linked: [],
+      getImpl: () => {
+        getN++
+        if (getN === 1) return jsonResponse({ ok: true, linked: [], workspace: [], broken: "" })
+        return jsonResponse({ ok: false, error: "projects.json 读取失败" })
+      },
+    })
+    await flush()
+    const { doc, inst } = w
+    doc.els.projDirInput.value = "C:/ext/gamma"
+    await inst.doLinkProject()
+    expect(w.state.linkCalls).toBe(1)
+    expect(w.state.calls.find((c) => c.url === "/api/projects/link")!.body).toEqual({ dir: "C:/ext/gamma" })
+    expect(doc.els.projDirInput.value, "关联成功后清空输入框").toBe("")
+    expect(doc.els.projMsg.textContent).toContain("已关联:C:/ext/gamma")
+    expect(doc.els.projMsg.textContent).toContain("列表未同步")
+    expect(doc.els.projMsg.className).toBe("bad")
+    expect(doc.els.projLinkBtn.disabled).toBe(false)
+  })
+
+  test("目录输入框回车(K37):中文输入法组合态 / keyCode 229 不触发关联;正常回车发一次,在途时连按回车/重复点不再并发", async () => {
+    const linkD = deferred<any>()
+    const w = projWorld({ linked: [], linkImpl: () => linkD.promise })
+    await flush()
+    const { doc, inst } = w
+    const input = doc.els.projDirInput
+    const linkBtn = doc.els.projLinkBtn
+    input.value = "C:/ext/gamma"
+    expect((input.listeners.keydown || []).length).toBeGreaterThan(0)
+    const press = (ev: Rec) => {
+      let prevented = false
+      input.fire("keydown", { preventDefault() { prevented = true }, ...ev })
+      return prevented
+    }
+    // 中文路径选词回车(isComposing:true)
+    expect(press({ key: "Enter", isComposing: true })).toBe(false)
+    await flush()
+    expect(w.state.linkCalls).toBe(0)
+    // keyCode 229(部分输入法的组合态标记)
+    expect(press({ key: "Enter", keyCode: 229 })).toBe(false)
+    await flush()
+    expect(w.state.linkCalls).toBe(0)
+    // 正常回车:发一次 POST /api/projects/link
+    expect(press({ key: "Enter" })).toBe(true)
+    await flush()
+    expect(w.state.linkCalls).toBe(1)
+    expect(linkBtn.disabled).toBe(true)
+    // 在途时连按回车 / 直接再调 doLinkProject:不并发第二个 POST
+    expect(press({ key: "Enter" })).toBe(true)
+    await inst.doLinkProject()
+    await flush()
+    expect(w.state.linkCalls, "在途时连按回车不并发多个关联请求").toBe(1)
+    // 请求完成:按钮恢复
+    linkD.resolve(jsonResponse({ ok: true, item: { slug: "gamma", dir: "C:/ext/gamma" } }))
+    await flush()
+    expect(linkBtn.disabled).toBe(false)
+    expect(w.state.linkCalls).toBe(1)
+  })
+})

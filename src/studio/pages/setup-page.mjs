@@ -85,6 +85,7 @@ export const SETUP_PAGE = `<!doctype html>
   <div class="tip" id="probeTip" style="display:none"></div>
   <div class="tip">按你的服务商提供的模型名称填写,或点「探测可用模型」自动获取</div>
   <button id="go">保存并进入工坊 →</button>
+  <button id="enterAnyway" class="ghost" style="display:none">仍要进入工坊 →</button>
   <button id="try" class="ghost">🔌 先测一下能不能连上</button>
   <div id="msg" class="msg"></div>
   <details open><summary>什么是「OpenAI 兼容格式」?</summary>
@@ -172,8 +173,13 @@ function protoChange(){
   $('u').placeholder=cfg.req?'例如 https://api.example.com/v1':'留空自动用官方端点(探测/测试也生效;用代理/中转才需要填)';
 }
 $('proto').onchange=protoChange;protoChange();
+// 保存过但带警告(连接测试有提示):之后即使改了输入重存失败,「仍要进入工坊」也要能再露出来(配置已落盘,由用户决定进不进)
+let setupWarned=false;
+const setupEnterBtn=$('enterAnyway');
+if(setupEnterBtn)setupEnterBtn.onclick=()=>location.reload();
 $('go').onclick=async()=>{
-  const btn=$('go'),msg=$('msg');btn.disabled=true;msg.className='msg';
+  const btn=$('go'),msg=$('msg'),skip=$('enterAnyway');btn.disabled=true;msg.className='msg';
+  if(skip){skip.disabled=true;skip.style.display='none';}
   // 保存期间按钮变成进度提示(服务端连接测试最多 20 秒,写法对照「测一下」按钮),失败恢复原文案
   const old=btn.textContent;btn.textContent='正在测试连接…(最多 20 秒)';
   // 官方协议地址留空:自动回填官方端点再发(前端填进请求体,服务端不用动)
@@ -186,15 +192,18 @@ $('go').onclick=async()=>{
     if(j.ok){
       if(j.warning){
         // 保存成功但连接测试有提示(如模型名 404):不再 1.2 秒后自动刷新把警告吞掉。
-        // 配置此刻已保存落盘,按钮改为「仍要进入工坊」由用户决定;想改模型名改完再点保存即可。
+        // 配置此刻已保存落盘。保存按钮必须保持「保存」语义(只改文案,绝不把 onclick 换成 location.reload):
+        // 用户按提示改完模型名后要能再点它重新 POST /api/setup;想带着警告直接进工坊,点单独露出来的「仍要进入工坊」。
         msg.textContent='⚠️ '+(j.warning||'');msg.className='msg good';
-        btn.disabled=false;btn.textContent='仍要进入工坊 →';btn.onclick=()=>location.reload();
+        btn.disabled=false;btn.textContent='重新保存并测试 →';
+        setupWarned=true;
+        if(skip){skip.disabled=false;skip.style.display='';}
       }else{
         msg.textContent='✅ 配置成功,正在进入工坊…';msg.className='msg good';btn.textContent='✅ 正在进入工坊…';setTimeout(()=>location.reload(),1200);
       }
     }
-    else{msg.textContent='😢 '+(j.error||'配置失败');msg.className='msg bad';btn.disabled=false;btn.textContent=old;}
-  }catch(e){msg.textContent='😢 连接出错:'+e;msg.className='msg bad';btn.disabled=false;btn.textContent=old;}
+    else{msg.textContent='😢 '+(j.error||'配置失败');msg.className='msg bad';btn.disabled=false;btn.textContent=old;if(setupWarned&&skip){skip.disabled=false;skip.style.display='';}}
+  }catch(e){msg.textContent='😢 连接出错:'+e;msg.className='msg bad';btn.disabled=false;btn.textContent=old;if(setupWarned&&skip){skip.disabled=false;skip.style.display='';}}
 };
 // 主动测试:只测不存,填完随时可以点一下确认能不能连上
 $('try').onclick=async()=>{

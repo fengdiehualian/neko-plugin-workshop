@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +58,16 @@ TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 # 安装包对外的精确名:发布脚本的上传名、签名清单里的资产名、客户端挑资产认的都是它(issue #27)。
 # --out 不强制(本地试验包可以叫别的名字),但名字不是它时出完包要提醒一句,免得拿去发布才被拒。
 SETUP_NAME = "N.E.K.O.PluginWorkshop-Setup.exe"
+# 出包成功后写在 Setup.exe 旁边的旁路构建信息(publish_release.py 用它把这份 exe 的字节与本次构建绑定起来)。
+SETUP_INFO_SUFFIX = ".buildinfo.json"
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 # install.cmd 的模板。@@…@@ 是构建时填进去的值(install_cmd);写盘时必须能编成 ASCII(中文 Windows 会把
 # 无 BOM 的 UTF-8 .ps1/.cmd 当 GBK 解析,所以这里一个非 ASCII 字符都不许有)。
@@ -550,6 +561,18 @@ def main():
     ap.add_argument("--keep", action="store_true", help="保留临时打包目录")
     a = ap.parse_args()
 
+    out = os.path.abspath(a.out)
+    sidecar = out + SETUP_INFO_SUFFIX
+    tmp_out = out + ".building.exe"
+    # 开工第一件事:删掉上一版产物(含旁路构建信息与可能的半成品)。之后任何一道闸(assert_fresh / runtime_source /
+    # extras_names / install_cmd)、IExpress 或换图标步骤失败,磁盘上都不会留着上一版 Setup.exe 被当成新包发出去。
+    for stale in (out, sidecar, tmp_out):
+        if os.path.exists(stale):
+            try:
+                os.remove(stale)
+            except OSError as e:
+                raise SystemExit("删不掉旧产物 %s:%s(被占用就先关掉正在读它的程序再重跑)" % (stale, e))
+
     info = assert_fresh(a.zip)
     source = runtime_source(a.runtimes, info)
     extras = extras_names(a.extras, info)
@@ -563,25 +586,67 @@ def main():
         shutil.copyfile(os.path.join(os.path.abspath(a.extras), extras[key]), os.path.join(work, extras[key]))
     with open(os.path.join(work, "install.cmd"), "w", encoding="ascii", newline="\r\n") as f:
         f.write(cmd_text)
-    out = os.path.abspath(a.out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     sed_path = os.path.join(work, "build.sed")
+    # 先打到临时名,全套步骤(含换图标)都成功后才 os.replace 成正式名:失败绝不在 --out 留下产物
     with open(sed_path, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(SED.format(out=out, work=work.rstrip("\\"), rt_name=extras["rt"], engine=extras["engine"],
+        f.write(SED.format(out=tmp_out, work=work.rstrip("\\"), rt_name=extras["rt"], engine=extras["engine"],
                            corpus=extras["corpus"], git=extras["git"]))
 
-    iexpress = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "iexpress.exe")
-    # /N 不弹 UI,/Q 静默;必须屏蔽 MSYS 的路径转换,否则 /N 会被当成 N:\
-    env = dict(os.environ, MSYS2_ARG_CONV_EXCL="*")
-    r = subprocess.run([iexpress, "/N", "/Q", sed_path], env=env, capture_output=True, text=True)
-    if r.returncode != 0 or not os.path.isfile(out):
-        raise SystemExit(f"IExpress 失败: rc={r.returncode} {r.stderr[:200]}")
     # 2026-12-19 起 Setup.exe 用仓库根目录的 icon.ico 当文件图标(IExpress 自己只能给 wextract 的默认图标)
     icon_path = os.path.join(ROOT, "icon.ico")
     if not os.path.isfile(icon_path):
+        shutil.rmtree(work, ignore_errors=True)
         raise SystemExit("找不到仓库根目录的 icon.ico(出包必需件;没有它 Setup.exe 就没有工坊自己的图标)")
-    apply_exe_icon(out, icon_path)
+    iexpress = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "iexpress.exe")
+    # /N 不弹 UI,/Q 静默;必须屏蔽 MSYS 的路径转换,否则 /N 会被当成 N:\
+    env = dict(os.environ, MSYS2_ARG_CONV_EXCL="*")
+    try:
+        r = subprocess.run([iexpress, "/N", "/Q", sed_path], env=env, capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.isfile(tmp_out):
+            raise SystemExit(f"IExpress 失败: rc={r.returncode} {r.stderr[:200]}")
+        apply_exe_icon(tmp_out, icon_path)
+        os.replace(tmp_out, out)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
+        raise
+    # 旁路构建信息(Setup.exe 旁边):记录这份 exe 的 sha256/体积、version/ref/commit 与打进 exe 的 payload.zip
+    # 的 sha256。publish_release.py 核对它与手里这份 exe、update-zip(同一份 payload 字节)一致才允许发布。
+    doc = {
+        "generator": "workbench/make-setup-iexpress.py",
+        "version": info.get("version"),
+        "ref": info.get("ref"),
+        "commit": info.get("commit"),
+        "builtAt": info.get("builtAt"),
+        "packedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "setupSha256": _sha256_file(out),
+        "setupSize": os.path.getsize(out),
+        "payloadSha256": _sha256_file(a.zip),
+        "payloadSize": os.path.getsize(a.zip),
+        "runtime": {"name": source["name"], "size": source["size"], "sha256": source["sha256"]},
+        "extras": {"engine": extras["engine"], "corpus": extras["corpus"], "git": extras["git"],
+                   "engineSha256": extras["engine_sha256"], "gitSha256": extras["git_sha256"],
+                   "forgeTree": extras["forge_tree"]},
+    }
+    sidecar_tmp = sidecar + ".part"
+    try:
+        with open(sidecar_tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(sidecar_tmp, sidecar)
+    except BaseException:
+        try:
+            if os.path.exists(sidecar_tmp):
+                os.remove(sidecar_tmp)
+        except OSError:
+            pass
+        raise
     print(f"OK {out}  {os.path.getsize(out):,} 字节")
+    print("旁路构建信息:", sidecar)
     print("安装包里带着:载荷、%s(%s 字节,sha256 %s…)与随包三件 %s / %s / %s;新机器首装不用联网" % (
         source["name"], format(source["size"], ","), source["sha256"][:16], extras["engine"], extras["corpus"], extras["git"]))
     print("运行时包仍单独发布(老版本安装器与手工修复用):%s" % " , ".join(source["urls"]))

@@ -43,7 +43,8 @@ const REAL_IO = {
   read: (p) => readFileSync(p, "utf8"),
   size: (p) => statSync(p).size,
   mkdir: (p) => mkdirSync(p, { recursive: true }),
-  write: (p, text) => writeFileSync(p, text, "utf8"),
+  // 独占创建(flag: wx):目标 .tmp 已存在时抛 EEXIST,绝不覆盖别人的文件
+  write: (p, text) => writeFileSync(p, text, { encoding: "utf8", flag: "wx" }),
   rename: (from, to) => renameSync(from, to),
   remove: (p) => rmSync(p, { force: true }),
   now: () => Date.now(),
@@ -213,8 +214,8 @@ function dropTmp(tmp, io) {
 }
 
 /** 把整份预设写回去,三步:写 .tmp → 改名成正式文件 → 回读核对(check 拿回读到的记录,说对不对得上)。
- *  任何一步失败都先删掉自己写出来的 .tmp 再返回 { ok: false, status, error }。写的这一步自己就失败时不去删它:
- *  写之前那个位置上已经有东西(被别的文件、文件夹占着),那不是面板写的。 */
+ *  任何一步失败都先删掉自己写出来的 .tmp 再返回 { ok: false, status, error }。那个位置上已经存在 .tmp
+ *  (文件或文件夹)时直接拒绝:不覆盖它,也不删它;写这一步失败时,只有本次独占创建出来的半截文件才删。 */
 function writeDoc(file, doc, io, check) {
   let text
   try { text = JSON.stringify(doc, null, 2) + "\n" } catch (e) { return { ok: false, status: 500, error: `预设没存上:写不出去(${e.message})。` } }
@@ -222,16 +223,20 @@ function writeDoc(file, doc, io, check) {
   const tmp = `${file}.tmp`
   const taken = io.exists(tmp)
   try { io.mkdir(dirname(file)) } catch {}
+  const occupied = `那个位置已经被别的东西占着,面板没有动它:把 ${basename(tmp)} 改名或删掉以后再试。`
+  if (taken) return { ok: false, status: 500, error: `预设没存上:写临时文件失败(目标位置已被占用)。${occupied}` }
   try {
     io.write(tmp, text)
   } catch (e) {
-    // 写之前没有它,写的时候才失败(比如磁盘满了):留下来的半截文件是面板这次写的,删掉
-    const left = taken ? `那个位置已经被别的东西占着,面板没有动它:把 ${basename(tmp)} 改名或删掉以后再试。` : dropTmp(tmp, io)
+    // 写之前没有它:EEXIST 是检查之后被别的程序占上了(独占创建不会覆盖它),不删;
+    // 别的失败(比如磁盘满了)留下来的半截文件是面板这次写的,删掉
+    const left = e && e.code === "EEXIST" ? occupied : dropTmp(tmp, io)
     return { ok: false, status: 500, error: `预设没存上:写临时文件失败(${e.message})。${left}` }
   }
   try {
     io.rename(tmp, file)
   } catch (e) {
+    // 走到这里说明 .tmp 是本次独占创建成功的,清理它不影响别人的文件
     return { ok: false, status: 500, error: `预设没存上:改名失败(${e.message})。${dropTmp(tmp, io)}` }
   }
   const back = readDoc(file, io)

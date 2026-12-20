@@ -15,7 +15,7 @@
  */
 
 import { createServer } from "node:http"
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, createReadStream, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
 import { join, dirname, basename, normalize, resolve, relative, isAbsolute, delimiter } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -27,9 +27,10 @@ import { loadConfig } from "./src/studio/config.mjs"
 // 试运行沙箱:核对 forge、起进程、切行、按 PID 杀树都在 runner 里;状态由本文件持有后传进去。
 // startSandboxServiceOp(二期,方案 9.4)只在下面那一条 POST /api/sandbox/service 里调:启停沙箱服务只由用户点按钮触发
 import {
-  bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnv,
+  bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnvSync,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
-  sandboxRunSnapshot, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun, WS_DIR_RE,
+  sandboxPullTools, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupStatus, startSandboxRunAsync, startSandboxServiceOp,
+  startSandboxSetup, stopSandboxRun, WS_DIR_RE,
 } from "./src/studio/sandbox-runner.mjs"
 // 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
 import {
@@ -607,6 +608,9 @@ function loadUserSettings() {
     if (typeof s.retryDelaySec === "number" && s.retryDelaySec > 0) config.retryDelaySec = Math.min(60, Math.floor(s.retryDelaySec))
     if (typeof s.timeoutSec === "number" && s.timeoutSec > 0) config.timeoutSec = Math.min(7200, Math.max(60, Math.floor(s.timeoutSec)))
     if (typeof s.stallTimeoutSec === "number" && s.stallTimeoutSec > 0) config.stallTimeoutSec = Math.min(1800, Math.max(30, Math.floor(s.stallTimeoutSec)))
+    // 思考强度:设置页 /api/think 写进 settings.json,启动时必须读回(否则重启后回退 auto,
+    // 启动时的 applyEnabledApi/zcodeRuntimeEnv 会把错误档位写进引擎配置);非法值回退 auto(K19)
+    if (s.thinkingLevel !== undefined) config.thinkingLevel = THINK_LEVELS.includes(s.thinkingLevel) ? s.thinkingLevel : "auto"
     if (typeof s.uiFont === "string" && s.uiFont) config.uiFont = s.uiFont
     if (typeof s.uiFontSize === "number" && s.uiFontSize > 0) config.uiFontSize = Math.min(130, Math.max(85, Math.floor(s.uiFontSize)))
     // N.E.K.O 路径:设置页显式填过的值优先于启动时的自动探测(空串=没设过,不动探测结果)
@@ -980,14 +984,18 @@ loadUserMemory()
 // ---------- 多 API 配置(runtime\apis.json):设置面板读写,可存多套,任选一套启用 ----------
 const APIS_FILE = join(__dirname, "runtime", "apis.json")
 let apis = { enabledId: null, items: [] } // items: {id, name, baseURL, apiKey, modelID}
+// apis.json 是否已成为权威来源(读到合法文件或本进程写过一次):一旦为 true,
+// 哪怕 items 被删空也不再回退去读旧引擎配置,hasValidKey() 才能正确回到 false(回引导页)
+let apisLoaded = false
 function loadApis() {
   try {
     const raw = JSON.parse(readFileSync(APIS_FILE, "utf8"))
-    if (raw && Array.isArray(raw.items)) apis = raw
+    if (raw && Array.isArray(raw.items)) { apis = raw; apisLoaded = true }
   } catch {}
 }
 function saveApis() {
   writeJsonAtomic(APIS_FILE, apis)
+  apisLoaded = true
 }
 function enabledApi() {
   return apis.items.find((a) => a.id === apis.enabledId) || null
@@ -1027,9 +1035,9 @@ loadApis()
 // 启动时同步一次:保证 config.model 与引擎配置一致(否则 driveAgent 拿到空 model,走错 provider)
 if (enabledApi()) applyEnabledApi()
 // 引导页/设置共用:引擎配置文件里有有效密钥即视为已配置(兼容老用户);
-// apis.json 存在时以它为准
+// apis.json 存在时以它为准(删空后不再回退读旧引擎配置)
 function hasValidKey() {
-  if (apis.items.length) return Boolean(enabledApi())
+  if (apis.items.length || apisLoaded) return Boolean(enabledApi())
   const p = currentProvider()
   return Boolean(p && p.apiKey && p.baseURL && p.model && !PLACEHOLDER.test(p.apiKey))
 }
@@ -1616,27 +1624,60 @@ const PROJECTS_FILE = join(__dirname, "runtime", "projects.json")
 // 静态扫入口:@plugin_entry 的写法样例见 plugin-forge 的 tests/fixtures/plugins/demo_ok/__init__.py。
 // 位置参数与 id= 都认;id 不在第一个的(@plugin_entry(name=…, id=…))扫不到,页面允许手填。
 const SB_ENTRY_RE = /@plugin_entry\s*\(\s*(?:id\s*=\s*)?["']([^"']+)["']/g
-const SB_SCAN_SKIP_DIRS = new Set([".venv", "vendor", "__pycache__", "node_modules", ".git"])
+const SB_SCAN_SKIP_DIRS = new Set([
+  ".venv", "venv", "env", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".eggs", "site-packages",
+  "vendor", "__pycache__", "node_modules", ".git",
+])
 const SB_SCAN_FILE_MAX = 200          // 每个插件最多扫这么多 .py
 const SB_SCAN_SIZE_MAX = 2 * 1024 * 1024 // 单文件超过就不读
+const SB_SCAN_DIR_MAX = 500           // 每个插件最多访问这么多层目录(含链接目标):大目录/链接环不许把单线程工坊卡住
+const SB_SCAN_DEPTH_MAX = 10          // 目录递归深度上限
 const SB_PLUGIN_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/ // 与 forge 的 plugin-add / plugin-rm 同规则
 
-/** 扫一个插件目录里的入口:最多 200 个 .py、单文件 2MB,跳过 .venv 这类目录。扫不到的不伪造,页面可以手填。 */
+/** 扫一个插件目录里的入口:最多 500 层目录、200 个 .py、单文件 2MB,跳过 venv 这类目录。
+ *  用 lstatSync + realpath 的 visited 集合防符号链接/junction 回环(同一个真实目录只走一次),
+ *  目录总数与递归深度也计入上限;扫不到的不伪造,页面可以手填。 */
 function sandboxScanEntries(dir) {
   const found = new Map()
   let scanned = 0
-  const walk = (d) => {
+  let dirsSeen = 0
+  const visited = new Set()
+  // 真实路径归一化:优先 realpathSync.native —— Windows 上它把 8.3 短路径(ADMINI~1)与 junction
+  // 统一规范成长路径,不会出现「直接目录一条键、junction 解析出另一条键」导致环没被认出来;
+  // Windows 盘符/目录名不分大小写,统一小写再比;解析不了(无权限等)就跳过
+  const realKey = (p) => {
+    let real = ""
+    try {
+      real = realpathSync.native ? realpathSync.native(p) : realpathSync(p)
+    } catch {
+      try { real = realpathSync(p) } catch { return null }
+    }
+    return process.platform === "win32" ? real.toLowerCase() : real
+  }
+  const walk = (d, depth) => {
+    if (depth > SB_SCAN_DEPTH_MAX || dirsSeen >= SB_SCAN_DIR_MAX || scanned >= SB_SCAN_FILE_MAX) return
+    const key = realKey(d)
+    if (!key || visited.has(key)) return
+    visited.add(key)
+    dirsSeen++
     let names
     try { names = readdirSync(d).sort() } catch { return }
     for (const name of names) {
+      if (dirsSeen >= SB_SCAN_DIR_MAX || scanned >= SB_SCAN_FILE_MAX) return
       const full = join(d, name)
-      let st
-      try { st = statSync(full) } catch { continue }
+      let lst
+      try { lst = lstatSync(full) } catch { continue }
+      // 符号链接/junction:lstat 只看链接本身,再 stat 一次看它指向什么;目录链接同样走 walk,
+      // 由上面的 visited(真实路径)拒绝指回父目录/自身的环
+      let st = lst
+      if (lst.isSymbolicLink()) {
+        try { st = statSync(full) } catch { continue }
+      }
       if (st.isDirectory()) {
-        if (!SB_SCAN_SKIP_DIRS.has(name)) walk(full)
+        if (!SB_SCAN_SKIP_DIRS.has(name)) walk(full, depth + 1)
         continue
       }
-      if (!st.isFile() || !name.endsWith(".py") || scanned >= SB_SCAN_FILE_MAX || st.size > SB_SCAN_SIZE_MAX) continue
+      if (!st.isFile() || !name.endsWith(".py") || st.size > SB_SCAN_SIZE_MAX) continue
       let text
       try { text = readFileSync(full, "utf8") } catch { continue }
       scanned++
@@ -1645,7 +1686,7 @@ function sandboxScanEntries(dir) {
       }
     }
   }
-  walk(dir)
+  walk(dir, 0)
   return [...found].map(([id, file]) => ({ id, file }))
 }
 
@@ -1724,7 +1765,8 @@ async function sandboxStatus() {
   const paths = resolveSandboxPaths(__dirname, config)
   const forge = checkSandboxForge(__dirname, process.env)
   const sbcfg = readSandboxConfig(paths.root)
-  const probe = await probeSandboxEnv(paths.python, paths.root)
+  // 同步探测(与一键安装部署的预检同一份):多一个 pythonRuns —— 解释器本身起不起得来
+  const probe = probeSandboxEnvSync(paths.python, paths.root, process.env)
   const commands = sandboxCommandLines(__dirname, { ...paths, script: forge.script }, probe)
   // 版本太旧、forge 比面板新时不给「重新取 forge」的命令:重新取解决不了,该升的是钉版或工坊(方案 6.10)。
   // 钉版清单和语料锁冲突、有核对不到的文件时也不给:那一行已有的文件夹不覆盖、多出来的文件删不掉,跑了也没用(方案 8.2)
@@ -1732,14 +1774,9 @@ async function sandboxStatus() {
   // 外部模式不自动放:只给一条手动放入的整行命令,插件目录留尖括号由用户自己填
   commands.pluginAdd = `${quoteCmdArg(paths.python)} ${quoteCmdArg(forge.script)} plugin-add --root ${quoteCmdArg(paths.root)} --src "<工作区里的插件目录>"`
   // 「取 forge」那一行要用的两个程序(工坊探测,不是事件):forge 钉的是 git 来源,拉取脚本要起 git、再用 tar 解包
-  // (workbench/fetch_corpus.cjs:246-312);PATH 上找不到就把话说明,免得用户复制了命令才看到报错
-  // git 有两处可找:PATH 上的(用户自己装的;没有的话是启动时接在 PATH 末尾的随包便携版,见 boot()),再不行是随包那一份
-  // (fetch_corpus.cjs 在 PATH 上找不到 git 时自己退到它)。所以 gitOnPath 说的是「这一行找得到 git」,
-  // gitBundled 说的是找到的是不是随包那一份(v1.2.89 起 Windows 安装器带;Linux 首装包不带,那边照旧要自己装 git)
-  const bundled = bundledGitDir(__dirname)
-  const git = findOnPath("git", process.env) || (bundled ? join(bundled, "git.exe") : "")
-  const sameDir = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
-  const tools = { git, gitBundled: !!bundled && sameDir(dirname(git), bundled), tar: findOnPath("tar", process.env) }
+  // (workbench/fetch_corpus.cjs:246-312);PATH 上找不到就把话说明,免得用户复制了命令才看到报错。
+  // 探测本身抽到 runner 的 sandboxPullTools(与一键安装部署的预检共用一份,gitBundled 口径不变)
+  const tools = sandboxPullTools(__dirname, process.env)
   return {
     running: publicSandboxRun(sandboxState, sandboxState.cur),
     forge,
@@ -1759,6 +1796,9 @@ async function sandboxStatus() {
     // 二期公共件:两项都是工坊自己的事实,不是事件。复现包里写版本号、按平台给命令行参数加引号要用
     appVersion: APP_VERSION,
     platform: process.platform,
+    // 一键安装部署的资格探测(追加在末尾,原有键序不变):解释器起不起得来、沙箱配置指向的源码目录完不完整
+    pythonRuns: probe.pythonRuns,
+    repoReady: sandboxRepoReady(sbcfg),
   }
 }
 
@@ -1822,6 +1862,17 @@ loadSessions()
 // ---------- HTTP 服务 ----------
 let busy = false
 let currentAbort = null // 当前任务的 AbortController(停止按钮用)
+// 当前占用 busy 的 /api/task 请求令牌:busy/currentAbort 只能由持有者复位(releaseTask),
+// 防止旧任务收尾把新任务的 busy 清掉(K02)
+let taskTokenSeq = 0
+let currentTaskToken = 0
+/** 任务进行中时,会重启/停止本地引擎的写路由统一回 429;返回 true 表示已经应答 */
+function rejectIfBusy(res, what) {
+  if (!busy) return false
+  res.writeHead(429, { "content-type": "application/json; charset=utf-8" })
+  res.end(JSON.stringify({ ok: false, error: `任务进行中,完成后再${what}` }))
+  return true
+}
 let enginePoisoned = false // 引擎毒化标记:看门狗中止/模型不可用后,引擎可能拒绝后续模型调用,需重启自愈
 let lastRetryRestarted = false // 最近一次「重试前是否已重启过引擎」,避免任务结束再重复重启
 
@@ -2030,7 +2081,10 @@ const srv = createServer(async (req, res) => {
       return
     }
     if (req.method === "POST" && url.pathname === "/api/setup") {
+      // 任务进行中不保存/重启引擎(K17):写 provider + restartEngineBackground 会杀掉正在跑的任务
+      if (rejectIfBusy(res, "保存模型服务")) return
       const body = await readBody(req)
+      if (rejectIfBusy(res, "保存模型服务")) return
       let b = {}
       try { b = JSON.parse(body) } catch {}
       const baseURL = String(b.baseURL || "").trim().replace(/\/+$/, "")
@@ -2073,6 +2127,8 @@ const srv = createServer(async (req, res) => {
       const warning = test.ok
         ? (test.model && test.model !== modelID ? `连接成功(服务商实际使用模型:${test.model})` : "")
         : softWarning(test)
+      // 连接测试 await(最长 20s)之后、落盘/重启引擎之前再查一次:期间启动的任务不能被这次重启杀掉(K17)
+      if (rejectIfBusy(res, "保存模型服务")) return
       try {
         // 写入多 API 存储 + 写引擎配置(引导页等价于“添加并启用第一套 API”)
         const id = "api_" + Date.now().toString(36)
@@ -2183,7 +2239,10 @@ const srv = createServer(async (req, res) => {
         return json(200, { ok: true, mode: backendCfg.mode, zcodeCmd: zcodeCmd(), zcodeMode: backendCfg.zcodeMode, zcode: z, zcodeBundled: l.bundled, zcodeRunCmd: l.cmd, engineMode: config.engineMode, cliReady: cliEngineReady(), nekoRepo: config.nekoRepo || null })
       }
       if (req.method === "POST") {
+        // 任务进行中不切底座(K17):切到 zcode 会 stopEngine(),切回 opencode 会 restartEngineBackground()
+        if (rejectIfBusy(res, "切换底座")) return
         const body = await readBody(req)
+        if (rejectIfBusy(res, "切换底座")) return
         let b = {}
         try { b = JSON.parse(body) } catch {}
         const mode = String(b.mode || "").trim()
@@ -2419,7 +2478,10 @@ const srv = createServer(async (req, res) => {
       return
     }
     if (req.method === "POST" && url.pathname === "/api/apis") {
+      // 任务进行中不改 API 配置(K17):新增启用项会 applyEnabledApi + restartEngineBackground
+      if (rejectIfBusy(res, "修改 API 配置")) return
       const body = await readBody(req)
+      if (rejectIfBusy(res, "修改 API 配置")) return
       let b = {}
       try { b = JSON.parse(body) } catch {}
       const baseURL = String(b.baseURL || "").trim().replace(/\/+$/, "")
@@ -2456,6 +2518,8 @@ const srv = createServer(async (req, res) => {
           ? (test.model && test.model !== modelID ? `连接成功(服务商实际使用模型:${test.model})` : "")
           : softWarning(test)
       }
+      // 连接测试 await 之后、启用/重启引擎之前再查一次:期间启动的任务不能被这次重启杀掉(K17)
+      if (rejectIfBusy(res, "修改 API 配置")) return
       const id = "api_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
       // 上下文窗口:留空(=null)跟随全局默认,填了就用这套 API 自己的
       let ownCtx = null
@@ -2480,9 +2544,12 @@ const srv = createServer(async (req, res) => {
     let am = url.pathname.match(/^\/api\/apis\/([^/]+)$/)
     // 编辑已有 API:PUT 语义(只改传了的字段);apiKey 留空/不传 = 沿用原密钥
     if (req.method === "PUT" && am) {
+      // 任务进行中不改 API 配置(K17):编辑启用项会 applyEnabledApi + restartEngineBackground
+      if (rejectIfBusy(res, "修改 API 配置")) return
       const a = apis.items.find((x) => x.id === am[1])
       if (!a) { res.writeHead(404, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify({ ok: false, error: "配置不存在" })); return }
       const body = await readBody(req)
+      if (rejectIfBusy(res, "修改 API 配置")) return
       let b = {}
       try { b = JSON.parse(body) } catch {}
       const baseURL = b.baseURL !== undefined ? String(b.baseURL).trim().replace(/\/+$/, "") : a.baseURL
@@ -2510,13 +2577,15 @@ const srv = createServer(async (req, res) => {
         const inv = validateApiFields(baseURL, apiKey, mm)
         if (inv) return bad(inv)
       }
-      // 上下文窗口:只在显式传了才改;null/空串=清除(跟随全局)
-      if (b.contextLimit !== undefined) {
-        if (b.contextLimit === null || String(b.contextLimit).trim() === "") delete a.contextLimit
+      // 上下文窗口:只在显式传了才改;null/空串=清除(跟随全局)。
+      // 先校验,等连接测试与 busy 复查都过了再落到 a 上(免得 400/429 时内存里的 API 已被半改)
+      const ctxTouched = b.contextLimit !== undefined
+      let ctxNext = null
+      if (ctxTouched) {
+        if (b.contextLimit === null || String(b.contextLimit).trim() === "") ctxNext = null
         else {
-          const v = normCtxLimit(b.contextLimit)
-          if (!v) return bad("上下文容量要在 1000 ~ 10000000 tokens 之间(留空则跟随全局)")
-          a.contextLimit = v
+          ctxNext = normCtxLimit(b.contextLimit)
+          if (!ctxNext) return bad("上下文容量要在 1000 ~ 10000000 tokens 之间(留空则跟随全局)")
         }
       }
       const isEnabled = apis.enabledId === a.id
@@ -2528,6 +2597,12 @@ const srv = createServer(async (req, res) => {
         warning = test.ok
           ? (test.model && test.model !== modelID ? `连接成功(服务商实际使用模型:${test.model})` : "")
           : softWarning(test)
+      }
+      // 连接测试 await 之后、落盘/重启引擎之前再查一次:期间启动的任务不能被这次重启杀掉(K17)
+      if (rejectIfBusy(res, "修改 API 配置")) return
+      if (ctxTouched) {
+        if (ctxNext === null) delete a.contextLimit
+        else a.contextLimit = ctxNext
       }
       a.name = name
       a.baseURL = baseURL
@@ -2545,14 +2620,30 @@ const srv = createServer(async (req, res) => {
       return
     }
     if (req.method === "DELETE" && am) {
+      // 任务进行中不删 API 配置(K17/K18):删当前启用项会切换 provider 并重启引擎
+      if (rejectIfBusy(res, "删除 API 配置")) return
       const i = apis.items.findIndex((a) => a.id === am[1])
       if (i >= 0) {
+        const wasEnabled = apis.enabledId === am[1]
         apis.items.splice(i, 1)
-        if (apis.enabledId === am[1]) {
+        if (wasEnabled) {
           apis.enabledId = apis.items[0]?.id || null
           if (apis.enabledId) applyEnabledApi()
         }
         saveApis()
+        if (wasEnabled) {
+          if (apis.enabledId) {
+            // 删掉的是正在用的那套:引擎还拿着旧 provider 配置,必须重启并标记过期(K18)
+            restartEngineBackground()
+          } else {
+            // 删空了:清掉旧引擎配置与当前模型、停掉本地引擎;apisLoaded 已为 true,hasValidKey() 回到 false(首页回引导页)
+            config.model = ""
+            try { if (existsSync(ENGINE_CONFIG_FILE)) unlinkSync(ENGINE_CONFIG_FILE) } catch (e) { console.warn("[wb-studio] 清理引擎配置失败:", e?.message) }
+            engineConfigStale = false
+            enginePoisoned = false
+            try { stopEngine() } catch {}
+          }
+        }
       }
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
       res.end(JSON.stringify({ ok: true, enabledId: apis.enabledId }))
@@ -2560,6 +2651,7 @@ const srv = createServer(async (req, res) => {
     }
     if (req.method === "POST" && am) {
       // 启用某套 API:立即切换并快速应答(连接测试 12s,软失败不拦),引擎后台带新配置重启
+      if (rejectIfBusy(res, "切换 API 配置")) return
       const a = apis.items.find((x) => x.id === am[1])
       if (!a) { res.writeHead(404, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify({ ok: false, error: "配置不存在" })); return }
       const test = await testProvider({ baseURL: a.baseURL, apiKey: a.apiKey, modelID: a.modelID, protocol: a.protocol }, 12_000)
@@ -2568,6 +2660,8 @@ const srv = createServer(async (req, res) => {
         res.end(JSON.stringify({ ok: false, error: `这套配置当前不可用:${test.error}(未切换,继续用原来的)` }))
         return
       }
+      // 连接测试 await 之后、切换/重启引擎之前再查一次:期间启动的任务不能被这次重启杀掉(K17)
+      if (rejectIfBusy(res, "切换 API 配置")) return
       apis.enabledId = a.id
       saveApis()
       applyEnabledApi()
@@ -2927,6 +3021,7 @@ const srv = createServer(async (req, res) => {
         ok: true, ...snap, busy: svcBusy,
         op: svcBusy ? { id: svc.id, kind: svc.kind, action: svc.action, stage: svc.stage, pid: svc.pid, startedAt: svc.startedAt, alive: true } : null,
         trialRunning: !!(sandboxState.cur && sandboxState.cur.alive),
+        setupRunning: !!(sandboxState.setup && sandboxState.setup.alive),
       })
     }
     if (req.method === "POST" && url.pathname === "/api/sandbox/service") {
@@ -2939,6 +3034,28 @@ const srv = createServer(async (req, res) => {
       try { b = JSON.parse(body) } catch {}
       b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
       const r = startSandboxServiceOp(sandboxState, b.action, { workshopRoot: __dirname, config, log: console.log })
+      return sbJson(r.ok ? 200 : r.status, r.ok
+        ? { ok: true, op: r.op }
+        : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
+    }
+    if (req.method === "GET" && url.pathname === "/api/sandbox/setup") {
+      // 一键安装部署的状态(二期):只读内存里的 state.setup,不调探测、不写盘、不打日志;和 status / service 同一待遇,
+      // 不另外要 token。只给元信息 + 公开计划(不带事件行、stderr、detail、argv、repoDir);页面刷新后靠它接上进行中的部署。
+      // 永远回 200:有没有在部署由 busy / op 说话
+      return sbJson(200, sandboxSetupStatus(sandboxState))
+    }
+    if (req.method === "POST" && url.pathname === "/api/sandbox/setup") {
+      // 一键安装部署(二期,取 forge → doctor → prepare → sync → install)。写门禁在前面统一过了(application/json + x-wb-token + Host/Origin)。
+      // 只把白名单 {mode, repo} 交给 runner:请求里多塞的 steps / script / python / root / hard / env 到不了执行链。
+      // 互斥、forge 核对、repo 校验、能力预检、sandbox.json 409 都在 runner 里,任何一条不过都不建记录、不起进程,应答码照它的约定:
+      // 400 / 409 / 429 / 503。这条路由不打日志(参数与 repo 路径不进 studio.log)
+      const body = await readBody(req)
+      let b = {}
+      try { b = JSON.parse(body) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const r = startSandboxSetup(sandboxState, { mode: b.mode, repo: b.repo }, {
+        workshopRoot: __dirname, config, log: console.log, update: updater ? updater.snapshot() : undefined,
+      })
       return sbJson(r.ok ? 200 : r.status, r.ok
         ? { ok: true, op: r.op }
         : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
@@ -2984,7 +3101,18 @@ const srv = createServer(async (req, res) => {
       return sbJson(r.ok ? 200 : (r.status || 400), r)
     }
     if (req.method === "POST" && url.pathname === "/api/projects/pick-dir") {
-      const r = await pickDirectoryNative()
+      // 目录选择器:一键部署的外部模式传 {purpose:"neko-repo"} —— 固定文案说明要选 N.E.K.O 源码文件夹。
+      // 客户端文字不进命令:只按固定 purpose 选服务端常量;projects.mjs 还没接 prompt 参数时照旧用默认文案
+      let b = {}
+      try { b = JSON.parse(await readBody(req)) } catch {}
+      b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
+      const r = await pickDirectoryNative(b.purpose === "neko-repo"
+        ? { prompt: {
+            title: "选择 N.E.K.O 源码文件夹(里面要有 plugin/user_plugin_server.py 和 requirements.txt)",
+            pick: "选择已有的 N.E.K.O 源码目录(里面要有 plugin/user_plugin_server.py 和 requirements.txt)",
+            manual: "N.E.K.O 源码文件夹的完整路径",
+          } }
+        : {})
       return sbJson(200, r)
     }
     if (req.method === "POST" && url.pathname === "/api/projects/check") {
@@ -3052,6 +3180,12 @@ const srv = createServer(async (req, res) => {
           if (sandboxState.svc && sandboxState.svc.alive) {
             res.writeHead(429, { "content-type": "application/json; charset=utf-8" })
             res.end(JSON.stringify({ ok: false, error: "沙箱服务正在启动或停止,完成后再更新" }))
+            return
+          }
+          // 一键安装部署进行中同理(二期):正在跑的取源码 / 装依赖会被直接杀掉,沙箱会停在半截
+          if (sandboxState.setup && sandboxState.setup.alive) {
+            res.writeHead(429, { "content-type": "application/json; charset=utf-8" })
+            res.end(JSON.stringify({ ok: false, error: "沙箱正在安装部署,完成后再更新" }))
             return
           }
           updater.run().catch((e) => updater.fail(e))
@@ -3216,8 +3350,11 @@ const srv = createServer(async (req, res) => {
       if (req.method !== "POST") return json(405, { ok: false, error: "只支持 POST" })
       // 任务进行中不许切模型:跨 API 切换会重启引擎、同 API 切换会重写引擎配置,
       // 正在跑的任务会被连累(引擎被杀/配置中途变更),等完成后再切
-      if (busy) return json(429, { ok: false, error: "任务进行中,完成后再切换" })
+      if (rejectIfBusy(res, "切换")) return
       const body = await readBody(req)
+      // 读 body / 连接测试都是 await:每段 await 之后都重新查 busy(K17),
+      // 最后一次检查紧挨着落盘与重启(中间没有 await),期间启动的任务不会被这次重启杀掉
+      if (rejectIfBusy(res, "切换")) return
       let b = {}
       try { b = JSON.parse(body) } catch {}
       const apiId = String(b.apiId || "").trim()
@@ -3239,6 +3376,7 @@ const srv = createServer(async (req, res) => {
         }
         crossWarning = softWarning(test)
       }
+      if (rejectIfBusy(res, "切换")) return
       a.modelID = model
       if (crossApi) apis.enabledId = a.id
       saveApis()
@@ -3439,7 +3577,7 @@ const srv = createServer(async (req, res) => {
       }
       // 逃生阀:busy 挂着但已经没有可中断的对象(旧任务异常残留/竞态),直接放行,
       // 否则新任务会一直被 429「上一个任务还没完成」挡死
-      else if (busy) { busy = false; console.warn("[wb-studio] 停止:发现 busy 残留,已强制复位") }
+      else if (busy) { busy = false; currentTaskToken = 0; console.warn("[wb-studio] 停止:发现 busy 残留,已强制复位") }
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
       res.end(JSON.stringify({ ok: true, stopped: true }))
       return
@@ -3522,294 +3660,331 @@ const srv = createServer(async (req, res) => {
         return
       }
       if (busy) { res.writeHead(429); res.end(JSON.stringify({ ok: false, error: "上一个任务还没完成,稍等一下" })); return }
-      const body = await readBody(req)
+      // 先同步占位、再 await readBody(K02):check-and-set 之间没有 await,并发的第二个 /api/task 必吃 429;
+      // 半 body 请求挂起期间 busy 也是 true,不会再被第二个任务插进来。
+      // busy/currentAbort 的复位一律走 releaseTask:只清自己持有的令牌,旧任务收尾不会误清新任务。
+      const myToken = ++taskTokenSeq
+      const myAbort = new AbortController()
+      busy = true
+      currentTaskToken = myToken
+      currentAbort = myAbort
+      const releaseTask = () => {
+        if (currentTaskToken !== myToken) return false
+        busy = false
+        currentAbort = null
+        currentTaskToken = 0
+        return true
+      }
+      const stoppedResponse = () => {
+        releaseTask()
+        if (!res.writableEnded) {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止" }))
+        }
+      }
+      let body = ""
+      try {
+        // 读 body 期间点停止(/api/stop → abort):断开这条半 body 连接,让 readBody 立刻结束并释放占位
+        const abortBody = () => { try { req.destroy() } catch {} }
+        myAbort.signal.addEventListener("abort", abortBody, { once: true })
+        try { body = await readBody(req) }
+        finally { myAbort.signal.removeEventListener("abort", abortBody) }
+      } catch {
+        releaseTask()
+        if (!res.writableEnded && !res.destroyed) {
+          try { res.writeHead(400, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify({ ok: false, error: "请求体读取失败" })) } catch {}
+        }
+        return
+      }
+      if (myAbort.signal.aborted) { stoppedResponse(); return }
       let text = "", sid = null, mode = "build"
       try { const j = JSON.parse(body); text = String(j.text || "").trim(); sid = j.sessionId || null; mode = j.mode === "plan" ? "plan" : "build" } catch {}
       // 用量统计按模型归因:任务开始时的模型(中途切模型不影响本次归因)
       const modelAtStart = String(config.model || "").replace(/^custom\//, "").trim()
-      if (!text) { res.writeHead(400); res.end(JSON.stringify({ ok: false, error: "需求内容是空的" })); return }
+      if (!text) { releaseTask(); res.writeHead(400); res.end(JSON.stringify({ ok: false, error: "需求内容是空的" })); return }
       let s = sid ? getSession(sid) : null
       if (!s) s = getSession(sessions.current) || newSession(null)
       // 给已归档会话发消息 = 恢复它
       if (s.archived) { s.archived = false; saveSessions() }
       const askCount = planAskCount(s) // Plan 模式引导提问:本会话已问几个(决定还能问几个)
-      busy = true
-      currentAbort = new AbortController()
-      // 引擎毒化自愈:上次任务异常(看门狗中止/模型不可用/连接失败)后,引擎进程可能拒绝一切模型调用
-      // (实测:不重启则后续任务全部静默挂起)。任务前先重启恢复;配置刚切换未生效时同样先重启
-      // ZCode 底座不经过本地引擎,这套探活/重启整段跳过(否则会白起一个 184MB 的引擎进程)
-      let unhealthy = backendCfg.mode !== "zcode" && (enginePoisoned || engineConfigStale)
-      if (backendCfg.mode !== "zcode" && !unhealthy && !(await engineHealthy())) {
-        await new Promise((r) => setTimeout(r, 1000))
-        unhealthy = !(await engineHealthy()) // 探活两次再下结论,避免误杀正忙但健康的引擎
-      }
-      if (unhealthy) {
-        enginePoisoned = false
-        engineConfigStale = false
-        console.log("[wb-studio] 引擎状态异常,任务前自动重启引擎…")
-        stopEngine()
-        await new Promise((r) => setTimeout(r, 1500))
-        const eng = await ensureEngine()
-        if (eng && eng.error) {
-          // 引擎起不来就明说原因,绝不能放行去连死引擎(否则用户只看到"Unable to connect"莫名其妙)
-          busy = false
-          currentAbort = null
-          res.writeHead(503, { "content-type": "application/json; charset=utf-8" })
-          res.end(JSON.stringify({ ok: false, error: `引擎启动失败:${eng.error}${engineLastError && !String(eng.error).includes(engineLastError) ? `(${engineLastError})` : ""}` }))
-          return
-        }
-      }
-      // 上下文接近/达到上限 → 先把历史压成摘要再开工;压缩失败不影响任务本身
-      let compactInfo = null
+      // 从这里起到任务结束都在 try 里:任何异常/提前 return 都会在 finally 释放占位(releaseTask 幂等)
       try {
-        compactInfo = await compactSession(s, { reason: "auto" })
-      } catch (e) {
-        console.warn("[wb-studio] 上下文压缩失败(继续任务):", e?.message)
-      }
-      if (compactInfo) {
-        s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactInfo })
-        saveSessions()
-      }
-      const memory = s.summary || ""
-      const userMem = userMemoryPrompt() // 用户长期偏好:每轮都带,跨会话生效
-      // 专家团并行会诊:每位启用的专家作为独立子 Agent 出意见(前端实时展示谁在干活),
-      // 结果交给主理人汇总;会诊失败不影响主任务
-      let panelInfo = null
-      if (config.expertMode) {
-        try {
-          panelInfo = await runExpertPanel(text, currentAbort.signal)
-        } catch (e) {
-          console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
+        // 引擎毒化自愈:上次任务异常(看门狗中止/模型不可用/连接失败)后,引擎进程可能拒绝一切模型调用
+        // (实测:不重启则后续任务全部静默挂起)。任务前先重启恢复;配置刚切换未生效时同样先重启
+        // ZCode 底座不经过本地引擎,这套探活/重启整段跳过(否则会白起一个 184MB 的引擎进程)
+        let unhealthy = backendCfg.mode !== "zcode" && (enginePoisoned || engineConfigStale)
+        if (backendCfg.mode !== "zcode" && !unhealthy && !(await engineHealthy())) {
+          await new Promise((r) => setTimeout(r, 1000))
+          unhealthy = !(await engineHealthy()) // 探活两次再下结论,避免误杀正忙但健康的引擎
         }
-        if (currentAbort.signal.aborted) {
-          busy = false
-          currentAbort = null
-          res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止" }))
-          return
-        }
-      }
-      const expertBlock = await expertPrompt(panelInfo) // 专家团模式:开启时注入主理人+分工+纪律+会诊结果(空串=未启用)
-      const panelBrief = panelInfo ? { members: panelInfo.members, ms: panelInfo.ms, skipped: panelInfo.skipped, routed: panelInfo.routed } : undefined
-      const driveOpts = {
-        text: buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock), dir: config.workspace, model: config.model,
-        server: config.server, timeout: config.timeoutSec,
-        noProgressSec: config.stallTimeoutSec,
-        auth: engineAuth || undefined,
-        sessionID: s.engineSessionId || undefined,
-        mode,
-        signal: currentAbort.signal,
-        // 外发写(push/gh 写远端/外网 POST)交给页面真人确认;没答/超时/停止=拒绝
-        confirmPermission: askApproval,
-        confirmQuestion: askApproval,
-      }
-      const useZcode = backendCfg.mode === "zcode"
-      if (useZcode || cliEngineReady()) {
-        // 外部底座(ZCode / 任意 Agent CLI):整段任务交给子进程,凭据由底座自理,无 SSE/毒化恢复路径
-        let result
-        // ZCode 新会话(首次/会话失效)拿不到服务端历史,这里把最近往来附在任务书末尾
-        const hist = useZcode && !s.zcodeSessionId ? recentTranscript(s) : ""
-        const taskBook = buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock) +
-          (hist ? `\n【本会话此前的往来(供衔接,不必复述)】\n${hist}` : "")
-        try {
-          result = await runTaskWithRetry(useZcode ? "zcode" : "cli", () =>
-            useZcode
-              ? driveZcode({
-                  text: taskBook, dir: config.workspace, cmd: zcodeLaunch().cmd,
-                  // UI 的「计划模式」要真的落到 ZCode 权限模式上,否则它照样直接写文件
-                  zcodeMode: mode === "plan" ? "plan" : backendCfg.zcodeMode,
-                  env: zcodeRuntimeEnv(),
-                  // 总超时沿用全局设置;真正的"挂死"交给无输出看门狗(有输出就续命),大任务不再被 240s 一刀切
-                  timeoutSec: config.timeoutSec, stallTimeoutSec: config.stallTimeoutSec, signal: currentAbort.signal,
-                  sessionID: s.zcodeSessionId || undefined, nekoRepo: config.nekoRepo || undefined,
-                })
-              : driveAgentCli({
-                  text: taskBook, dir: config.workspace, cmd: cliEngineCmd(), nekoRepo: config.nekoRepo || undefined,
-                  timeoutSec: config.timeoutSec, signal: currentAbort.signal,
-                  sessionID: s.engineSessionId || undefined,
-                })
-          )
-        } finally {
-          busy = false
-          currentAbort = null
-        }
-        if (useZcode) s.zcodeSessionId = result.sessionId || s.zcodeSessionId
-        else s.engineSessionId = result.sessionId || s.engineSessionId
-        s.updatedAt = Date.now()
-        const rawErrorText = String(result.error || "")
-        // token 用量与引擎分支同款记账:即使任务失败,已消耗的也要累计(上下文环/会话统计都靠它)
-        const zu = result.usage || {}
-        const zTurnTotal = (zu.input || 0) + (zu.output || 0) + (zu.reasoning || 0)
-        if (zTurnTotal > 0) s.totalTokens = (s.totalTokens || 0) + zTurnTotal
-        // ZCode 的报错是底层原文(ProviderBusinessError…),补一层人话翻译,别让用户看天书
-        if (useZcode && !result.ok) {
-          if (/\b429\b|tpm\/rpm|rate limit|quota|额度|upstream became unavailable|overloaded|queue_full/i.test(rawErrorText)) {
-            result.error = "模型服务限流/额度不足:等几分钟再试,或到设置里换一套 API/模型(免费额度常见,换模型通常立即可用)"
-          } else if (/\b401\b|\b403\b|unauthor|api[\s_-]?key|incorrect api key|invalid[\s_-]*(?:api[\s_-]*)?(?:key|token)\b/i.test(rawErrorText)) {
-            // 与引擎分支同口径:401/403 加词边界(长数字不再误中);invalid 后只隔空白/_/- 才算密钥字样,
-            // 「invalid request: max tokens…」这类 400 原文不再被翻成密钥错
-            result.error = "模型服务拒绝访问:密钥可能不对或已过期,请到设置页重新配置"
-          } else if (/invalid_request(?:_error)?|\b400\b|bad request/i.test(rawErrorText)) {
-            // 400 参数类按原文分流说人话(与引擎分支同款),不再一律归到密钥错
-            if (/model[_ -]?not[_ -]?found|no[_ -]?such[_ -]?model|unknown model|invalid model|unsupported model|模型.*(不存在|不可用|不支持|无效)/i.test(rawErrorText)) {
-              result.error = "服务商不认这个模型:检查模型名拼写,或到设置里换一个模型再试"
-            } else if (/context.{0,30}(?:length|limit|exceed)|maximum.{0,24}(?:context|tokens|length)|too long|too many tokens|上下文.*(超|长)/i.test(rawErrorText)) {
-              result.error = "请求超出服务商限制:上下文或消息太长,开个新对话,或到设置里换长上下文的模型"
-            } else {
-              result.error = "请求参数不合法:模型名、上下文长度或消息格式不符合服务商要求,可稍后重试或换模型"
-            }
-          }
-        }
-        // CLI 底座没有引擎那套错误翻译:零输出且重试过时补一句人话,别把空错误甩给页面
-        if (!result.ok && !String(result.error || "").trim() && result.retries && result.retries.length) {
-          result.error = noResponseError(result.retries)
-        }
-        s.messages.push({ role: "user", content: text, at: Date.now(), mode })
-        if (result.retries && result.retries.length) {
-          s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
-        }
-        if (result.approvals && result.approvals.length) {
-          s.messages.push({ role: "assistant", content: "", notice: "approvals", at: Date.now(), approvals: result.approvals })
-        }
-        if (result.reply) {
-          s.messages.push({
-            role: "assistant",
-            content: result.reply,
-            at: Date.now(),
-            error: result.ok ? undefined : String(result.error || ""),
-            rawError: result.ok ? undefined : (rawErrorText || undefined),
-            usage: zTurnTotal > 0 ? zu : undefined,
-            model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined,
-            artifacts: result.artifacts || [],
-            modifiedFiles: result.modifiedFiles || [],
-            expertPanel: panelBrief,
-          })
-        } else {
-          s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error || ""), rawError: rawErrorText || undefined, usage: zTurnTotal > 0 ? zu : undefined, model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
-        }
-        if (s.title === "新对话" && text) {
-          s.title = text.replace(/\s+/g, " ").slice(0, 18) + (text.length > 18 ? "…" : "")
-        }
-        saveSessions()
-        let compactAfterCli = null
-        try { compactAfterCli = await compactSession(s, { reason: "auto-after" }) } catch (e) { console.warn("[wb-studio] 任务后压缩失败(CLI):", e?.message) }
-        if (compactAfterCli) {
-          s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactAfterCli })
-          saveSessions()
-        }
-        result.sessionId = s.id
-        if (!result.ok && rawErrorText) result.rawError = rawErrorText
-        if (compactInfo) result.compact = compactInfo
-        if (compactAfterCli) result.compactAfter = compactAfterCli
-        if (panelBrief) result.expertPanel = panelBrief
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-        res.end(JSON.stringify(result))
-        return
-      }
-      try {
-        // 无响应/连接失败自动重试(重试前按需重启引擎),见 runTaskWithRetry
-        const result = await runTaskWithRetry("engine", () => driveAgent(driveOpts))
-        // 看门狗中止/模型不可用/模型静默挂起都会毒化引擎:重启自愈(同步完成后才应答,
-        // 避免用户立刻重试时撞上引擎重启中途)。重试流程里刚重启过就不再重复重启
-        if (!result.ok && !lastRetryRestarted && (result.stopped || /模型服务已|ModelUnavailable|等待超时|没有生成新回复/.test(String(result.error || "")))) {
-          console.log("[wb-studio] 检测到引擎毒化特征,自动重启恢复…")
+        if (unhealthy) {
           enginePoisoned = false
+          engineConfigStale = false
+          console.log("[wb-studio] 引擎状态异常,任务前自动重启引擎…")
           stopEngine()
           await new Promise((r) => setTimeout(r, 1500))
-          await ensureEngine()
+          const eng = await ensureEngine()
+          if (eng && eng.error) {
+            // 引擎起不来就明说原因,绝不能放行去连死引擎(否则用户只看到"Unable to connect"莫名其妙)
+            releaseTask()
+            res.writeHead(503, { "content-type": "application/json; charset=utf-8" })
+            res.end(JSON.stringify({ ok: false, error: `引擎启动失败:${eng.error}${engineLastError && !String(eng.error).includes(engineLastError) ? `(${engineLastError})` : ""}` }))
+            return
+          }
         }
-        // 回写会话记忆(引擎会话 id + 双方消息 + 产物),实时落盘
-        s.engineSessionId = result.sessionId || s.engineSessionId
-        s.updatedAt = Date.now()
-        const rawErrorText = String(result.error || "")
-        s.messages.push({ role: "user", content: text, at: Date.now(), mode })
-        if (result.retries && result.retries.length) {
-          s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
+        // 上下文接近/达到上限 → 先把历史压成摘要再开工;压缩失败不影响任务本身
+        let compactInfo = null
+        try {
+          compactInfo = await compactSession(s, { reason: "auto" })
+        } catch (e) {
+          console.warn("[wb-studio] 上下文压缩失败(继续任务):", e?.message)
         }
-        if (result.approvals && result.approvals.length) {
-          s.messages.push({ role: "assistant", content: "", notice: "approvals", at: Date.now(), approvals: result.approvals })
-        }
-        // token 用量:本轮累计 + 会话累计(即使任务失败,已消耗的也要记账)
-        const u = result.usage || {}
-        const turnTotal = (u.input || 0) + (u.output || 0) + (u.reasoning || 0)
-        if (turnTotal > 0) s.totalTokens = (s.totalTokens || 0) + turnTotal
-        if (result.reply) {
-          s.messages.push({
-            role: "assistant",
-            content: result.reply,
-            at: Date.now(),
-            thinking: result.thinking || undefined,
-            usage: turnTotal > 0 ? u : undefined,
-            model: turnTotal > 0 ? (modelAtStart || undefined) : undefined,
-            error: result.ok ? undefined : String(result.error || ""),
-            rawError: result.ok ? undefined : (rawErrorText || undefined),
-            artifacts: result.artifacts || [],
-            modifiedFiles: result.modifiedFiles || [],
-            expertPanel: panelBrief,
-          })
-        } else if (result.error) {
-          s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error), rawError: rawErrorText || undefined, usage: turnTotal > 0 ? u : undefined, model: turnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
-        }
-        // 首条用户消息截断为标题
-        if (s.title === "新对话" && text) {
-          s.title = text.replace(/\s+/g, " ").slice(0, 18) + (text.length > 18 ? "…" : "")
-        }
-        saveSessions()
-        // 任务结束就检查一次:这一轮可能把上下文撑到阈值以上,当场压掉,下一轮直接轻装
-        let compactAfter = null
-        try { compactAfter = await compactSession(s, { reason: "auto-after" }) } catch (e) { console.warn("[wb-studio] 任务后压缩失败:", e?.message) }
-        if (compactAfter) {
-          s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactAfter })
+        if (compactInfo) {
+          s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactInfo })
           saveSessions()
         }
-        if (!result.ok) {
-          const raw = rawErrorText
-          if (raw) result.rawError = raw
-          if (result.stopped) {
-            result.error = "任务已停止"
-          } else if (/\b401\b|\b403\b|unauthorized|api[\s_-]?key|apikey|incorrect api key|invalid[\s_-]*(?:api[\s_-]*)?(?:key|token)\b/i.test(raw)) {
-            // 只有 401/403 或明说密钥的字样才算密钥问题;以前裸 `invalid` 把任何 400 invalid_request 都说成密钥错。
-            // invalid 后只隔空白/_/- 才认(「invalid request: max tokens…」不再误中密钥分支)
-            result.error = "模型服务拒绝访问:密钥可能不对或已过期,请刷新页面重新配置"
-          } else if (/quota|429|rate.?limit|tpm|rpm/i.test(raw)) {
-            // 优先把服务商原文里的补救信息(如额度重置时间)带给用户,别用笼统话术盖掉
-            let hint = ""
-            try {
-              const m = raw.match(/"message"\s*:\s*"([^"]{1,240})"/)
-              if (m) hint = `:${m[1]}`
-            } catch {}
-            result.error = `模型服务限流/额度不足${hint || ":等几分钟再试,或检查账户额度"}。也可到设置里切换其他 API 继续`
-          } else if (/invalid_request(?:_error)?|\b400\b|bad request/i.test(raw)) {
-            // 400 参数类按原文分流说人话,不再一律归到密钥错(密钥错在上面 401/403 分支)
-            if (/model[_ -]?not[_ -]?found|no[_ -]?such[_ -]?model|unknown model|invalid model|unsupported model|模型.*(不存在|不可用|不支持|无效)/i.test(raw)) {
-              result.error = "服务商不认这个模型:检查模型名拼写,或到设置里换一个模型再试"
-            } else if (/context.{0,30}(?:length|limit|exceed)|maximum.{0,24}(?:context|tokens|length)|too long|too many tokens|上下文.*(超|长)/i.test(raw)) {
-              result.error = "请求超出服务商限制:上下文或消息太长,开个新对话,或到设置里换长上下文的模型"
-            } else {
-              result.error = "请求参数不合法:模型名、上下文长度或消息格式不符合服务商要求,可稍后重试或换模型"
-            }
-          } else if (/Unable to connect|fetch failed|ECONNREFUSED/i.test(raw)) {
-            result.error = "网络连接失败:多半是网络或代理问题,检查网络(或加速器)后重试;服务地址写错也会这样"
-          } else if (!raw.trim()) {
-            result.error = result.retries && result.retries.length
-              ? noResponseError(result.retries)
-              : (result.reply ? "任务中断,见下方哈基米留言" : "未知错误")
+        const memory = s.summary || ""
+        const userMem = userMemoryPrompt() // 用户长期偏好:每轮都带,跨会话生效
+        // 专家团并行会诊:每位启用的专家作为独立子 Agent 出意见(前端实时展示谁在干活),
+        // 结果交给主理人汇总;会诊失败不影响主任务
+        let panelInfo = null
+        if (config.expertMode) {
+          try {
+            panelInfo = await runExpertPanel(text, myAbort.signal)
+          } catch (e) {
+            console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
           }
-          // 重试过就明确告诉用户「不是没管,是自动试过了」,免得以为程序卡住了
-          if (result.retries && result.retries.length && !/已自动重试/.test(result.error)) {
-            result.error += `(已自动重试 ${result.retries.length} 次)`
+          if (myAbort.signal.aborted) {
+            releaseTask()
+            res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止" }))
+            return
+          }
+        }
+        const expertBlock = await expertPrompt(panelInfo) // 专家团模式:开启时注入主理人+分工+纪律+会诊结果(空串=未启用)
+        const panelBrief = panelInfo ? { members: panelInfo.members, ms: panelInfo.ms, skipped: panelInfo.skipped, routed: panelInfo.routed } : undefined
+        const driveOpts = {
+          text: buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock), dir: config.workspace, model: config.model,
+          server: config.server, timeout: config.timeoutSec,
+          noProgressSec: config.stallTimeoutSec,
+          auth: engineAuth || undefined,
+          sessionID: s.engineSessionId || undefined,
+          mode,
+          signal: myAbort.signal,
+          // 外发写(push/gh 写远端/外网 POST)交给页面真人确认;没答/超时/停止=拒绝
+          confirmPermission: askApproval,
+          confirmQuestion: askApproval,
+        }
+        // 检查引擎 / 压缩上下文 / 专家会诊这几个 await 期间用户可能点了停止:别再起底座,直接回已停止
+        if (myAbort.signal.aborted) { stoppedResponse(); return }
+        const useZcode = backendCfg.mode === "zcode"
+        if (useZcode || cliEngineReady()) {
+          // 外部底座(ZCode / 任意 Agent CLI):整段任务交给子进程,凭据由底座自理,无 SSE/毒化恢复路径
+          let result
+          // ZCode 新会话(首次/会话失效)拿不到服务端历史,这里把最近往来附在任务书末尾
+          const hist = useZcode && !s.zcodeSessionId ? recentTranscript(s) : ""
+          const taskBook = buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock) +
+            (hist ? `\n【本会话此前的往来(供衔接,不必复述)】\n${hist}` : "")
+          try {
+            result = await runTaskWithRetry(useZcode ? "zcode" : "cli", () =>
+              useZcode
+                ? driveZcode({
+                    text: taskBook, dir: config.workspace, cmd: zcodeLaunch().cmd,
+                    // UI 的「计划模式」要真的落到 ZCode 权限模式上,否则它照样直接写文件
+                    zcodeMode: mode === "plan" ? "plan" : backendCfg.zcodeMode,
+                    env: zcodeRuntimeEnv(),
+                    // 总超时沿用全局设置;真正的"挂死"交给无输出看门狗(有输出就续命),大任务不再被 240s 一刀切
+                    timeoutSec: config.timeoutSec, stallTimeoutSec: config.stallTimeoutSec, signal: myAbort.signal,
+                    sessionID: s.zcodeSessionId || undefined, nekoRepo: config.nekoRepo || undefined,
+                  })
+                : driveAgentCli({
+                    text: taskBook, dir: config.workspace, cmd: cliEngineCmd(), nekoRepo: config.nekoRepo || undefined,
+                    timeoutSec: config.timeoutSec, signal: myAbort.signal,
+                    sessionID: s.engineSessionId || undefined,
+                  })
+            )
+          } finally {
+            releaseTask()
+          }
+          if (useZcode) s.zcodeSessionId = result.sessionId || s.zcodeSessionId
+          else s.engineSessionId = result.sessionId || s.engineSessionId
+          s.updatedAt = Date.now()
+          const rawErrorText = String(result.error || "")
+          // token 用量与引擎分支同款记账:即使任务失败,已消耗的也要累计(上下文环/会话统计都靠它)
+          const zu = result.usage || {}
+          const zTurnTotal = (zu.input || 0) + (zu.output || 0) + (zu.reasoning || 0)
+          if (zTurnTotal > 0) s.totalTokens = (s.totalTokens || 0) + zTurnTotal
+          // ZCode 的报错是底层原文(ProviderBusinessError…),补一层人话翻译,别让用户看天书
+          if (useZcode && !result.ok) {
+            if (/\b429\b|tpm\/rpm|rate limit|quota|额度|upstream became unavailable|overloaded|queue_full/i.test(rawErrorText)) {
+              result.error = "模型服务限流/额度不足:等几分钟再试,或到设置里换一套 API/模型(免费额度常见,换模型通常立即可用)"
+            } else if (/\b401\b|\b403\b|unauthor|api[\s_-]?key|incorrect api key|invalid[\s_-]*(?:api[\s_-]*)?(?:key|token)\b/i.test(rawErrorText)) {
+              // 与引擎分支同口径:401/403 加词边界(长数字不再误中);invalid 后只隔空白/_/- 才算密钥字样,
+              // 「invalid request: max tokens…」这类 400 原文不再被翻成密钥错
+              result.error = "模型服务拒绝访问:密钥可能不对或已过期,请到设置页重新配置"
+            } else if (/invalid_request(?:_error)?|\b400\b|bad request/i.test(rawErrorText)) {
+              // 400 参数类按原文分流说人话(与引擎分支同款),不再一律归到密钥错
+              if (/model[_ -]?not[_ -]?found|no[_ -]?such[_ -]?model|unknown model|invalid model|unsupported model|模型.*(不存在|不可用|不支持|无效)/i.test(rawErrorText)) {
+                result.error = "服务商不认这个模型:检查模型名拼写,或到设置里换一个模型再试"
+              } else if (/context.{0,30}(?:length|limit|exceed)|maximum.{0,24}(?:context|tokens|length)|too long|too many tokens|上下文.*(超|长)/i.test(rawErrorText)) {
+                result.error = "请求超出服务商限制:上下文或消息太长,开个新对话,或到设置里换长上下文的模型"
+              } else {
+                result.error = "请求参数不合法:模型名、上下文长度或消息格式不符合服务商要求,可稍后重试或换模型"
+              }
+            }
+          }
+          // CLI 底座没有引擎那套错误翻译:零输出且重试过时补一句人话,别把空错误甩给页面
+          if (!result.ok && !String(result.error || "").trim() && result.retries && result.retries.length) {
+            result.error = noResponseError(result.retries)
+          }
+          s.messages.push({ role: "user", content: text, at: Date.now(), mode })
+          if (result.retries && result.retries.length) {
+            s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
+          }
+          if (result.approvals && result.approvals.length) {
+            s.messages.push({ role: "assistant", content: "", notice: "approvals", at: Date.now(), approvals: result.approvals })
+          }
+          if (result.reply) {
+            s.messages.push({
+              role: "assistant",
+              content: result.reply,
+              at: Date.now(),
+              error: result.ok ? undefined : String(result.error || ""),
+              rawError: result.ok ? undefined : (rawErrorText || undefined),
+              usage: zTurnTotal > 0 ? zu : undefined,
+              model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined,
+              artifacts: result.artifacts || [],
+              modifiedFiles: result.modifiedFiles || [],
+              expertPanel: panelBrief,
+            })
+          } else {
+            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error || ""), rawError: rawErrorText || undefined, usage: zTurnTotal > 0 ? zu : undefined, model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
+          }
+          if (s.title === "新对话" && text) {
+            s.title = text.replace(/\s+/g, " ").slice(0, 18) + (text.length > 18 ? "…" : "")
+          }
+          saveSessions()
+          let compactAfterCli = null
+          try { compactAfterCli = await compactSession(s, { reason: "auto-after" }) } catch (e) { console.warn("[wb-studio] 任务后压缩失败(CLI):", e?.message) }
+          if (compactAfterCli) {
+            s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactAfterCli })
+            saveSessions()
           }
           result.sessionId = s.id
+          if (!result.ok && rawErrorText) result.rawError = rawErrorText
+          if (compactInfo) result.compact = compactInfo
+          if (compactAfterCli) result.compactAfter = compactAfterCli
+          if (panelBrief) result.expertPanel = panelBrief
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+          res.end(JSON.stringify(result))
+          return
         }
-        result.sessionId = s.id // 网页层拿到的统一是工坊会话 id
-        if (compactInfo) result.compact = compactInfo
-        if (compactAfter) result.compactAfter = compactAfter
-        if (panelBrief) result.expertPanel = panelBrief
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-        res.end(JSON.stringify(result))
+        try {
+          // 无响应/连接失败自动重试(重试前按需重启引擎),见 runTaskWithRetry
+          const result = await runTaskWithRetry("engine", () => driveAgent(driveOpts))
+          // 看门狗中止/模型不可用/模型静默挂起都会毒化引擎:重启自愈(同步完成后才应答,
+          // 避免用户立刻重试时撞上引擎重启中途)。重试流程里刚重启过就不再重复重启
+          if (!result.ok && !lastRetryRestarted && (result.stopped || /模型服务已|ModelUnavailable|等待超时|没有生成新回复/.test(String(result.error || "")))) {
+            console.log("[wb-studio] 检测到引擎毒化特征,自动重启恢复…")
+            enginePoisoned = false
+            stopEngine()
+            await new Promise((r) => setTimeout(r, 1500))
+            await ensureEngine()
+          }
+          // 回写会话记忆(引擎会话 id + 双方消息 + 产物),实时落盘
+          s.engineSessionId = result.sessionId || s.engineSessionId
+          s.updatedAt = Date.now()
+          const rawErrorText = String(result.error || "")
+          s.messages.push({ role: "user", content: text, at: Date.now(), mode })
+          if (result.retries && result.retries.length) {
+            s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
+          }
+          if (result.approvals && result.approvals.length) {
+            s.messages.push({ role: "assistant", content: "", notice: "approvals", at: Date.now(), approvals: result.approvals })
+          }
+          // token 用量:本轮累计 + 会话累计(即使任务失败,已消耗的也要记账)
+          const u = result.usage || {}
+          const turnTotal = (u.input || 0) + (u.output || 0) + (u.reasoning || 0)
+          if (turnTotal > 0) s.totalTokens = (s.totalTokens || 0) + turnTotal
+          if (result.reply) {
+            s.messages.push({
+              role: "assistant",
+              content: result.reply,
+              at: Date.now(),
+              thinking: result.thinking || undefined,
+              usage: turnTotal > 0 ? u : undefined,
+              model: turnTotal > 0 ? (modelAtStart || undefined) : undefined,
+              error: result.ok ? undefined : String(result.error || ""),
+              rawError: result.ok ? undefined : (rawErrorText || undefined),
+              artifacts: result.artifacts || [],
+              modifiedFiles: result.modifiedFiles || [],
+              expertPanel: panelBrief,
+            })
+          } else if (result.error) {
+            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error), rawError: rawErrorText || undefined, usage: turnTotal > 0 ? u : undefined, model: turnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
+          }
+          // 首条用户消息截断为标题
+          if (s.title === "新对话" && text) {
+            s.title = text.replace(/\s+/g, " ").slice(0, 18) + (text.length > 18 ? "…" : "")
+          }
+          saveSessions()
+          // 任务结束就检查一次:这一轮可能把上下文撑到阈值以上,当场压掉,下一轮直接轻装
+          let compactAfter = null
+          try { compactAfter = await compactSession(s, { reason: "auto-after" }) } catch (e) { console.warn("[wb-studio] 任务后压缩失败:", e?.message) }
+          if (compactAfter) {
+            s.messages.push({ role: "assistant", content: "", notice: "compact", at: Date.now(), compact: compactAfter })
+            saveSessions()
+          }
+          if (!result.ok) {
+            const raw = rawErrorText
+            if (raw) result.rawError = raw
+            if (result.stopped) {
+              result.error = "任务已停止"
+            } else if (/\b401\b|\b403\b|unauthorized|api[\s_-]?key|apikey|incorrect api key|invalid[\s_-]*(?:api[\s_-]*)?(?:key|token)\b/i.test(raw)) {
+              // 只有 401/403 或明说密钥的字样才算密钥问题;以前裸 `invalid` 把任何 400 invalid_request 都说成密钥错。
+              // invalid 后只隔空白/_/- 才认(「invalid request: max tokens…」不再误中密钥分支)
+              result.error = "模型服务拒绝访问:密钥可能不对或已过期,请刷新页面重新配置"
+            } else if (/quota|429|rate.?limit|tpm|rpm/i.test(raw)) {
+              // 优先把服务商原文里的补救信息(如额度重置时间)带给用户,别用笼统话术盖掉
+              let hint = ""
+              try {
+                const m = raw.match(/"message"\s*:\s*"([^"]{1,240})"/)
+                if (m) hint = `:${m[1]}`
+              } catch {}
+              result.error = `模型服务限流/额度不足${hint || ":等几分钟再试,或检查账户额度"}。也可到设置里切换其他 API 继续`
+            } else if (/invalid_request(?:_error)?|\b400\b|bad request/i.test(raw)) {
+              // 400 参数类按原文分流说人话,不再一律归到密钥错(密钥错在上面 401/403 分支)
+              if (/model[_ -]?not[_ -]?found|no[_ -]?such[_ -]?model|unknown model|invalid model|unsupported model|模型.*(不存在|不可用|不支持|无效)/i.test(raw)) {
+                result.error = "服务商不认这个模型:检查模型名拼写,或到设置里换一个模型再试"
+              } else if (/context.{0,30}(?:length|limit|exceed)|maximum.{0,24}(?:context|tokens|length)|too long|too many tokens|上下文.*(超|长)/i.test(raw)) {
+                result.error = "请求超出服务商限制:上下文或消息太长,开个新对话,或到设置里换长上下文的模型"
+              } else {
+                result.error = "请求参数不合法:模型名、上下文长度或消息格式不符合服务商要求,可稍后重试或换模型"
+              }
+            } else if (/Unable to connect|fetch failed|ECONNREFUSED/i.test(raw)) {
+              result.error = "网络连接失败:多半是网络或代理问题,检查网络(或加速器)后重试;服务地址写错也会这样"
+            } else if (!raw.trim()) {
+              result.error = result.retries && result.retries.length
+                ? noResponseError(result.retries)
+                : (result.reply ? "任务中断,见下方哈基米留言" : "未知错误")
+            }
+            // 重试过就明确告诉用户「不是没管,是自动试过了」,免得以为程序卡住了
+            if (result.retries && result.retries.length && !/已自动重试/.test(result.error)) {
+              result.error += `(已自动重试 ${result.retries.length} 次)`
+            }
+            result.sessionId = s.id
+          }
+          result.sessionId = s.id // 网页层拿到的统一是工坊会话 id
+          if (compactInfo) result.compact = compactInfo
+          if (compactAfter) result.compactAfter = compactAfter
+          if (panelBrief) result.expertPanel = panelBrief
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+          res.end(JSON.stringify(result))
+        } finally {
+          releaseTask()
+        }
       } finally {
-        busy = false
-        currentAbort = null
+        releaseTask()
       }
       return
     }
@@ -3928,12 +4103,37 @@ const srv = createServer(async (req, res) => {
       const safe = normalize(basename(f))
       if (!/\.(neko-plugin|neko-bundle)$/.test(safe)) { res.writeHead(400); res.end("bad file"); return }
       const full = join(config.workspace, safe)
-      if (!existsSync(full)) { res.writeHead(404); res.end("not found"); return }
-      res.writeHead(200, {
-        "content-type": "application/octet-stream",
-        "content-disposition": `attachment; filename="${encodeURIComponent(safe)}"`,
+      // 先 stat 拒绝目录(以及读不到的路径):对目录 createReadStream 会在异步阶段发 EISDIR error,
+      // 没有 error 监听时是未捕获异常,会直接终止整个工坊进程(K01)。
+      let st
+      try { st = statSync(full) } catch (e) {
+        if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) { res.writeHead(404); res.end("not found"); return }
+        console.warn("[wb-studio] 下载目标无法访问:", safe, e?.code || e?.message)
+        res.writeHead(500); res.end("read error"); return
+      }
+      if (!st.isFile()) { res.writeHead(404); res.end("not found"); return }
+      const stream = createReadStream(full)
+      // 读流必须挂 error 监听(pipe 不会转发 error):打开失败(ENOENT/EACCES 等)回 404/500,
+      // 中途读错(headers 已发)就销毁响应并记录日志,绝不能让它变成未捕获异常
+      stream.on("error", (e) => {
+        console.warn("[wb-studio] 下载读取失败:", safe, e?.code || e?.message)
+        if (!res.headersSent) {
+          try { res.writeHead(e?.code === "ENOENT" ? 404 : 500); res.end(e?.code === "ENOENT" ? "not found" : "read error") } catch {}
+        } else {
+          try { res.destroy() } catch {}
+        }
       })
-      createReadStream(full).pipe(res)
+      res.on("error", () => { try { stream.destroy() } catch {} })
+      res.on("close", () => { if (!stream.destroyed) stream.destroy() })
+      // 真正打开成功后才发 200 并开始 pipe:打开阶段失败还能干净地回 404/500
+      stream.once("open", () => {
+        if (res.destroyed) { try { stream.destroy() } catch {} return }
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="${encodeURIComponent(safe)}"`,
+        })
+        stream.pipe(res)
+      })
       return
     }
     res.writeHead(404); res.end("not found")
@@ -3943,7 +4143,11 @@ const srv = createServer(async (req, res) => {
 })
 
 // 内置更新的唯一实例:首请求在 srv.listen 之后才来,此时已赋好值;closeServer 关的就是上面这条服务
-updater = createUpdater({ rootDir: __dirname, appVersion: APP_VERSION, stopEngine: () => stopEngine(), closeServer: () => srv.close() })
+updater = createUpdater({
+  rootDir: __dirname, appVersion: APP_VERSION, stopEngine: () => stopEngine(), closeServer: () => srv.close(),
+  // 一键安装部署进行中时,更新安装链与断点续装都不许退出本进程(会杀正在跑的部署)
+  canExit: () => !(sandboxState && sandboxState.setup && sandboxState.setup.alive),
+})
 
 // ---------- 启动 ----------
 const boot = async () => {
@@ -4000,12 +4204,12 @@ const boot = async () => {
     mkdirSync(join(__dirname, "runtime"), { recursive: true })
     appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 启动 pid=${process.pid}\n`)
     process.on("exit", (code) => {
-      // 试运行或启停沙箱服务(二期)还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py run / start / stop(方案 6.6)。
+      // 试运行、启停沙箱服务或一键安装部署还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py(方案 6.6)。
       // 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到;面板上的停止按钮才是主要手段
       const sbKilled = killSandboxTreeSync(sandboxState)
       // 自己的进程号摘掉(被强杀时摘不到也不碍事:安装器会先核对这个号码还在不在、跑的是不是本文件夹里的程序)
       clearStudioPid()
-      try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行或启停的进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
+      try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行、启停或安装部署的进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
     })
   } catch {}
   try {
@@ -4189,9 +4393,9 @@ function openWorkshopWindow(url) {
       }
       console.log("[wb-studio] 工坊窗口已关闭,正在安全退出…")
       try { if (existsSync(STUDIO_LOCK)) require("node:fs").unlinkSync(STUDIO_LOCK) } catch {}
-      // 试运行或启停沙箱服务(二期)进行中的话先同步收掉它的进程树(方案 6.6):process.exit 之后除了 exit 事件什么都不再跑
+      // 试运行、启停沙箱服务或一键安装部署进行中的话先同步收掉它的进程树(方案 6.6):process.exit 之后除了 exit 事件什么都不再跑
       const sbKilled = killSandboxTreeSync(sandboxState)
-      if (sbKilled.length) console.log(`[wb-studio] 窗口关闭,已收掉试运行或启停的进程 pid=${sbKilled.join(",")}`)
+      if (sbKilled.length) console.log(`[wb-studio] 窗口关闭,已收掉试运行、启停或安装部署的进程 pid=${sbKilled.join(",")}`)
       stopEngine()
       process.exit(0)
     })

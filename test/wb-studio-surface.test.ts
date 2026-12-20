@@ -281,4 +281,49 @@ describe("wb-studio 对外面快照", () => {
     expect(html, "旧调色环四色(#ff5f9e)不应残留").not.toContain("#ff5f9e")
     expect(html, "旧 thumb 3px var(--pink) 边不应残留").not.toContain("border:3px solid var(--pink)")
   })
+
+  test("已有插件弹窗(K41):HTML 有定义、入口在侧栏底部与思考强度行、aria-live、JS 已接线", () => {
+    // 端到端和交互行为在 test/wb-studio-main-page.test.ts(替身 DOM);这里钉结构与接线,防止拆 HTML/改脚本时静默丢件
+    const src = readFileSync(MAIN_PAGE_PATH, "utf8")
+    const marker = "const PAGE = `"
+    const start = src.indexOf(marker)
+    expect(start, "PAGE 模板没找到").toBeGreaterThan(0)
+    const html = eval("var PROVIDER_PRESETS=[];(`" + src.slice(start + marker.length, src.indexOf("`", start + marker.length)) + "`)") as string
+    // 弹窗骨架:所有 id 都在,各恰好一处;role=dialog / aria-modal 保留
+    for (const id of ["projectsModal", "projClose", "projDirInput", "projPickBtn", "projLinkBtn", "projMsg", "projList", "projectsbtn", "projBadge", "projChip"]) {
+      expect(html.match(new RegExp(`id="${id}"`, "g")), id + " 在页面里要恰好一处").toHaveLength(1)
+    }
+    expect(html).toContain('<div id="projectsModal">')
+    expect(html).toContain('<div class="pmodal" role="dialog" aria-modal="true" aria-label="已有插件 / 项目">')
+    expect(html).toContain('<input id="projDirInput" placeholder="粘贴本机插件目录的绝对路径(需包含 plugin.toml)…" autocomplete="off" spellcheck="false">')
+    expect(html).toContain('<button type="button" id="projPickBtn" class="ghost" title="调用系统目录选择窗口">浏览…</button>')
+    expect(html).toContain('<button type="button" id="projLinkBtn" class="pri">关联目录</button>')
+    // K15:结果与提示区带 aria-live=polite(读屏能听到「体检完成」「已关联」等状态播报)
+    expect(html).toContain('<div id="projMsg" aria-live="polite"></div>')
+    expect(html).toContain('<div id="projList" aria-live="polite"></div>')
+    // 入口位置:侧栏底部(#slist 之后、#archbtn 之前)与思考强度行(#thinkVal 之后、#modelChip 之前)
+    expect(html, "#projectsbtn 应在 #side 内、#slist 之后、#archbtn 之前")
+      .toMatch(/<aside id="side">[\s\S]*?<div id="slist"><\/div>\s*<button id="projectsbtn"[\s\S]*?>📂 已有插件<span id="projBadge" class="pbadge" style="display:none"><\/span><\/button>\s*<button id="archbtn"/)
+    expect(html, "#projChip 应在 #thinkrow 内、#thinkVal 之后、#modelChip 之前")
+      .toMatch(/<div id="thinkrow"[\s\S]*?<span id="thinkVal">自动<\/span>\s*<button type="button" id="projChip" title="管理已关联的已有插件目录">📂 已有插件<\/button>\s*<button type="button" id="modelChip"/)
+    // JS 接线:弹窗引用 + 两个入口 + 背景 inert / Tab 焦点陷阱 / Esc 关闭 + 四个 /api/projects 接口
+    expect(html).toContain("const projModal=document.getElementById('projectsModal');")
+    expect(html).toContain("if(document.getElementById('projectsbtn'))document.getElementById('projectsbtn').onclick=openProjects;")
+    expect(html).toContain("if(projChip)projChip.onclick=openProjects;")
+    expect(html).toContain("el.setAttribute('inert','')")
+    expect(html).toContain("projModal.addEventListener('keydown',function(e){")
+    expect(html).toContain("e.key==='Escape'&&projModal&&projModal.classList.contains('open')")
+    for (const api of ["fetch('/api/projects')", "fetch('/api/projects/link'", "fetch('/api/projects/unlink'", "fetch('/api/projects/check'", "fetch('/api/projects/pick-dir'"]) {
+      expect(html, "JS 应调用 " + api).toContain(api)
+    }
+    // K37:目录输入框回车带中文输入法组合态检查(与发送框同款条件)
+    expect(html).toContain("if(projDirInput)projDirInput.addEventListener('keydown',function(e){if(e.isComposing||e.keyCode===229)return;if(e.key==='Enter'){e.preventDefault();doLinkProject()}});")
+    // K15/K36:在途体检按 linkId 记住、重绘后按 data-proj-focus 还焦点、读取列表带请求代次
+    expect(html).toContain("let projPending={};")
+    expect(html).toContain("const pending=!!projPending[key];")
+    expect(html).toContain("bChk.disabled=!!item.missing||pending||projLoading;")
+    expect(html).toContain("data-proj-focus")
+    expect(html).toContain("let projLoadSeq=0;")
+    expect(html).toContain("if(seq!==projLoadSeq)return true;")
+  })
 })

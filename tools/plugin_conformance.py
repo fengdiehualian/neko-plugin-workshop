@@ -2,7 +2,9 @@
 
 依据:官方文档 plugin-development / plugin-toml / cli 的发布前置要求,以及 market-corpus 里 127 个在架插件的实测写法。
 用法:
-    python tools/plugin_conformance.py <plugin_dir> [more_dirs...] [--json]
+    python tools/plugin_conformance.py [<plugin_dir> ...] [--json]
+    不给目录时默认检查仓库自带的合规夹具 test/fixtures/conformance_plugin,以及已渲染到 _scaffold/ 的三个模板
+    (hello_world / notes / reminder,存在才查);一个都找不到才打印用法并退出 2。
 退出码:0=全部通过(允许 warning),1=存在 error。
 # 命名空间说明(issue #19):这里的检查项编号用 C1–C14(conformance check)。
 # `packs/neko-plugin/rules.json` 的 R/W 号才是工坊规则的唯一来源,两套编号互不指代。
@@ -243,12 +245,25 @@ def check(root):
         warn("C14", "缺少 .git/,neko-plugin publish 要求插件目录自身是 git 仓库(本地使用与打包不受影响)")
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_TEMPLATES = ("hello_world", "notes", "reminder")
+
+
+def default_targets():
+    """无位置参数时默认检查的约定目录:仓库自带合规夹具 + 已渲染到 _scaffold/ 的三套模板(存在才查)。"""
+    cand = [os.path.join(ROOT, "test", "fixtures", "conformance_plugin")]
+    cand += [os.path.join(ROOT, "_scaffold", t) for t in DEFAULT_TEMPLATES]
+    return [p for p in cand if os.path.isdir(p)]
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     as_json = "--json" in sys.argv
     if not args:
-        print(__doc__)
-        return 2
+        args = default_targets()
+        if not args:
+            print(__doc__)
+            return 2
     summary = []
     for d in args:
         errors.clear()

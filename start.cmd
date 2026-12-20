@@ -90,8 +90,14 @@ rem no second studio is started. It exits 1 only when nothing answers on the con
 rem (wb-studio.config.json, 5099 by default), which is the stale-lock case handled underneath.
 rem The health check port and the browser profile come from the actual install folder (%~dp0)
 rem and the same config file the studio reads - never from a hardcoded default location.
+rem The probe timeout is 5s, same as start.sh, not 2s: /api/health itself waits for the engine
+rem probe (up to 3s), so a live studio can take ~3.4s to answer and a 2s timeout would misread
+rem it as dead (clearing the lock and starting a doomed second instance). A dead port refuses
+rem the connection immediately, so the 5s does not slow the stale-lock case down.
+rem The port check accepts a JSON integer or a pure-digit string only: PowerShell's loose
+rem -ge/-le comparison treats boolean true as port 1 and string '8000' as non-numeric.
 if exist "%~dp0runtime\studio.lock" (
-  powershell -NoProfile -Command "$root='%~dp0';if($root.EndsWith('\')){$root=$root.Substring(0,$root.Length-1)};$port=5099;$cfg=Join-Path $root 'wb-studio.config.json';if(Test-Path -LiteralPath $cfg){try{$j=Get-Content -LiteralPath $cfg -Raw|ConvertFrom-Json;if($j.port -ge 1 -and $j.port -le 65535){$port=[int]$j.port}}catch{}};$base='http://127.0.0.1:'+$port;$alive=$false;try{Invoke-WebRequest -Uri ($base+'/api/health') -UseBasicParsing -TimeoutSec 2|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content -LiteralPath (Join-Path $root 'runtime\studio.lock') -Raw;$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){$q=[char]34;$prof='--user-data-dir='+$q+$root+'\runtime\edge-profile'+$q;$app='--app='+$base;Start-Process $exe -ArgumentList $prof,$app,'--window-size=1200,860','--no-first-run'}else{try{Start-Process $base}catch{}};exit 0};exit 1"
+  powershell -NoProfile -Command "$root='%~dp0';if($root.EndsWith('\')){$root=$root.Substring(0,$root.Length-1)};$port=5099;$cfg=Join-Path $root 'wb-studio.config.json';if(Test-Path -LiteralPath $cfg){try{$j=Get-Content -LiteralPath $cfg -Raw|ConvertFrom-Json;$p=$j.port;$s='';if($p -is [bool] -or $null -eq $p){$s=''}elseif($p -is [string]){$s=$p.Trim()}elseif($p -is [int] -or $p -is [long] -or $p -is [double] -or $p -is [decimal]){$s=[string]$p};if($s -match '^[0-9]{1,5}$'){$n=[int]$s;if($n -ge 1 -and $n -le 65535){$port=$n}}}catch{}};$base='http://127.0.0.1:'+$port;$alive=$false;try{Invoke-WebRequest -Uri ($base+'/api/health') -UseBasicParsing -TimeoutSec 5|Out-Null;$alive=$true}catch{};if($alive){$c=Get-Content -LiteralPath (Join-Path $root 'runtime\studio.lock') -Raw;$exe='';if($c){$c=$c.Trim();if($c -and (Test-Path $c)){$exe=$c}};if($exe){$q=[char]34;$prof='--user-data-dir='+$q+$root+'\runtime\edge-profile'+$q;$app='--app='+$base;Start-Process $exe -ArgumentList $prof,$app,'--window-size=1200,860','--no-first-run'}else{try{Start-Process $base}catch{}};exit 0};exit 1"
   if errorlevel 1 (
     rem stale lock: studio dead, clear and start a fresh one
     del /q "%~dp0runtime\studio.lock" >nul 2>&1

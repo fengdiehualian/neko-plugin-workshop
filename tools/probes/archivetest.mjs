@@ -5,11 +5,18 @@
  * 3. 点📤取消归档→回到默认视图
  * 4. 归档当前会话→current 自动切换
  * 5. 开关状态 localStorage 记住(重开面板仍生效)
+ *
+ * 目标:默认是 tools/probes/paths.cjs 的隔离测试实例(WB_TEST_URL 或 http://127.0.0.1:5199);
+ *       真实工坊端口 5099 会被 P.guardTarget() 直接拒绝(退出码 2)。
+ * 写副作用:会改写目标(隔离)实例 —— 新建会话、改名、归档/取消归档;只能对隔离实例跑。
  */
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
+import { createRequire } from "node:module"
 import { setTimeout as sleep } from "node:timers/promises"
 
+const P = createRequire(import.meta.url)("./paths.cjs")
+const TARGET = P.guardTarget()
 const CDP_PORT = 9342
 const browser = ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find((p) => existsSync(p))
 const proc = spawn(browser, [
@@ -21,7 +28,7 @@ let version = null
 for (let i = 0; i < 40; i++) {
   try { version = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json(); break } catch { await sleep(500) }
 }
-const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent("http://127.0.0.1:5099")}`, { method: "PUT" })).json()
+const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(TARGET)}`, { method: "PUT" })).json()
 const ws = new WebSocket(created.webSocketDebuggerUrl)
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 let msgId = 0

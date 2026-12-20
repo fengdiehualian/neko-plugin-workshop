@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { createRequire } from "node:module"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { applySandboxLine, createSandboxState, judgeSandboxRun, judgeSandboxServiceOp } from "../src/studio/sandbox-events.mjs"
 import * as sandboxEvents from "../src/studio/sandbox-events.mjs"
@@ -120,6 +120,14 @@ type StudioOpts = {
   seedSandboxPlugin?: boolean
   /** 把实例里那份 src/studio/update.mjs 的 runUpdate() 换成不联网的桩(见 stubUpdateIn)。要 POST /api/update(start) 验门禁的用例必须打开 */
   stubUpdate?: boolean
+  /** 在实例的 PATH 最前面放占位的 git / tar / uv 文件(只用于 findOnPath 的存在性检查,不会被执行)。true 全放;对象可单独关掉 */
+  stubTools?: boolean | { git?: boolean; tar?: boolean; uv?: boolean }
+  /** 把实例的 PATH 整个换成这个目录(测试自己搭「只有 git/tar」「连 python 都没有」的环境) */
+  toolPath?: string
+  /** 把实例的 workbench/pull_forge.cjs 换成离线桩:不带 --check 时把假 forge 拷进实例语料根并写 pin;--check 比对树哈希。ok / bad(多放一个 extra.pyc)/ fail(退 1) */
+  stubPullForge?: "ok" | "bad" | "fail"
+  /** 预置 runtime/update/pending.json + 故意哈希不符的 payload.zip:断点续装护栏若失效只会清掉 runtime/update(不会出网/安装) */
+  pendingUpdate?: boolean
 }
 
 /** 把实例里那份 src/studio/update.mjs 的 runUpdate() 换成不联网的桩:只把相位置成 testing;原函数体整个挪到 __runUpdateOriginal 后面,留着不调用。
@@ -160,6 +168,51 @@ function writeForgePin(s: Pick<Studio, "dir" | "corpus">) {
 function swapForge(s: Studio, body: string) {
   writeFileSync(join(s.corpus, FORGE_SCRIPT), body, "utf8")
   writeForgePin(s)
+}
+
+/** 把实例里的 workbench/pull_forge.cjs 换成离线桩(一键安装部署的端到端用例用):
+ *  不带 --check:把实例里的假 forge 源(fake-forge-src)拷进 <NEKO_CORPUS_DIR>/plugin-forge/src、用实例的 corpus-lock.cjs 现算树哈希写 pin;
+ *    bad 模式再放一个核对不到的 extra.pyc;fail 模式直接退 1。
+ *  带 --check:只比对树哈希(和 pin 一样退 0),给取完 forge 之后的复核走默认 checkSandboxForge。
+ *  每次调用都往实例根目录的 pull-forge-calls.jsonl 记一行 argv / cwd / 抽样的环境变量。 */
+function writePullForgeStub(instanceDir: string, mode: "ok" | "bad" | "fail") {
+  const stub = [
+    '"use strict"',
+    'const fs = require("node:fs")',
+    'const path = require("node:path")',
+    'const lock = require(path.join(__dirname, "corpus-lock.cjs"))',
+    'const shop = path.join(__dirname, "..")',
+    'const corpus = process.env.NEKO_CORPUS_DIR || path.join(shop, "market-corpus")',
+    'const srcRoot = path.join(shop, "fake-forge-src", "plugin-forge", "src")',
+    'const dst = path.join(corpus, "plugin-forge", "src")',
+    'const pinPath = path.join(shop, "packs", "neko-plugin", "skill", "neko-plugin-dev", "references", "forge-pin.json")',
+    'const callsPath = path.join(shop, "pull-forge-calls.jsonl")',
+    `const mode = ${JSON.stringify(mode)}`,
+    'const isCheck = process.argv.includes("--check")',
+    "try {",
+    "  fs.appendFileSync(callsPath, JSON.stringify({ argv: process.argv.slice(2), check: isCheck, cwd: process.cwd(), execPath: process.execPath, scriptPath: process.argv[1],",
+    "    env: { NEKO_CORPUS_DIR: process.env.NEKO_CORPUS_DIR || null, PYTHONPATH: process.env.PYTHONPATH || null, GITHUB_TOKEN: process.env.GITHUB_TOKEN || null,",
+    "      GH_TOKEN: process.env.GH_TOKEN || null, HTTP_PROXY: process.env.HTTP_PROXY || null, PIP_CERT: process.env.PIP_CERT || null,",
+    "      WB_GIT_STRICT_TLS: process.env.WB_GIT_STRICT_TLS || null, WB_GIT_SSL_BACKEND: process.env.WB_GIT_SSL_BACKEND || null } }) + \"\\n\")",
+    "} catch (e) {}",
+    "if (isCheck) {",
+    "  const m = lock.treeHash(dst)",
+    "  let pin = null",
+    "  try { pin = JSON.parse(fs.readFileSync(pinPath, \"utf8\")) } catch (e) {}",
+    "  process.exit(m && pin && m.computedHash === pin.computedHash ? 0 : 1)",
+    "}",
+    'if (mode === "fail") { process.stderr.write("FAIL stub pull forge\\n"); process.exit(1) }',
+    "fs.rmSync(dst, { recursive: true, force: true })",
+    "fs.mkdirSync(path.dirname(dst), { recursive: true })",
+    "fs.cpSync(srcRoot, dst, { recursive: true })",
+    'if (mode === "bad") fs.writeFileSync(path.join(dst, "skills", "neko-plugin-sandbox", "scripts", "extra.pyc"), "x")',
+    "const m = lock.treeHash(dst)",
+    "fs.mkdirSync(path.dirname(pinPath), { recursive: true })",
+    "fs.writeFileSync(pinPath, JSON.stringify({ schema: 2, slug: \"plugin-forge\", kind: \"forge\", source: \"example/plugin-forge\", ref: \"main\",",
+    "  commit: \"0123456789abcdef0123456789abcdef01234567\", version: \"9.9.9\", computedHash: m.computedHash, files: m.files, transport: \"git\" }, null, 2) + \"\\n\")",
+    'process.stdout.write("stub pull forge ok\\n")',
+  ].join("\n") + "\n"
+  writeFileSync(join(instanceDir, "workbench", "pull_forge.cjs"), stub, "utf8")
 }
 
 // 目录名很长的插件(给用例 24):forge 截不截干装载那条说明,看插件目录够不够长 —— 输出原文去掉路径是 327 个字,
@@ -217,12 +270,23 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
     const ws = join(dir, "workspace")
     makePlugin(join(ws, "demo"))
     const corpus = join(dir, "corpus")
-    const forge = opts.forge === undefined ? "fake" : opts.forge
+    const forge = opts.forge === undefined ? (opts.stubPullForge ? "none" : "fake") : opts.forge
     if (forge !== "none") {
       mkdirSync(dirname(join(corpus, FORGE_SCRIPT)), { recursive: true })
       if (forge === "fake") cpSync(join(FAKE_FORGE, FORGE_SRC), join(corpus, FORGE_SRC), { recursive: true })
       else writeFileSync(join(corpus, FORGE_SCRIPT), forge, "utf8")
       writeForgePin({ dir, corpus })
+    }
+    if (opts.stubPullForge) {
+      cpSync(join(FAKE_FORGE, FORGE_SRC), join(dir, "fake-forge-src", FORGE_SRC), { recursive: true })
+      writePullForgeStub(dir, opts.stubPullForge)
+    }
+    if (opts.pendingUpdate) {
+      mkdirSync(join(dir, "runtime", "update"), { recursive: true })
+      writeFileSync(join(dir, "runtime", "update", "payload.zip"), "PK\u0003\u0004fake-payload", "latin1")
+      writeFileSync(join(dir, "runtime", "update", "pending.json"), JSON.stringify({
+        version: "9.9.9", sha: "00".repeat(32), kind: "zip", verified: true, writtenAt: Date.now(), attempts: 0,
+      }), "utf8")
     }
     const root = join(dir, "sandbox")
     if (opts.sandboxConfig) touch(join(root, "config.json"), JSON.stringify(opts.sandboxConfig))
@@ -253,6 +317,26 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
       const empty = join(dir, "empty-path")
       mkdirSync(empty, { recursive: true })
       for (const k of Object.keys(env)) if (k.toLowerCase() === "path") env[k] = empty
+    }
+    if (opts.toolPath !== undefined) {
+      // 整个 PATH 换成调用方给的目录(可能只有 git/tar 占位,连 python 都没有)
+      let found = false
+      for (const k of Object.keys(env)) if (k.toLowerCase() === "path") { env[k] = opts.toolPath; found = true }
+      if (!found) env[WIN ? "Path" : "PATH"] = opts.toolPath
+    } else if (opts.stubTools) {
+      const bin = join(dir, "tools-bin")
+      mkdirSync(bin, { recursive: true })
+      const which = opts.stubTools === true ? { git: true, tar: true, uv: true } : opts.stubTools
+      if (which.git !== false) writeFileSync(join(bin, WIN ? "git.cmd" : "git"), "", "utf8")
+      if (which.tar !== false) writeFileSync(join(bin, WIN ? "tar.cmd" : "tar"), "", "utf8")
+      if (which.uv !== false) writeFileSync(join(bin, WIN ? "uv.cmd" : "uv"), "", "utf8")
+      let found = false
+      for (const k of Object.keys(env)) {
+        if (k.toLowerCase() !== "path") continue
+        env[k] = `${bin}${delimiter}${env[k] || ""}`
+        found = true
+      }
+      if (!found) env[WIN ? "Path" : "PATH"] = bin
     }
     const proc = spawn(process.execPath, [join(dir, "wb-studio.mjs")], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] })
     child = proc
@@ -592,8 +676,10 @@ function pageWorld(html: string, s: Studio, world: PageWorldOpts = {}): PageWorl
     "sbPresetSync,sbPresetApply,sbPresetSave,sbPresetDel," +
     "sbLoadService,sbRenderService," +
     "sbSvcAct,sbSvcCan,sbOpKill,sbOpBegin,sbRenderOp," +
-    "sbFixOpen,sbFixPlace,sbFixOffered," +
-    "get state(){return sbState},get run(){return sbRun},get op(){return sbOp}};"
+    "sbFixOpen,sbFixPlace,sbFixOffered,sbFixNotes,sbFixBody,sbTargetLabel,sbRenderTargets,sbRenderModeNote," +
+    "sbLoadSetup,sbRenderSetup,sbSetupStart,sbSetupCancel,sbSetupBrowse,sbSetupBegin,sbSetupQual,sbSetupBodyOf,sbSetupSyncControls," +
+    "get state(){return sbState},get run(){return sbRun},get op(){return sbOp},get miss(){return sbMissRef}," +
+    "get setup(){return sbSetup},get setupState(){return sbSetupState},get setupAvail(){return sbSetupAvail},get setupErr(){return sbSetupErr},get setupMode(){return sbSetupMode},get setupRepo(){return sbSetupRepo},get setupBusy(){return sbSetupBusy},get setupKilling(){return sbSetupKilling}};"
   const els: Rec<FakeEl> = {}
   for (const m of html.matchAll(/\bid="([^"]+)"/g)) els[m[1]] = new FakeEl("div")
   const doc: PageDoc = {
@@ -956,6 +1042,15 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(tabs.at(-1)).toContain('data-tab="sandbox"')
       expect(html).toContain("await import('/api/sandbox-events.js')")
       for (const id of ["sbPlugin", "sbEntry", "sbArgs", "sbRun", "sbCard", "sbPreview", "sbRaw"]) expect(html, id).toContain(`id="${id}"`)
+      // 二期·一键安装部署:骨架里一个空的 #sbSetup,是 #tab-sandbox 的直接子级,排在 #sbGate 之后、#sbForm 之前;动态内容全由本页脚本用纯文本接口画
+      expect(html.match(/id="sbSetup"/g), "id=sbSetup 在骨架里要恰好一处").toHaveLength(1)
+      expect(html).toContain('<div id="sbSetup" style="display:none"></div>')
+      expect(divDepth(html, "tab-sandbox", "sbSetup"), "#sbSetup 必须是 #tab-sandbox 的直接子级").toBe(1)
+      expect(html.indexOf('id="sbGate"')).toBeLessThan(html.indexOf('id="sbSetup"'))
+      expect(html.indexOf('id="sbSetup"')).toBeLessThan(html.indexOf('id="sbForm"'))
+      // 帮助文字里的一键安装部署那一条:说清出现条件、五步、联网耗时、两种模式、可停止、失败重试、手动命令照旧可用
+      expect(html).toContain("一键安装部署:沙箱还没准备过、或者只差装依赖的运行环境时,面板最上面有「🚀 一键安装部署」或「🧩 一键补齐环境」按钮:点它并确认后,工坊会按顺序自动做五步:取 forge、环境检查、取源码、同步源码、装依赖(已经就位的步骤会自动跳过)。")
+      expect(html).toContain("不想用一键,下面列出的整行命令照旧可以手动跑。")
       // 二期·运行历史:三个 id 都在骨架里、各只有一处;折叠块在 stderr 之后、底部说明之前(都在这个页签里面),默认收着;
       // 内容区不用 .tbody(它限高 260 像素,会把列表塞进一个滚动框);标题收着也看得见「只存在内存里」
       for (const id of ["sbHistory", "sbHistoryTitle", "sbHistoryBody"]) {
@@ -1144,7 +1239,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(manualText).toContain(squash("这时面板会给出一行带 --force 的停止命令(只给文字,不给按钮)。--force 的意思是「我核对过了,那个进程就是沙箱服务」"))
       // 读服务状态是一个字面量的 fetch(服务端有同名路由;static_check 按字面量对);按钮的字样在;
       // 服务状态那一段脚本只发这一个地址、只发 GET(启停在后面自己那一段里)。
-      // 二期·服务状态的启停(方案 9.4):那一段从它自己的标记到「事件绑定」那一行为止,只发三个地址(POST /api/sandbox/service、
+      // 二期·服务状态的启停(方案 9.4):那一段从它自己的标记到「二期·一键安装部署」那一行为止,只发三个地址(POST /api/sandbox/service、
       // 轮询的 GET /api/sandbox/run?id=、按 PID 停止的 POST /api/sandbox/stop),都写成字面量;三个按钮和「⏹ 按 PID 停止」的字样在;
       // 帮助文字里新加的那一条整句在,讲「只由你点按钮触发」的那条补了「启动、停止沙箱服务也一样」
       expect(seg).toContain("fetch('/api/sandbox/service')")
@@ -1153,13 +1248,16 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(svcAt, "标记之间找不到服务状态那一段").toBeGreaterThan(0)
       const opAt = seg.indexOf("// ---- 二期·服务状态的启停(方案 9.4) ----", svcAt)
       expect(opAt, "标记之间找不到服务状态的启停那一段").toBeGreaterThan(svcAt)
-      const bindAt = seg.indexOf("// ---- 事件绑定(试运行沙箱收尾) ----", opAt)
-      expect(bindAt, "标记之间找不到启停那一段的结尾").toBeGreaterThan(opAt)
+      // 二期·一键安装部署:从「二期·一键安装部署」那一行到「事件绑定」那一行为止,是它自己那一段(启停那一段到这一行为止)
+      const setupAt = seg.indexOf("// ---- 二期·一键安装部署 ----", opAt)
+      expect(setupAt, "标记之间找不到一键安装部署那一段").toBeGreaterThan(opAt)
+      const bindAt = seg.indexOf("// ---- 事件绑定(试运行沙箱收尾) ----", setupAt)
+      expect(bindAt, "标记之间找不到一键安装部署那一段的结尾").toBeGreaterThan(setupAt)
       const svcSeg = seg.slice(svcAt, opAt)
       expect(svcSeg.split("fetch(").length - 1, "服务状态那一段只发一个地址").toBe(1)
       expect(svcSeg, "服务状态那一段只发 GET").not.toContain("method:")
       expect(cmpAt).toBeLessThan(svcAt)
-      const opSeg = seg.slice(opAt, bindAt)
+      const opSeg = seg.slice(opAt, setupAt)
       for (const label of ["'▶ 启动沙箱服务'", "'⏹ 停止沙箱服务'", "'🔁 重启沙箱服务'", "'⏹ 按 PID 停止'"]) expect(opSeg, "按钮的字样:" + label).toContain(label)
       expect(opSeg).toContain("fetch('/api/sandbox/service',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:action})})")
       expect(opSeg).toContain("fetch('/api/sandbox/run?id='+encodeURIComponent(id)+'&since='+sbOpSince)")
@@ -1168,6 +1266,26 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(opSeg).toContain("sbMod.judgeSandboxServiceOp(sbOpState,sbOp)")
       expect(opSeg).toContain("'这次启停的事件(原文,一行一条)'")
       expect(opSeg).toContain("'这次启停的 stderr(不参与判断)'")
+      // 二期·一键安装部署那一段:只发四个地址(GET/POST /api/sandbox/setup 同一个地址、轮询的 GET /api/sandbox/run?id=、停止的 POST /api/sandbox/stop、
+      // 浏览目录的 POST /api/projects/pick-dir),都写成字面量;按钮文字、轮询、结论都走共享模块;这一段只有轮询这一处 setTimeout,不靠 setInterval
+      const setupSeg = seg.slice(setupAt, bindAt)
+      for (const label of ["'🚀 一键安装部署'", "'🧩 一键补齐环境'", "'⏹ 按 PID 停止'", "'重试'", "'浏览…'", "'⏳ 正在准备…'"]) expect(setupSeg, "一键部署的字样:" + label).toContain(label)
+      expect(setupSeg).toContain("fetch('/api/sandbox/setup')")
+      expect(setupSeg).toContain("fetch('/api/sandbox/setup',{method:'POST'")
+      expect(setupSeg).toContain("fetch('/api/sandbox/run?id='+encodeURIComponent(id)+'&since='+sbSetupSince)")
+      expect(setupSeg).toContain("fetch('/api/sandbox/stop',{method:'POST'")
+      expect(setupSeg).toContain("fetch('/api/projects/pick-dir',{method:'POST'")
+      const setupFetches = [...setupSeg.matchAll(/fetch\('([^']+)'/g)].map((m) => m[1])
+      expect(setupFetches.sort()).toEqual(["/api/projects/pick-dir", "/api/sandbox/run?id=", "/api/sandbox/setup", "/api/sandbox/setup", "/api/sandbox/stop"].sort())
+      expect(setupSeg.split("fetch(").length - 1, "一键部署那一段发五个请求:setup 两次、轮询、停止、浏览目录").toBe(5)
+      expect(setupSeg).toContain("sbMod.judgeSandboxSetup(sbSetupState,sbSetup)")
+      expect(setupSeg).toContain("sbMod.applySandboxLine(sbSetupState,l.text,l.stage,l.n)")
+      expect(setupSeg).toContain("[pull-forge] 取 forge 输出(纯文本)")
+      expect(setupSeg.split("setTimeout(").length - 1, "一键部署那一段里排轮询的那一处").toBe(1)
+      expect(setupSeg.includes("setInterval"), "一键部署那一段不许靠 setInterval").toBe(false)
+      // 整段沙箱脚本是主页内联 script 的一部分(页面模板是反引号字符串):不许出现反引号和 ${,否则模板会被截断
+      expect(seg.split(String.fromCharCode(96)).length - 1, "沙箱脚本里不许有反引号").toBe(0)
+      expect(seg.includes("${"), "沙箱脚本里不许有 ${").toBe(false)
       // 帮助文字里新加的那一条整句在:三个按钮只由你点了才执行;「工坊不会背着你启停」要带上例外 —— 你点「▶ 开始试运行」时试运行自己会动沙箱服务
       // (面板自己的常驻说明 sbRenderModeNote 早就这么写:试运行工作区插件「运行前会先停止沙箱服务…走到第 6 步时再启动」;forge 的 run 复用在跑的服务、
       //  没有就起一个,sandbox.py:1645),不说「任何情况下都不会」
@@ -1200,17 +1318,27 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(seg.includes(w), `标记之间不该出现:${w}`).toBe(false)
       }
       // 帮助文字和使用说明第 5 条第 1) 项里,从「发不发由你定」往后是同一段话(零基础用户审读意见之后改成了白话,两头仍然一字对齐):
-      // 放进输入框以后怎么发、只有工作区里的插件有这个按钮(源码不在工作区,哈基米改不到;总审查意见第 14 条)、里面有什么(说明原文的出处照实说 ——
+      // 放进输入框以后怎么发、哪些插件有这个按钮(工作区插件和已关联的外部插件;沙箱里已有的插件源码不在工作区、哈基米改不到;
+      // 总审查意见第 14 条 + K16:已支持 ext: 已关联外部插件)、里面有什么(说明原文的出处照实说 ——
       // forge 记下的,多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的)、工坊没放进去什么、说明原文怎么处理(和参数值逐字相同的片段换得掉的换掉,
       // 留着长参数值一大段的整段不带;刷新页面之后没法核,整段不带 —— 2026-12-08 主会话定的)、路径里的用户名这里不换(哈基米要照真路径去读日志)、
-      // 输入框里已经有一段时不再追加、发出去会到哪儿
-      const FIX_TAIL = "发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。只有工作区里的插件有这个按钮:沙箱里已有的插件,源码不在工作区,哈基米改不到。里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。"
+      // 已关联外部插件的任务文本还带着本机已关联目录的完整路径(同样不替换)、输入框里已经有一段时不再追加、发出去会到哪儿
+      const FIX_TAIL = "发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。只有工作区插件和已关联的外部插件有这个按钮:沙箱里已有的插件,源码不在工作区,哈基米改不到。里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。已关联外部插件的任务文本里,插件那一行还写着本机已关联目录的完整路径(可能带着系统用户名,同样不替换)。输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。"
       const FIX_FROM = "它才进输入框,不自动发送(输入框里按回车就会发送)," + FIX_TAIL
-      expect(html).toContain("让 AI 帮我修:工作区插件的、退出码 10、11、14 或事件流没走完的结果卡上点「让 AI 帮我修」,先出预览;点「放进输入框(不发送)」" + FIX_FROM)
-      // 使用说明是手工折行的:第 5 条第 1) 项在,从「它才进输入框」往后和帮助文字那一句是同一段;「隐私与安全」一节里那一条也在
-      const manualFix = "工作区里的插件(哈基米做的),没跑通的结果卡上有「让 AI 帮我修」:点了先出预览;再点「放进输入框(不发送)」" + FIX_FROM
+      expect(html).toContain("让 AI 帮我修:工作区插件与已关联外部插件的、退出码 10、11、14 或事件流没走完的结果卡上点「让 AI 帮我修」,先出预览;点「放进输入框(不发送)」" + FIX_FROM)
+      // 使用说明是手工折行的:第 5 条第 1) 项在;「隐私与安全」一节里那一条也在。
+      // K16:帮助文字已改成「工作区插件和已关联的外部插件」;使用说明属 docs 域、本次没动,还写着旧的「只有工作区里的插件有这个按钮」,
+      // 这里先钉住两边共有的前后两段(等使用说明同步后可以把整段比较收回来)
+      const FIX_PRE = "发不发由你定。放进输入框以后不用再补别的话:关掉设置面板就能看到它,点「开工!」或者按回车就发出去了。"
+      // 使用说明还没写「本机已关联目录的完整路径」那一句(K16 的 docs 域待同步):把前后两段分别钉住
+      const FIX_POST_A = "里面有什么:退出码、原因标签、forge 记下的说明原文(多半是插件出错时打出来的报错,也可能是 forge 或沙箱服务写的,可能带着本机路径)和日志路径;工坊没有附上参数值、插件返回的数据和事件原文。说明原文:和参数值逐字相同的片段换得掉的换掉;里面留着长参数值的一大段(连续十几个字)时整段不带;刷新页面之后没法核,说明原文整段不带(工坊不认识的原因标签也不带)。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。"
+      const FIX_POST_B = "输入框里已经有一段这样的话时不再追加,只提示。发出去就会进对话记录、发给模型服务商;哈基米还会去读宿主日志的末尾,读到的内容也进对话。"
+      expect(FIX_TAIL).toContain(FIX_POST_A + "已关联外部插件的任务文本里,插件那一行还写着本机已关联目录的完整路径(可能带着系统用户名,同样不替换)。" + FIX_POST_B)
+      const manualFix = "工作区里的插件(哈基米做的),没跑通的结果卡上有「让 AI 帮我修」:点了先出预览;再点「放进输入框(不发送)」它才进输入框,不自动发送(输入框里按回车就会发送)," + FIX_PRE
       const manual = squash(readFileSync(join(ROOT, "使用说明.txt"), "utf8"))
       expect(manual, "使用说明第 5 条第 1) 项").toContain(squash("5. 没跑通怎么办:1)" + manualFix))
+      expect(manual, "使用说明第 5 条第 1) 项:后半段与帮助文字一致(前段)").toContain(squash(FIX_POST_A))
+      expect(manual, "使用说明第 5 条第 1) 项:后半段与帮助文字一致(后段)").toContain(squash(FIX_POST_B))
       // 帮助文字和使用说明里都写明了:用户名在「让 AI 帮我修」的任务文本里不换(和复现包不一样),所以它不能往公开的地方贴
       expect(html).toContain("路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话不能往公开的地方贴。")
       expect(manual).toContain(squash("- 「让 AI 帮我修」放进输入框的那段话带着 forge 记下的说明原文和本机路径:说明原文里和这次参数值逐字相同的片段已换成占位,留着长参数值的半截的整段不带,刷新页面之后没法核的也整段不带;插件只打印了参数的一小段、改了大小写或者做了运算的,工坊认不出来,那一段可能还在。路径里的用户名这里不换(哈基米要照真路径去读日志),所以这段话只该待在输入框里,不要往公开的地方贴。只有你按了发送,它才会离开这台机器:"))
@@ -1688,10 +1816,11 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(st.commands.pluginAdd).toContain("plugin-add --root")
       expect(st.commands.pluginAdd).toContain("--src \"<工作区里的插件目录>\"")
       expect(st.commands.doctor).toContain("doctor --root")
-      // 页面上把话说清:第一组不可选、为什么不自动放
+      // 页面上把话说清:第一组不可选、为什么不自动放(K14:外部模式文案改成「工作区与已关联外部插件」)
       const html = await (await s.get("/")).text()
       expect(html).toContain("这个沙箱直接用你的 N.E.K.O 源码目录")
-      expect(html).toContain("工坊不会自动把工作区里的插件复制进去")
+      expect(html).toContain("工坊不会自动把工作区里的插件和已关联的外部插件复制进去")
+      expect(html).toContain("要试运行工作区或已关联外部插件里的插件")
       expect(html).toContain("外部模式:不可选")
     }, 30000)
 
@@ -1715,6 +1844,53 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(stageStarts(s)).toBe(before + 1)
       expect(existsSync(join(s.root, "repo", "plugin", "plugins", "demo")), "工作区插件没有被复制进沙箱根").toBe(false)
     }, 60000)
+
+    test("外部模式三(页面,K14):从已关联卡片(ext:)点「🐾 去试运行」进沙箱 —— 不自动改选列表第一项、运行按钮灰着并写明该插件没被自动复制;文案写成「工作区与已关联外部插件」", async () => {
+      // 关联一个外部插件目录(放在实例目录下,不在 workspace 里)
+      const extDir = join(s.dir, "ext-linked")
+      makePlugin(extDir, "alpha")
+      const lr = await s.post("/api/projects/link", { dir: extDir })
+      const lj = await lr.json() as Rec
+      expect([lr.status, lj.ok], JSON.stringify(lj)).toEqual([200, true])
+      const slug = String(lj.item.slug)
+      const ref = `ext:${slug}`
+      try {
+        const tg = await targets(s)
+        expect(tg.external).toBe(true)
+        expect(tg.items.map((x: Rec) => x.ref)).toEqual(["sb:demo"])
+        expect(tg.items.some((x: Rec) => x.ref === ref), "外部模式 targets 不列出已关联外部插件").toBe(false)
+        const html = await (await s.get("/")).text()
+        const w = pageWorld(html, s)
+        await w.inst.sbOpen(ref)
+        await tick(w, 2)
+        // 刚点的插件不在清单里:选中不可选占位项,不落到第一项 sb:demo(否则一点「开始试运行」就跑错插件)
+        expect(w.els.sbPlugin.value).toBe(ref)
+        expect(w.els.sbPlugin.value).not.toBe("sb:demo")
+        expect(w.inst.miss).toBe(ref)
+        expect(w.els.sbRun.disabled, "没有可运行的目标,运行按钮灰着").toBe(true)
+        expect(w.inst.sbValidate()).toBeNull()
+        const groups = w.els.sbPlugin.all().filter((e) => e.tagName === "optgroup")
+        expect(groups.map((g) => (g as any).label)).toEqual([
+          "刚点击的插件(当前不可选)", "工作区里的插件(外部模式:不可选)", "已关联的外部插件(外部模式:不可选)", "沙箱里已有的插件",
+        ])
+        // 面板把话说清:刚点的插件不会被自动复制、也没自动改选第一项
+        const info = w.els.sbPluginInfo.textContent
+        expect(info).toContain(ref)
+        expect(info).toContain("外部模式")
+        expect(info).toContain("没有自动改选别的插件")
+        const note = w.els.sbModeNote.textContent
+        expect(note).toContain("这个沙箱直接用你的 N.E.K.O 源码目录")
+        expect(note).toContain("工坊不会自动把工作区里的插件和已关联的外部插件复制进去")
+        expect(note).toContain("要试运行工作区或已关联外部插件里的插件")
+        expect(note).toContain(ref)
+        expect(note).toContain("没有被自动复制")
+        expect(note).toContain("也没有自动改选「沙箱里已有的插件」里的第一项")
+        expect(note).toContain("手动放入插件")
+        expect(w.els.sbPlugin.textContent).toContain("外部模式:工坊不会自动把已关联的外部插件复制进去")
+      } finally {
+        await s.post("/api/projects/unlink", { slug })
+      }
+    }, 30000)
   })
 
   // ------------------------------------------------ 脚本没起来(不需要解释器)
@@ -1999,7 +2175,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(st.platform).toBe(process.platform)
       // 原来的字段一个不少,新的两项排在最后(键的先后钉住)
       expect(Object.keys(st)).toEqual(["ok", "running", "forge", "root", "rootHasConfig", "python", "pythonHasVenv", "uvOnPath", "venvExists",
-        "repoMode", "repoDir", "repoBroken", "external", "pullTools", "agentGate", "commands", "appVersion", "platform"])
+        "repoMode", "repoDir", "repoBroken", "external", "pullTools", "agentGate", "commands", "appVersion", "platform", "pythonRuns", "repoReady"])
       const tg = await targets(s)
       expect(tg.items.find((x: Rec) => x.ref === "sb:demo")).toMatchObject({ id: "demo", tomlId: "demo" })
       expect(tg.items.find((x: Rec) => x.ref === "sb:demo_dir")).toMatchObject({ id: "demo_dir", tomlId: "demo_id" })
@@ -2147,11 +2323,18 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(w.requests).toEqual([])
       // GET 带 token 的条件:读事件行的、读参数预设的要带,别的不带。读预设那条路由要等 B5 才有,这里钉的是条件本身
       for (const u of ["/api/sandbox/run?id=sb_x&since=0", "/api/sandbox/presets", "/api/sandbox/presets?pluginRef=sb%3Ademo&entry=case.exit0"]) expect(pageGetNeedsToken(u), u).toBe(true)
-      for (const u of ["/api/sandbox/status", "/api/sandbox/targets", "/api/sandbox/stop", "/api/sandbox/service", "/api/sandbox/history"]) expect(pageGetNeedsToken(u), u).toBe(false)
+      for (const u of ["/api/sandbox/status", "/api/sandbox/targets", "/api/sandbox/stop", "/api/sandbox/service", "/api/sandbox/history", "/api/sandbox/setup"]) expect(pageGetNeedsToken(u), u).toBe(false)
       await w.inst.sbOpen()
       await tick(w, 2)
       expect(w.requests[0]).toEqual({ url: "/api/sandbox/status", method: "GET" })
       expect(w.requests[1]).toEqual({ url: "/api/sandbox/targets", method: "GET" })
+      // 打开面板的请求次序:status → targets →(参数预设,按插件+入口取)→ setup → history → service;最后两条照旧是 history、service
+      const order = w.requests.map((r) => r.url.split("?")[0])
+      const iSetup = order.indexOf("/api/sandbox/setup"), iHist = order.indexOf("/api/sandbox/history"), iSvc = order.indexOf("/api/sandbox/service")
+      expect(iSetup, "打开面板要取一次一键安装部署的状态").toBeGreaterThan(1)
+      expect(iSetup).toBeLessThan(iHist)
+      expect(iHist).toBeLessThan(iSvc)
+      expect(w.requests.slice(-2)).toEqual([{ url: "/api/sandbox/history", method: "GET" }, { url: "/api/sandbox/service", method: "GET" }])
       // 每一条都记了地址和方法,没有别的键
       for (const r of w.requests) expect(Object.keys(r).sort(), JSON.stringify(r)).toEqual(["method", "url"])
       // 只打开面板(接上工坊记着的那一次也算):页面不发 POST —— 不会自己去启动什么
@@ -3269,20 +3452,154 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
 
     /** 结论对象的形状:出不出按钮只看结论 id、事件里的退出码,和当前这次试运行的插件引用(别的键用不到) */
     const verdictShape = (id: string, exitCode: number | null): Rec => ({ id, exitCode })
-    pyTest("33u 什么时候出「让 AI 帮我修」(直接问页面那一个判断):没跑通的卡里只有退出码 10、11、14,加上事件流没走完的卡;其余结论(跑通、等你确认、退出码 12 / 13 / 16 / 0 / 17 / 20、等太久被停、已停止、没法下结论、准备动作没成功、脚本没起来、进行中)都不出;只给工作区插件(ws: 开头),沙箱里已有的插件(sb: 开头)不出", async () => {
+    pyTest("33u 什么时候出「让 AI 帮我修」(直接问页面那一个判断):没跑通的卡里只有退出码 10、11、14,加上事件流没走完的卡;其余结论(跑通、等你确认、退出码 12 / 13 / 16 / 0 / 17 / 20、等太久被停、已停止、没法下结论、准备动作没成功、脚本没起来、进行中)都不出;给工作区插件(ws: 开头)和已关联外部插件(ext: 开头),沙箱里已有的插件(sb: 开头)不出", async () => {
       needPython()
-      const yes: [string, number | null][] = [["failed", 10], ["failed", 11], ["failed", 14], ["incomplete", null]]
-      const no: [string, number | null][] = [["passed", 0], ["confirm_required", 20], ["failed", 12], ["failed", 13], ["failed", 16], ["failed", 0], ["failed", 17], ["failed", 20],
-        ["failed", null], ["inconclusive", 13], ["timed_out", null], ["stopped", null], ["prep_failed", 10], ["spawn_failed", null], ["running", null]]
-      for (const [pluginRef, offered] of [["ws:demo", true], ["sb:demo", false]] as const) {
+      // 已关联外部插件(ext:,K16):关联一个本机插件目录,跑一次退 10 的剧本
+      const extDir = join(s.dir, "u33-ext-alpha")
+      makePlugin(extDir, "alpha")
+      const lr = await s.post("/api/projects/link", { dir: extDir })
+      const lj = await lr.json() as Rec
+      expect([lr.status, lj.ok], JSON.stringify(lj)).toEqual([200, true])
+      const extRef = `ext:${String(lj.item.slug)}`
+      try {
+        const yes: [string, number | null][] = [["failed", 10], ["failed", 11], ["failed", 14], ["incomplete", null]]
+        const no: [string, number | null][] = [["passed", 0], ["confirm_required", 20], ["failed", 12], ["failed", 13], ["failed", 16], ["failed", 0], ["failed", 17], ["failed", 20],
+          ["failed", null], ["inconclusive", 13], ["timed_out", null], ["stopped", null], ["prep_failed", 10], ["spawn_failed", null], ["running", null]]
+        const refs: [string, boolean][] = [["ws:demo", true], [extRef, true], ["sb:demo", false]]
+        for (const [pluginRef, offered] of refs) {
+          const w = await open()
+          await w.inst.sbStart({ pluginRef, entry: "case.exit10", argsText: "", timeoutSec: 60 })
+          await drain(w)
+          expect((w.inst.run as Rec).pluginRef, "前提:当前这次试运行的插件引用").toBe(pluginRef)
+          for (const [id, code] of yes) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(offered)
+          for (const [id, code] of no) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(false)
+        }
+      } finally { await s.post("/api/projects/unlink", { slug: lj.item.slug }) }
+    }, 90000)
+
+    pyTest("33k34 让 AI 帮我修(已关联外部插件 ext:,K34):没跑通的 ext: 卡上也有按钮;任务文本的插件行带上「本机已关联目录 <完整路径>」;预览提醒多一句,说清完整路径可能带系统用户名、用户名不替换、会随任务原样发给模型服务商", async () => {
+      needPython()
+      const extDir = join(s.dir, "v33-linked-alpha")
+      makePlugin(extDir, "alpha")
+      const lr = await s.post("/api/projects/link", { dir: extDir })
+      const lj = await lr.json() as Rec
+      expect([lr.status, lj.ok], JSON.stringify(lj)).toEqual([200, true])
+      const slug = String(lj.item.slug)
+      const ref = `ext:${slug}`
+      try {
         const w = await open()
-        await w.inst.sbStart({ pluginRef, entry: "case.exit10", argsText: "", timeoutSec: 60 })
+        await w.inst.sbStart({ pluginRef: ref, entry: "case.exit10", argsText: "", timeoutSec: 60 })
         await drain(w)
-        expect((w.inst.run as Rec).pluginRef, "前提:当前这次试运行的插件引用").toBe(pluginRef)
-        for (const [id, code] of yes) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(offered)
-        for (const [id, code] of no) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(false)
-      }
+        const v = judgeSandboxRun(w.inst.state, w.inst.run)
+        expect([v.id, v.exitCode]).toEqual(["failed", 10])
+        expect(fixBtn(w), "已关联外部插件没跑通的卡上要有「让 AI 帮我修」").toBeTruthy()
+        fixBtn(w)!.onclick!()
+        const rows = reproText(w)!.split("\n")
+        expect(rows[1].startsWith(`插件:${ref}(id alpha;本机已关联目录 `), rows[1]).toBe(true)
+        expect(rows[1]).toContain(slug)
+        expect(rows[1].endsWith(OWN), rows[1]).toBe(true)
+        // 预览提醒:在「读日志」那句之后、固定的最后一句之前多一句本机已关联目录的提醒
+        const LINKED_NOTE = "ℹ 正文里的「本机已关联目录」写的是这台电脑上插件目录的完整路径(可能带着系统用户名):路径里的用户名这里不换(哈基米要照真路径去改文件),它会随这段话原样发给模型服务商,不能往公开的地方贴。"
+        expect(reproNotes(w)).toEqual([FIX_FIRST, BOTH, FIX_DETAIL, FIX_LOG, LINKED_NOTE, FIX_LAST])
+        // 点「放进输入框(不发送)」放进去的就是这段带完整路径的话
+        const box = w.els.t
+        box.value = ""
+        w.inst.sbFixPlace()
+        expect(box.value.split("\n")[1]).toContain("本机已关联目录")
+        expect(box.value).toContain(slug)
+      } finally { await s.post("/api/projects/unlink", { slug }) }
     }, 60000)
+
+    test("33k16 buildSandboxFixTask 的 pluginDir 第 4 参(K16/K34):ext: 且非空时插件行带「本机已关联目录 <路径>」;ext: 空串/缺省不带;ws: 与 sb: 不吃这个参数", () => {
+      const v = { id: "failed", exitCode: 10, attribution: "plugin", detail: "boom", privacy: null }
+      const DIRP = "C:/Users/someone/dev/alpha"
+      const ext = (dir?: string): string => {
+        const run = { pluginRef: "ext:alpha", pluginId: "alpha", entry: "case.exit10" }
+        return sandboxEvents.buildSandboxFixTask(v, run, "", dir as any).split("\n")[1]
+      }
+      // ext: + 非空 pluginDir:带出完整本机目录(不替换用户名)
+      expect(ext(DIRP)).toBe(`插件:ext:alpha(id alpha;本机已关联目录 ${DIRP})(工坊记的,不是事件)`)
+      // ext: + 空串 / 缺省:不编一个目录出来
+      expect(ext("")).toBe("插件:ext:alpha(id alpha)(工坊记的,不是事件)")
+      expect(ext()).toBe("插件:ext:alpha(id alpha)(工坊记的,不是事件)")
+      // ws: 只写工作区文件夹名,不吃 pluginDir
+      expect(sandboxEvents.buildSandboxFixTask(v, { pluginRef: "ws:demo", pluginId: "demo", entry: "case.exit10" }, "", DIRP).split("\n")[1])
+        .toBe("插件:ws:demo(id demo;工作区里的 demo 文件夹)(工坊记的,不是事件)")
+      // sb: 沙箱里已有的插件也不写目录,即使硬传了 pluginDir
+      expect(sandboxEvents.buildSandboxFixTask(v, { pluginRef: "sb:demo", pluginId: "demo", entry: "case.exit10" }, "", DIRP).split("\n")[1])
+        .toBe("插件:sb:demo(id demo)(工坊记的,不是事件)")
+    })
+
+    test("33k38 沙箱插件下拉里已关联外部插件的目录名(K38):用后端给的 dir 最后一段,不用 ext: 后面的 slug", async () => {
+      const w = await open()
+      const label = (x: Rec) => w.inst.sbTargetLabel(x) as string
+      // 中文目录 → slug 回退成 id:旧代码 slug===id 时完全不显示目录
+      expect(label({ source: "linked", ref: "ext:demo_cn", id: "demo_cn", dir: "C:/x/中文插件" })).toBe("目录 中文插件 · id demo_cn")
+      // 带空格的目录 → slug 被清洗成下划线:显示真实目录名
+      expect(label({ source: "linked", ref: "ext:my_plugin", id: "my_plugin", dir: "C:/x/my plugin" })).toBe("目录 my plugin · id my_plugin")
+      // 重名追加 -2:真实目录名是 my__plugin,不是 my_plugin-2
+      expect(label({ source: "linked", ref: "ext:my_plugin-2", id: "my_plugin", dir: "C:/x/my__plugin" })).toBe("目录 my__plugin · id my_plugin")
+      // 下划线开头的目录 → slug 去掉开头下划线
+      expect(label({ source: "linked", ref: "ext:hidden", id: "hidden", dir: "C:/x/_hidden" })).toBe("目录 _hidden · id hidden")
+      // Windows 反斜杠路径
+      expect(label({ source: "linked", ref: "ext:my_plugin-2", id: "my_plugin", dir: "D:\\plugins\\my__plugin" })).toBe("目录 my__plugin · id my_plugin")
+      // 真实目录名和 id 一致时不重复写「目录」
+      expect(label({ source: "linked", ref: "ext:alpha", id: "alpha", dir: "C:/x/alpha" })).toBe("id alpha")
+      // 后端没给 dir(旧清单)时退回 slug,不抛错
+      expect(label({ source: "linked", ref: "ext:alpha-2", id: "alpha" })).toBe("目录 alpha-2 · id alpha")
+      // 后端真实 targets 里的 ext: 项带着 dir:用中文目录关联后,下拉文字显示真实目录名而不是 slug(这里 slug===id,旧代码一个字都不显示)
+      const extDir = join(s.dir, "中文插件")
+      makePlugin(extDir, "cn_plugin")
+      const lr = await s.post("/api/projects/link", { dir: extDir })
+      const lj = await lr.json() as Rec
+      expect([lr.status, lj.ok], JSON.stringify(lj)).toEqual([200, true])
+      try {
+        const tg = await targets(s)
+        const it = tg.items.find((x: Rec) => x.ref === `ext:${lj.item.slug}`)
+        expect(it, "已关联外部插件要在克隆模式的 targets 里").toBeTruthy()
+        expect(it.dir).toBe(extDir)
+        expect(label(it)).toBe("目录 中文插件 · id cn_plugin · 示例插件 · 1.0.0")
+      } finally { await s.post("/api/projects/unlink", { slug: lj.item.slug }) }
+    })
+
+    test("33k35 沙箱未准备(rootHasConfig=false)或配置读不动时,工作区与已关联外部插件都不让起(K35);只有沙箱里已有的插件能绕过", async () => {
+      const base = await status(s)
+      const items = [
+        { ref: "ext:alpha", source: "linked", id: "alpha", name: "示例插件", version: "1.0.0", dir: "C:/ext/alpha", entries: [{ id: "case.exit0", file: "__init__.py" }] },
+        { ref: "ws:demo", source: "workspace", id: "demo", name: "示例插件", version: "1.0.0", dir: "C:/ws/demo", entries: [{ id: "case.exit0", file: "__init__.py" }] },
+        { ref: "sb:demo", source: "sandbox", id: "demo", tomlId: "demo", name: "示例插件", version: "1.0.0", dir: "C:/sb/demo", entries: [{ id: "case.exit0", file: "__init__.py" }] },
+      ]
+      const make = async (override: Rec) => {
+        const w = pageWorld(html, s, { fail: (url: string) => {
+          if (url === "/api/sandbox/status") return { status: 200, body: { ...base, ...override } }
+          if (url === "/api/sandbox/targets") return { status: 200, body: { ok: true, external: false, items, errors: [] } }
+          if (url.startsWith("/api/sandbox/presets")) return { status: 200, body: { ok: true, items: [], broken: "", skipped: 0 } }
+          return null
+        } })
+        await w.inst.sbOpen("ext:alpha"); await tick(w, 2); return w
+      }
+      // 没 config.json:linked 与 workspace 都不让起,运行按钮灰着;沙箱里已有的照旧可起
+      {
+        const w = await make({ rootHasConfig: false, repoBroken: "" })
+        w.els.sbTimeout.value = "60" // 其余表单项都合法:能不能起只取决于沙箱准备没准备
+        expect(w.els.sbPlugin.value).toBe("ext:alpha")
+        expect(w.inst.sbValidate(), "已关联外部插件在沙箱未准备时不能起").toBeNull()
+        expect(w.els.sbRun.disabled, "运行按钮灰着").toBe(true)
+        w.els.sbPlugin.value = "ws:demo"; w.inst.sbOnPlugin()
+        expect(w.inst.sbValidate(), "工作区插件在沙箱未准备时不能起").toBeNull()
+        w.els.sbPlugin.value = "sb:demo"; w.inst.sbOnPlugin()
+        const form = w.inst.sbValidate() as Rec | null
+        expect(form && form.pluginRef, "沙箱里已有的插件不受 rootHasConfig 限制").toBe("sb:demo")
+        expect(w.els.sbGate.textContent).toContain("沙箱可能还没准备好")
+      }
+      // 配置读不动(repoBroken):同样不让起
+      {
+        const w = await make({ rootHasConfig: false, repoBroken: "JSON 解析失败" })
+        w.els.sbTimeout.value = "60"
+        expect(w.inst.sbValidate()).toBeNull()
+        expect(w.els.sbRun.disabled).toBe(true)
+      }
+    })
 
     pyTest("33t 哈基米正在做任务(主页的发送按钮灰着)时:卡上的「让 AI 帮我修」灰着并写明原因,按钮旁另有一句看得见的;预览开着时「放进输入框(不发送)」也灰着,提醒里多一句,点了不放、运行按钮旁说一句,预览不收;发送按钮恢复之后重画一次,不用重开预览:那句提醒没有了、按钮能点、放了;又开始做任务时重画一次,提醒和灰色跟着回来。选着「先出方案」时预览里多一句提醒,没选时没有", async () => {
       needPython()
@@ -5000,7 +5317,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     const SVC = "/api/sandbox/service"
     /** 应答的键,先后钉住:拆解 B6 第 3 小节那一份,多三个 —— note(「没法判断」的原因,只在那时有内容)、
      *  fileCut(状态文件里哪几个键的值太长被截过)、fileKind(读不动是哪一种:太大没读的和内容坏的页面分两句说) */
-    const KEYS = ["ok", "state", "rootHasConfig", "file", "fileCut", "fileBroken", "fileKind", "pidAlive", "pidNote", "probe", "checkedAt", "note", "busy", "op", "trialRunning"]
+    const KEYS = ["ok", "state", "rootHasConfig", "file", "fileCut", "fileBroken", "fileKind", "pidAlive", "pidNote", "probe", "checkedAt", "note", "busy", "op", "trialRunning", "setupRunning"]
     const FILE = "读自沙箱文件夹里的 sandbox.json"
     const PID_SRC = "工坊按进程号探的,不是事件;只说明这个进程号上有进程,不核对它是不是沙箱服务"
     const PORT_SRC = "工坊按端口探的,不是事件"
@@ -5050,7 +5367,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(Object.keys(json)).toEqual(KEYS)
       expect(json).toEqual({
         ok: true, state: "stopped", rootHasConfig: true, file: null, fileCut: [], fileBroken: "", fileKind: "", pidAlive: null, pidNote: "", probe: null, checkedAt: 0, note: "",
-        busy: false, op: null, trialRunning: false,
+        busy: false, op: null, trialRunning: false, setupRunning: false,
       })
       expect(existsSync(stateFile(), "只读:没有建状态文件")).toBe(false)
     })
@@ -6371,6 +6688,1029 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       }
       clearState()
     }, 120000)
+  })
+
+  // ------------------------------------------------ 二期:一键安装部署(后端端到端)
+  describe("二期:一键安装部署(后端端到端)", () => {
+    const SETUP = "/api/sandbox/setup"
+    const getSetup = async (s: Studio) => { const res = await s.get(SETUP); return { res, json: await res.json() as Rec } }
+    const postSetup = async (s: Studio, body: Rec) => { const res = await s.post(SETUP, body); return { status: res.status, json: await res.json() as Rec } }
+    const postNoToken = (s: Studio, path: string, body: Rec) => fetch(s.base + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    })
+    const makeRepo = (dir: string) => {
+      mkdirSync(join(dir, "plugin"), { recursive: true })
+      writeFileSync(join(dir, "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+      writeFileSync(join(dir, "requirements.txt"), "# fake requirements\n", "utf8")
+      mkdirSync(join(dir, ".git"), { recursive: true })
+      return dir
+    }
+    const pullCallsOf = (s: Studio): Rec[] => {
+      const f = join(s.dir, "pull-forge-calls.jsonl")
+      return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []
+    }
+    const setupEvs = (lines: Rec[]) => lines.map((l) => { let ev: Rec | null = null; try { ev = JSON.parse(l.text) } catch {} return { stage: l.stage, text: l.text, ev } })
+    const planStatesOf = (run: Rec) => Object.fromEntries((run.plan || []).map((s: Rec) => [s.name, s.state]))
+    const stamp = Date.now().toString(36)
+
+    test("33 门禁与纯校验:GET setup 不要 token 且只有元信息;POST 无 token 403;非法入参/外部 repo/重叠/sandbox.json 都在 probe 前拦下(删掉 pull_forge.cjs 仍 400/409 而非 503),零阶段进程", async () => {
+      const s = await startStudio({ forge: "none", stubTools: true, stubPullForge: "ok" })
+      try {
+        // GET:不要 token、no-store、只读内存;键序与取值钉住
+        const g = await getSetup(s)
+        expect(g.res.status).toBe(200)
+        expect(g.res.headers.get("cache-control")).toBe("no-store")
+        expect(Object.keys(g.json)).toEqual(["ok", "busy", "op", "trialRunning", "serviceBusy", "setupRunning"])
+        expect(g.json).toEqual({ ok: true, busy: false, op: null, trialRunning: false, serviceBusy: false, setupRunning: false })
+        // POST:全局写门禁(application/json + x-wb-token);无 token / 错 token 都 403
+        const noToken = await postNoToken(s, SETUP, { mode: "cloned" })
+        expect(noToken.status).toBe(403)
+        expect((await noToken.json() as Rec).ok).toBe(false)
+        const badToken = await fetch(s.base + SETUP, { method: "POST", headers: { "content-type": "application/json", "x-wb-token": "wrong" }, body: "{}" })
+        expect(badToken.status).toBe(403)
+        // 把取 forge 的脚本删掉:后面所有纯校验错误都必须先于 forge 核对返回 400,而不是 503
+        rmSync(join(s.dir, "workbench", "pull_forge.cjs"))
+        for (const [body, code] of [
+          [{ mode: "weird" }, "invalid_mode"],
+          [{ mode: "external" }, "repo_required"],
+          [{ mode: "external", repo: "a\nb" }, "invalid_repo"],
+          [{ mode: "external", repo: 123 }, "invalid_repo"],
+          [{ mode: "cloned", repo: "C:/neko" }, "repo_in_cloned"],
+          [{ mode: "external", repo: join(s.dir, "no-such-repo") }, "repo_incomplete"],
+        ] as [Rec, string][]) {
+          const r = await postSetup(s, body)
+          expect(r.status, JSON.stringify(body)).toBe(400)
+          expect(r.json.ok).toBe(false)
+          expect(r.json.code, JSON.stringify(body)).toBe(code)
+        }
+        // 外部 repo 与沙箱根重叠 → 400(在 forge 核对之前)
+        makeRepo(s.root)
+        const overlap = await postSetup(s, { mode: "external", repo: s.root })
+        expect(overlap.status).toBe(400)
+        expect(overlap.json.code).toBe("repo_overlap")
+        rmSync(join(s.root, "plugin"), { recursive: true, force: true })
+        rmSync(join(s.root, "requirements.txt"), { force: true })
+        rmSync(join(s.root, ".git"), { recursive: true, force: true })
+        // 陈旧 sandbox.json → 409,文案含服务面板停止与手动删/改名路径
+        touch(join(s.root, "sandbox.json"), "{}")
+        const stale = await postSetup(s, { mode: "cloned" })
+        expect(stale.status).toBe(409)
+        expect(stale.json.code).toBe("service_state_present")
+        expect(stale.json.error).toContain("⏹ 停止沙箱服务")
+        expect(stale.json.error).toContain(join(s.root, "sandbox.json"))
+        expect(stale.json.error).toContain("删掉或改名")
+        rmSync(join(s.root, "sandbox.json"), { force: true })
+        // 以上一条都没建记录、没起任何阶段进程、没有 config.json
+        expect((await getSetup(s)).json).toMatchObject({ busy: false, op: null })
+        expect(stageStarts(s)).toBe(0)
+        expect(existsSync(join(s.root, "config.json"))).toBe(false)
+        expect(pullCallsOf(s).length).toBe(0)
+      } finally { await s.stop() }
+    }, 60000)
+
+    pyTest("33b 缺 forge 一键部署端到端(离线假 pull_forge):五步计划、轮询事件、status 变化、可试运行;GET run 要 token;事件不进日志/不落盘", async () => {
+      const s = await startStudio({ forge: "none", stubPullForge: "ok", stubTools: true })
+      try {
+        const before = await status(s)
+        expect(before.forge.ok).toBe(false)
+        expect(before.forge.reason).toBe("missing")
+        expect(before.rootHasConfig).toBe(false)
+        expect(before.pythonRuns, "真解释器起得来(或本机 python 探不通时至少字段在)").toEqual(expect.any(Boolean))
+        expect(before.repoReady).toBe(false)
+        const r = await postSetup(s, { mode: "cloned" })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        expect(r.json.ok).toBe(true)
+        const op = r.json.op as Rec
+        expect(op.kind).toBe("setup")
+        expect(op.mode).toBe("cloned")
+        expect(op.repoDir).toBe(join(s.root, "repo"))
+        expect(op.warnings).toEqual([])
+        expect(op.plan.map((x: Rec) => x.name)).toEqual(["pull-forge", "doctor", "prepare", "sync", "install"])
+        expect(["running", "ok"]).toContain(op.plan[0].state)
+        // GET /api/sandbox/run 必须带 token
+        const noTok = await fetch(s.base + `/api/sandbox/run?id=${encodeURIComponent(op.id)}&since=0`)
+        expect(noTok.status).toBe(403)
+        const end = await pollRun(s, op.id)
+        expect(end.snap.run.kind).toBe("setup")
+        expect(end.snap.run.alive).toBe(false)
+        expect(end.snap.run.exitCode, JSON.stringify(end.lines.slice(-5))).toBe(0)
+        expect(end.snap.run.stage).toBe("install")
+        expect(end.snap.run.stages.map((x: Rec) => x.name)).toEqual(["pull-forge", "doctor", "prepare", "install"])
+        expect(planStatesOf(end.snap.run)).toEqual({ "pull-forge": "ok", doctor: "ok", prepare: "ok", sync: "skipped", install: "ok" })
+        expect(end.snap.run.plan.find((x: Rec) => x.name === "pull-forge").detail).toBe(null)
+        // 行: pull-forge 是纯文本;doctor/prepare/install 各一条 ok 事件,argv 没有多余开关
+        const evs = setupEvs(end.lines)
+        expect(evs.some((x) => x.stage === "pull-forge" && !x.ev && x.text.includes("stub pull forge ok"))).toBe(true)
+        for (const step of ["doctor", "prepare", "install"]) {
+          const ev = evs.filter((x) => x.ev && x.ev.step === step).at(-1)!.ev!
+          expect(ev.status).toBe("ok")
+          expect(ev.exit_code).toBe(0)
+          expect(ev.fake.argv[0]).toBe(step)
+          expect(ev.fake.argv).toContain("--json")
+        }
+        expect(evs.find((x) => x.ev && x.ev.step === "prepare")!.ev!.fake.argv).toEqual(["prepare", "--root", s.root, "--json"])
+        const allText = JSON.stringify(evs)
+        for (const bad of ["--hard", "--force", "--insecure-pip", "--no-uv", "--python", "--py-version"]) expect(allText).not.toContain(bad)
+        // 假 forge 自己记下的完整 argv / cwd / 环境(每个命令一行):cwd 是工坊根,环境只带白名单和关进度条的项
+        const callsFile = join(s.root, "fake-setup-calls.jsonl")
+        expect(existsSync(callsFile)).toBe(true)
+        const setupCalls = readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        expect(setupCalls.map((c) => c.cmd)).toEqual(["doctor", "prepare", "install"])
+        expect(setupCalls[0].argv).toEqual(["doctor", "--root", s.root, "--json"])
+        expect(setupCalls[1].argv).toEqual(["prepare", "--root", s.root, "--json"])
+        expect(setupCalls[2].argv).toEqual(["install", "--root", s.root, "--json"])
+        for (const c of setupCalls) {
+          expect(c.cwd).toBe(s.dir)
+          expect(c.env).toMatchObject({
+            PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
+            PIP_PROGRESS_BAR: "off", PIP_DISABLE_PIP_VERSION_CHECK: "1", UV_NO_PROGRESS: "1", GIT_TERMINAL_PROMPT: "0",
+            PYTHONPATH: null, NEKO_CORPUS_DIR: null, GITHUB_TOKEN: null, GH_TOKEN: null, OPENAI_API_KEY: null,
+            HTTP_PROXY: null, HTTPS_PROXY: null, WB_GIT_STRICT_TLS: null, WB_GIT_SSL_BACKEND: null,
+          })
+        }
+        // status 变成已就绪
+        const after = await status(s)
+        expect(after.forge.ok).toBe(true)
+        expect(after.rootHasConfig).toBe(true)
+        expect(after.repoMode).toBe("cloned")
+        expect(after.venvExists).toBe(true)
+        expect(after.repoReady).toBe(true)
+        expect(after.pythonRuns).toBe(true)
+        expect(existsSync(join(s.root, "config.json"))).toBe(true)
+        expect(JSON.parse(readFileSync(join(s.root, "config.json"), "utf8"))).toEqual({ repo: join(s.root, "repo"), mode: "cloned" })
+        expect(existsSync(join(s.root, ".venv", WIN ? "Scripts/python.exe" : "bin/python"))).toBe(true)
+        // GET setup 结束态;不进运行历史
+        expect((await getSetup(s)).json).toMatchObject({ busy: false, op: null, setupRunning: false })
+        expect(((await (await s.get("/api/sandbox/history")).json()) as Rec).items).toEqual([])
+        // pull_forge 桩收到的环境:补了 NEKO_CORPUS_DIR,不带密钥/代理/证书
+        const calls = pullCallsOf(s)
+        const pull = calls.filter((c) => !c.check)
+        expect(pull.length).toBe(1)
+        expect(pull[0].scriptPath).toBe(join(s.dir, "workbench", "pull_forge.cjs"))
+        expect(pull[0].cwd).toBe(s.dir)
+        expect(pull[0].env).toMatchObject({ NEKO_CORPUS_DIR: s.corpus, PYTHONPATH: null, GITHUB_TOKEN: null, GH_TOKEN: null, HTTP_PROXY: null, PIP_CERT: null })
+        // 事件行 / pull 输出不进实例输出与 studio.log
+        expect(s.out()).not.toContain("stub pull forge ok")
+        expect(s.out()).not.toContain('"schema"')
+        expect(s.out()).not.toContain("run-event@")
+        const logFile = join(s.dir, "runtime", "studio.log")
+        if (existsSync(logFile)) {
+          const logText = readFileSync(logFile, "utf8")
+          expect(logText).not.toContain("stub pull forge ok")
+          expect(logText).not.toContain("run-event@")
+          expect(logText).not.toContain(s.root)
+        }
+        // 部署好了:克隆模式下工作区插件能直接试运行
+        const rr = await startRun(s, { pluginRef: "ws:demo", entry: "case.exit0" })
+        expect(rr.status, JSON.stringify(rr.json)).toBe(200)
+        const trial = await pollRun(s, rr.json.run.id)
+        expect(trial.snap.run.exitCode, JSON.stringify(trial.lines.slice(-3))).toBe(0)
+        expect(verdictOf(trial.snap.run, trial.lines).id).toBe("passed")
+      } finally { await settle(s); await s.stop() }
+    }, 120000)
+
+    pyTest("33c 外部模式端到端:外部 repo 一键部署写 config external、targets 只列沙箱插件且不自动复制;之后「一键补齐」只要 {mode:external};repo 不一致 400", async () => {
+      const s = await startStudio({ stubTools: true })
+      try {
+        const repo = makeRepo(join(s.dir, "neko-src"))
+        const r = await postSetup(s, { mode: "external", repo })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        expect(r.json.op.kind).toBe("setup")
+        expect(r.json.op.mode).toBe("external")
+        expect(r.json.op.repoDir).toBe(repo)
+        const end = await pollRun(s, r.json.op.id)
+        expect(end.snap.run.exitCode).toBe(0)
+        expect(end.snap.run.stages.map((x: Rec) => x.name)).toEqual(["doctor", "prepare", "install"])
+        expect(planStatesOf(end.snap.run)).toEqual({ "pull-forge": "skipped", doctor: "ok", prepare: "ok", sync: "skipped", install: "ok" })
+        expect(setupEvs(end.lines).find((x) => x.ev && x.ev.step === "prepare")!.ev!.fake.argv).toEqual(["prepare", "--root", s.root, "--repo", repo, "--json"])
+        expect(JSON.parse(readFileSync(join(s.root, "config.json"), "utf8"))).toEqual({ repo, mode: "external" })
+        const st = await status(s)
+        expect(st.external).toBe(true)
+        expect(st.repoMode).toBe("external")
+        expect(st.repoDir).toBe(repo)
+        expect(st.repoReady).toBe(true)
+        expect(st.rootHasConfig).toBe(true)
+        expect(existsSync(join(s.root, ".venv", WIN ? "Scripts/python.exe" : "bin/python"))).toBe(true)
+        // targets:外部模式只列沙箱里的插件,不列工作区/已关联的
+        const tg = await targets(s)
+        expect(tg.external).toBe(true)
+        expect(tg.items.filter((x: Rec) => x.ref.startsWith("ws:") || x.ref.startsWith("ext:"))).toEqual([])
+        // 外部模式不自动把工作区插件复制进沙箱:试运行前就拦
+        const blocked = await startRun(s, { pluginRef: "ws:demo", entry: "case.exit0" })
+        expect(blocked.status).toBe(400)
+        expect(String(blocked.json.error)).toContain("外部模式")
+        // 请求 repo 与配置不一致 → 400;省略 repo 的「一键补齐」合法(用配置里的 repoDir)
+        const other = makeRepo(join(s.dir, "neko-other"))
+        const mismatch = await postSetup(s, { mode: "external", repo: other })
+        expect(mismatch.status).toBe(400)
+        expect(mismatch.json.code).toBe("repo_mismatch")
+        expect((await getSetup(s)).json.busy).toBe(false)
+        const again = await postSetup(s, { mode: "external" })
+        expect(again.status, JSON.stringify(again.json)).toBe(200)
+        expect(again.json.op.repoDir).toBe(repo)
+        expect(planStatesOf(again.json.op)).toMatchObject({ "pull-forge": "skipped", doctor: "running", prepare: "skipped", sync: "skipped", install: "pending" })
+        const end2 = await pollRun(s, again.json.op.id)
+        expect(end2.snap.run.exitCode).toBe(0)
+        expect(end2.snap.run.stages.map((x: Rec) => x.name)).toEqual(["doctor", "install"])
+        expect(end2.snap.run.plan.find((x: Rec) => x.name === "sync").skipReason).toBe("外部模式不同步你自己的源码目录(需要更新请自己 git pull)")
+      } finally { await settle(s); await s.stop() }
+    }, 120000)
+
+    pyTest("33d 失败停链/按 PID 停止/互斥/更新门禁:hang 中 setup busy → 再点 setup、试运行、启停、更新 start 都 429;停止后步 cancelled;fail-doctor 停链并可重试;更新相位 429 update_running", async () => {
+      // 配置已在(cloned)且仓库完整:试运行路由先看「沙箱还没准备好」,配置在才走得到互斥那一条
+      const s = await startStudio({ sandboxConfig: { mode: "cloned" }, stubTools: true, stubUpdate: true })
+      try {
+        mkdirSync(join(s.root, "repo", "plugin"), { recursive: true })
+        writeFileSync(join(s.root, "repo", "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+        writeFileSync(join(s.root, "repo", "requirements.txt"), "# fake requirements\n", "utf8")
+        mkdirSync(join(s.root, "repo", ".git"), { recursive: true })
+        touch(join(s.root, "hang-doctor"))
+        const r = await postSetup(s, { mode: "cloned" })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const id = r.json.op.id as string
+        const pid = r.json.op.pid as number
+        expect(Number.isInteger(pid)).toBe(true)
+        // 重复点击 → 429 setup_busy;状态还是同一次
+        const again = await postSetup(s, { mode: "cloned" })
+        expect(again.status).toBe(429)
+        expect(again.json).toMatchObject({ ok: false, code: "setup_busy" })
+        // 试运行 → 429 setup_busy(带 code,文案说正在安装部署)
+        const trial = await startRun(s, { pluginRef: "ws:demo", entry: "case.exit0" })
+        expect(trial.status, JSON.stringify(trial.json)).toBe(429)
+        expect(trial.json).toMatchObject({ ok: false, code: "setup_busy" })
+        expect(String(trial.json.error)).toContain("沙箱正在安装部署")
+        // 启停 → 429 setup_busy
+        const svcPost = await s.post("/api/sandbox/service", { action: "start" })
+        expect(svcPost.status).toBe(429)
+        expect((await svcPost.json() as Rec)).toMatchObject({ ok: false, code: "setup_busy" })
+        // 更新 start → 429(实例里的 runUpdate 是桩,门禁坏了也不会联网)
+        const upd = await s.post("/api/update", { action: "start" })
+        expect(upd.status).toBe(429)
+        expect((await upd.json() as Rec)).toMatchObject({ ok: false, error: "沙箱正在安装部署,完成后再更新" })
+        expect(((await (await s.get("/api/update")).json()) as Rec).phase).toBe("idle")
+        // 服务状态多报 setupRunning;GET setup 只有元信息
+        const svc = await (await s.get("/api/sandbox/service")).json() as Rec
+        expect(svc).toMatchObject({ busy: false, op: null, trialRunning: false, setupRunning: true })
+        const live = (await getSetup(s)).json
+        expect(live).toMatchObject({ ok: true, busy: true, trialRunning: false, serviceBusy: false, setupRunning: true })
+        expect(live.op).toMatchObject({ id, kind: "setup", alive: true, mode: "cloned", pid, warnings: [] })
+        expect(live.op.plan[1]).toMatchObject({ name: "doctor", state: "running" })
+        for (const k of ["lines", "stderrTail", "repoDir", "stages", "detail"]) expect(k in live.op).toBe(false)
+        // 按 PID 停止:杀当前阶段进程树,步 cancelled、后续 not_run
+        const stop = await s.post("/api/sandbox/stop", { runId: id })
+        expect(stop.status).toBe(200)
+        expect(await stop.json() as Rec).toMatchObject({ ok: true, stopped: true, pid })
+        const ended = await pollRun(s, id)
+        expect(ended.snap.run.alive).toBe(false)
+        expect(ended.snap.run.stopped).toBe(true)
+        expect(planStatesOf(ended.snap.run)).toEqual({ "pull-forge": "skipped", doctor: "cancelled", prepare: "skipped", sync: "not_run", install: "not_run" })
+        for (let i = 0; i < 80 && pidAlive(pid); i++) await sleep(50)
+        expect(pidAlive(pid)).toBe(false)
+        expect((await (await s.get("/api/sandbox/service")).json() as Rec).setupRunning).toBe(false)
+        expect((await getSetup(s)).json.busy).toBe(false)
+        // fail-doctor:立即停链,错误原文可读
+        rmSync(join(s.root, "hang-doctor"), { force: true })
+        touch(join(s.root, "fail-doctor"))
+        const r2 = await postSetup(s, { mode: "cloned" })
+        expect(r2.status, JSON.stringify(r2.json)).toBe(200)
+        const fail = await pollRun(s, r2.json.op.id)
+        expect(fail.snap.run.exitCode).toBe(2)
+        expect(planStatesOf(fail.snap.run)).toEqual({ "pull-forge": "skipped", doctor: "fail", prepare: "skipped", sync: "not_run", install: "not_run" })
+        expect(setupEvs(fail.lines).filter((x) => x.ev && x.ev.step === "doctor").at(-1)!.ev!.detail).toContain("fail-doctor")
+        // 去掉标记后重试:重算计划接着跑(sync + install),不 429
+        rmSync(join(s.root, "fail-doctor"), { force: true })
+        const r3 = await postSetup(s, { mode: "cloned" })
+        expect(r3.status, JSON.stringify(r3.json)).toBe(200)
+        expect(planStatesOf(r3.json.op)).toMatchObject({ doctor: "running", prepare: "skipped", sync: "pending" })
+        const ok = await pollRun(s, r3.json.op.id)
+        expect(ok.snap.run.exitCode).toBe(0)
+        expect(ok.snap.run.stages.map((x: Rec) => x.name)).toEqual(["doctor", "sync", "install"])
+        expect(planStatesOf(ok.snap.run)).toEqual({ "pull-forge": "skipped", doctor: "ok", prepare: "skipped", sync: "ok", install: "ok" })
+      } finally { await settle(s); await s.stop() }
+      // 更新相位是活动的 → setup 429 update_running(桩只把相位置成 testing,不出网)
+      const su = await startStudio({ stubTools: true, stubUpdate: true })
+      try {
+        const start = await su.post("/api/update", { action: "start" })
+        expect(start.status).toBe(200)
+        expect((await (await su.get("/api/update")).json() as Rec).phase).toBe("testing")
+        const blocked = await postSetup(su, { mode: "cloned" })
+        expect(blocked.status).toBe(429)
+        expect(blocked.json).toMatchObject({ ok: false, code: "update_running" })
+        expect((await getSetup(su)).json).toMatchObject({ busy: false, op: null, setupRunning: false })
+      } finally { await settle(su); await su.stop() }
+    }, 120000)
+
+    test.skipIf(!WIN)("33e 更新断点续装互斥:setup 在跑时 resumePendingUpdate 暂停、不清 pending、不退出工坊(Windows 真跑 2.5s 定时器)", async () => {
+      const s = await startStudio({ stubTools: true, pendingUpdate: true })
+      try {
+        // 预置:runtime/update/pending.json + 故意哈希不符的 payload.zip(护栏失效也只会清掉 runtime/update,不会安装/出网)
+        const updDir = join(s.dir, "runtime", "update")
+        expect(existsSync(join(updDir, "pending.json"))).toBe(true)
+        touch(join(s.root, "hang-doctor"))
+        const r = await postSetup(s, { mode: "cloned" })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const id = r.json.op.id as string
+        const pid = r.json.op.pid as number
+        // 等过启动时武装的 2.5 秒定时器:护栏若失效,resume 会清掉 runtime/update(不会出网)
+        await sleep(3600)
+        expect(existsSync(join(updDir, "pending.json")), "pending.json 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "payload.zip")), "payload.zip 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "apply-update.cmd")), "不该写出安装脚本").toBe(false)
+        expect(await (await fetch(s.base + "/api/health")).json()).toHaveProperty("backend")
+        expect(s.out()).toContain("断点续装暂停:沙箱正在安装部署")
+        expect(s.out()).not.toContain("重启安装流程")
+        expect((await getSetup(s)).json).toMatchObject({ busy: true, setupRunning: true })
+        expect(pidAlive(pid)).toBe(true)
+        await s.post("/api/sandbox/stop", { runId: id })
+        await pollRun(s, id)
+      } finally { await settle(s); await s.stop() }
+    }, 90000)
+
+    test("33f 能力预检:status 多报 pythonRuns/repoReady;PATH 里没有解释器 → pythonRuns=false 且 POST 400 python_unavailable;解释器起得来但缺 venv 且无 uv/无 .venv → 400 no_install_capability;已有 .venv 放行", async () => {
+      // 只搭 git/tar 占位、没有任何 python 的 PATH
+      const mkTools = (withUv: boolean) => {
+        const d = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-sb-tools-")))
+        tmpDirs.push(d)
+        writeFileSync(join(d, WIN ? "git.cmd" : "git"), "", "utf8")
+        writeFileSync(join(d, WIN ? "tar.cmd" : "tar"), "", "utf8")
+        if (withUv) writeFileSync(join(d, WIN ? "uv.cmd" : "uv"), "", "utf8")
+        return d
+      }
+      const toolsNoUv = mkTools(false)
+      {
+        const s = await startStudio({ python: false, toolPath: toolsNoUv, forge: "none" })
+        try {
+          const st = await status(s)
+          expect(st.pythonRuns).toBe(false)
+          expect(st.pythonHasVenv).toBe(false)
+          expect(st.repoReady).toBe(false)
+          expect(st.pullTools).toEqual({ gitOnPath: true, tarOnPath: true, gitBundled: false })
+          const r = await postSetup(s, { mode: "cloned" })
+          expect(r.status, JSON.stringify(r.json)).toBe(400)
+          expect(r.json.code).toBe("python_unavailable")
+          expect(String(r.json.error)).toContain("工坊用的 Python 解释器起不来")
+          expect(stageStarts(s)).toBe(0)
+          expect((await getSetup(s)).json.busy).toBe(false)
+        } finally { await s.stop() }
+      }
+      // 解释器能跑起来（退出码非 0）但 import venv 失败:pythonRuns=true、pythonHasVenv=false
+      const probeBin = WIN ? join(process.env.SystemRoot || "C:\\Windows", "System32", "where.exe") : "/bin/false"
+      if (!existsSync(probeBin)) return
+      const s = await startStudio({ python: probeBin, toolPath: toolsNoUv, forge: "fake" })
+      try {
+        const st = await status(s)
+        expect(st.forge.ok, "前提:假 forge 核对通过").toBe(true)
+        expect(st.pythonRuns).toBe(true)
+        expect(st.pythonHasVenv).toBe(false)
+        expect(st.uvOnPath).toBe(false)
+        expect(st.venvExists).toBe(false)
+        const noCap = await postSetup(s, { mode: "cloned" })
+        expect(noCap.status, JSON.stringify(noCap.json)).toBe(400)
+        expect(noCap.json.code).toBe("no_install_capability")
+        expect(String(noCap.json.error)).toContain("完整版的 Python(带 venv)或者 uv")
+        expect(stageStarts(s)).toBe(0)
+        // 放上 .venv 解释器:即使宿主没 venv、没有 uv 也放行(forge install 会复用已有 venv)
+        touch(join(s.root, ".venv", WIN ? "Scripts" : "bin", WIN ? "python.exe" : "python"))
+        expect((await status(s)).venvExists).toBe(true)
+        const ok = await postSetup(s, { mode: "cloned" })
+        expect(ok.status, JSON.stringify(ok.json)).toBe(200)
+        expect(planStatesOf(ok.json.op)).toMatchObject({ doctor: "running", prepare: "pending", install: "pending" })
+        const end = await pollRun(s, ok.json.op.id)
+        expect(end.snap.run.exitCode).not.toBe(0)
+        expect(planStatesOf(end.snap.run)).toEqual({ "pull-forge": "skipped", doctor: "fail", prepare: "not_run", sync: "skipped", install: "not_run" })
+      } finally { await settle(s); await s.stop() }
+    }, 120000)
+  })
+
+  // ------------------------------------------------ 二期:一键安装部署(页面,替身 DOM)
+  describe("二期:一键安装部署(页面,替身 DOM)", () => {
+    let base: Studio
+    let html: string
+    let baseSt: Rec
+    beforeAll(async () => {
+      base = await startStudio({ forge: "fake", stubTools: true })
+      baseSt = await status(base)
+      html = await (await base.get("/")).text()
+    }, 60000)
+    afterAll(async () => { if (base) { await settle(base); await base.stop() } })
+
+    const SETUP = "/api/sandbox/setup"
+    /** 资格判定要的 status 字段:工具都在、解释器起得来、没有 venv 但有 uv —— 各用例在这个底子上改一两项 */
+    const CAP = { pythonRuns: true, pythonHasVenv: false, uvOnPath: true, venvExists: false, pullTools: { gitOnPath: true, tarOnPath: true, gitBundled: false } }
+    const text = (el: FakeEl) => el.textContent
+    const setupButtons = (w: PageWorld) => w.els.sbSetup.all().filter((e) => e.tagName === "button")
+    const setupButton = (w: PageWorld, re: RegExp) => setupButtons(w).find((e) => re.test(e.textContent))
+    const setupSelect = (w: PageWorld) => w.els.sbSetup.all().find((e) => e.tagName === "select")
+    const setupInput = (w: PageWorld) => w.els.sbSetup.all().find((e) => e.tagName === "input")
+    const waitIdle = async (w: PageWorld) => { for (let k = 0; k < 300 && w.pending > 0; k++) await sleep(20); await sleep(20) }
+    /** 打开面板,并把 GET /api/sandbox/status 的应答换成 st(其余请求照旧转给真实例) */
+    const openFed = async (st: Rec | null, world: PageWorldOpts = {}) => {
+      const w = pageWorld(html, base, { ...world, fail: (url, method, init) => {
+        if (url === "/api/sandbox/status" && st) return { status: 200, body: { ...baseSt, ...st } }
+        return world.fail ? world.fail(url, method, init) : null
+      } })
+      await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w); return w
+    }
+    const Q = (override: Rec) => openFed({ forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: false, repoBroken: "", repoReady: false, repoMode: null, repoDir: null, ...CAP, ...override })
+
+    test("34 页面的资格与禁用原因:没准备/缺 forge 给一键安装部署;只差 .venv 给一键补齐环境;配置读不动、源码目录不完整、模式不认识只给警告;别的 forge 问题不给按钮;禁用时 title 与块内文字都写原因", async () => {
+      // 1) 没 config、forge 可用:🚀 一键安装部署能点,默认克隆模式,没有外部路径输入框
+      {
+        const w = await Q({})
+        expect(w.els.sbSetup.style.display, "有资格时 #sbSetup 显示").toBe("")
+        expect(text(w.els.sbSetup)).toContain("🚀 一键安装部署")
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(false); expect(go.title).toBe("")
+        const sel = setupSelect(w)!
+        expect(sel, "没 config 时给模式下拉").toBeTruthy()
+        expect(sel.value).toBe("cloned")
+        const inp = setupInput(w)!
+        expect(inp.parentNode!.style.display, "克隆模式不显示源码路径行").toBe("none")
+      }
+      // 2) forge 缺失、工具齐:🚀 一键安装部署
+      {
+        const w = await Q({ forge: { ok: false, reason: "missing", error: "😢 还没取到 forge。" } })
+        expect(setupButton(w, /一键安装部署/)!.disabled, text(w.els.sbSetup)).toBe(false)
+        expect(text(w.els.sbGate)).toContain("还没取到 forge")
+      }
+      // 3) forge 缺失 + 缺 git/tar:按钮禁用,原因写清
+      {
+        const w = await Q({ forge: { ok: false, reason: "missing", error: "x" }, pullTools: { gitOnPath: false, tarOnPath: false, gitBundled: false } })
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("没找到 git 和 tar")
+        expect(text(w.els.sbSetup)).toContain("没找到 git 和 tar")
+      }
+      // 4) 没 config、forge 可用、克隆模式缺 git → 禁用,原因说取源码、同步源码要用 git
+      {
+        const w = await Q({ pullTools: { gitOnPath: false, tarOnPath: true, gitBundled: false } })
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("取源码、同步源码要用到 git")
+        expect(text(w.els.sbSetup)).toContain("取源码、同步源码要用到 git")
+      }
+      // 5) pythonRuns=false:即使 PATH 上有 uv 也禁用
+      {
+        const w = await Q({ pythonRuns: false, uvOnPath: true })
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("工坊用的 Python 解释器起不来")
+        expect(text(w.els.sbSetup)).toContain("工坊用的 Python 解释器起不来")
+      }
+      // 6) 解释器起得来但没 venv、没 uv、也没有 .venv → 禁用
+      {
+        const w = await Q({ pythonHasVenv: false, uvOnPath: false, venvExists: false })
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("装依赖需要完整版 Python(带 venv)或者 uv")
+        expect(text(w.els.sbSetup)).toContain("装依赖需要完整版 Python(带 venv)或者 uv")
+      }
+      // 7) 已有 .venv:宿主没 venv 也没 uv 也放行(forge install 复用已有 .venv)
+      {
+        const w = await Q({ pythonHasVenv: false, uvOnPath: false, venvExists: true })
+        expect(setupButton(w, /一键安装部署/)!.disabled, text(w.els.sbSetup)).toBe(false)
+      }
+      // 8) config 在、源码目录完整、只缺 .venv → 🧩 一键补齐环境;没有模式下拉和路径输入框
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", repoReady: true, venvExists: false })
+        expect(text(w.els.sbSetup)).toContain("🧩 一键补齐环境")
+        expect(setupButton(w, /一键补齐环境/)!.disabled, text(w.els.sbSetup)).toBe(false)
+        expect(setupSelect(w), "已有配置时不给模式下拉").toBeUndefined()
+        expect(setupInput(w)).toBeUndefined()
+      }
+      // 9) 补齐环境、克隆模式缺 git → 禁用(同步源码要 git)
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", repoReady: true, venvExists: false, pullTools: { gitOnPath: false, tarOnPath: true, gitBundled: false } })
+        const go = setupButton(w, /一键补齐环境/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("同步源码要用到 git")
+      }
+      // 10) 补齐环境、外部模式:不同步源码,不要求 git;回显 repoDir
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "external", repoDir: "D:/neko-src", repoReady: true, venvExists: false, pullTools: { gitOnPath: false, tarOnPath: false, gitBundled: false } })
+        expect(text(w.els.sbSetup)).toContain("D:/neko-src")
+        expect(setupButton(w, /一键补齐环境/)!.disabled, text(w.els.sbSetup)).toBe(false)
+      }
+      // 11) 补齐环境、外部模式但没有 venv/uv → 禁用
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "external", repoDir: "D:/neko-src", repoReady: true, venvExists: false, pythonHasVenv: false, uvOnPath: false })
+        expect(setupButton(w, /一键补齐环境/)!.disabled).toBe(true)
+      }
+      // 12) 配置读不动:只给警告,没有按钮
+      {
+        const w = await Q({ repoBroken: "C:/x/sandbox/config.json 读不动:boom", rootHasConfig: true, repoMode: "cloned" })
+        expect(text(w.els.sbSetup)).toContain("沙箱配置读不动")
+        expect(text(w.els.sbSetup)).toContain("config.json")
+        expect(setupButtons(w).length, "警告块里没有一键按钮").toBe(0)
+      }
+      // 13) 克隆配置在但源码目录不完整:只给警告,提示删掉整个沙箱文件夹
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", repoReady: false })
+        expect(text(w.els.sbSetup)).toContain("源码目录不完整")
+        expect(text(w.els.sbSetup)).toContain("删掉整个沙箱文件夹")
+        expect(setupButtons(w).length).toBe(0)
+      }
+      // 14) 外部配置在但源码目录不完整:回显现在登记的 repoDir
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "external", repoDir: "D:/neko-old", repoReady: false })
+        expect(text(w.els.sbSetup)).toContain("源码目录不完整")
+        expect(text(w.els.sbSetup)).toContain("D:/neko-old")
+        expect(setupButtons(w).length).toBe(0)
+      }
+      // 15) 模式不认识:只给警告
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "weird", repoReady: true, venvExists: false })
+        expect(text(w.els.sbSetup)).toContain("weird")
+        expect(text(w.els.sbSetup)).toContain("工坊不认识")
+        expect(setupButtons(w).length).toBe(0)
+      }
+      // 16) forge 修不了(reason 不是 missing):不给按钮,#sbSetup 不显示;#sbGate 照旧写 forge 的提示
+      for (const reason of ["mismatch", "extra_files", "conflict", "too_old", "newer", "error"]) {
+        const w = await Q({ forge: { ok: false, reason, error: "forge 的问题:" + reason } })
+        expect(w.els.sbSetup.style.display, reason).toBe("none")
+        expect(setupButton(w, /一键/), reason).toBeUndefined()
+        expect(text(w.els.sbGate), reason).toContain("forge 的问题:" + reason)
+      }
+      // 17) 已经准备齐全(有 config、源码完整、.venv 在):不需要一键
+      {
+        const w = await Q({ rootHasConfig: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", repoReady: true, venvExists: true })
+        expect(w.els.sbSetup.style.display).toBe("none")
+        expect(setupButtons(w).length).toBe(0)
+      }
+    }, 120000)
+
+    test("35 旧后端没有 GET /api/sandbox/setup(404 纯文本):面板照常打开,一键区静默隐藏,手动命令照旧在,不报错、不发 POST", async () => {
+      const w = pageWorld(html, base, { fail: (url, method) => (url === SETUP && method === "GET" ? { status: 404, body: "not found" as unknown as Rec } : null) })
+      await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+      expect(w.inst.setupAvail).toBe(false)
+      expect(w.inst.setupErr).toBe("")
+      expect(w.els.sbSetup.style.display).toBe("none")
+      expect(text(w.els.sbSetup)).toBe("")
+      // 手动命令仍按老样子列在 #sbGate 里(forge 可用、没有 config)
+      expect(w.els.sbGate.style.display).toBe("")
+      expect(text(w.els.sbGate)).toContain("环境检查")
+      expect(w.els.sbGate.all().some((e) => e.tagName === "button" && /📋 复制/.test(e.textContent))).toBe(true)
+      expect(w.requests.filter((r) => r.method !== "GET")).toEqual([])
+    }, 60000)
+
+    test("36 页面的控件与提交:克隆/外部就地切换、外部路径校验、浏览目录三种应答、确认取消不发请求,真正发出去的请求体只有白名单键", async () => {
+      const st = { forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: false, repoBroken: "", repoReady: false, repoMode: null, repoDir: null, ...CAP }
+      // 默认克隆:点按钮先确认;取消确认不发 POST、不排轮询
+      {
+        let posted: Rec | null = null
+        const w = await openFed(st, { confirm: () => false, fail: (url, method, init) => {
+          if (url === SETUP && method === "POST") { posted = JSON.parse(String(init && init.body)); return { status: 200, body: { ok: true, op: {} } } }
+          return null
+        } })
+        await w.inst.sbSetupStart()
+        expect(posted, "确认框点取消:不发 POST").toBeNull()
+        expect(w.confirms.length).toBe(1)
+        expect(w.confirms[0]).toContain("要一键安装部署沙箱吗?")
+        expect(w.confirms[0], "确认框写明联网、耗时、外部模式与可停止").toContain("外部模式不会改你的源码文件")
+        expect(w.timers.size, "没发请求也没有轮询").toBe(0)
+      }
+      // 模式下拉切外部:路径行就地显示(不重建节点),空路径时按钮禁用并写原因;填好后能点;POST 只有 mode 和 repo
+      {
+        let posted: Rec | null = null
+        const w = await openFed(st, { fail: (url, method, init) => {
+          if (url === SETUP && method === "POST") { posted = JSON.parse(String(init && init.body)); return { status: 400, body: { ok: false, error: "测试拦下" } } }
+          return null
+        } })
+        const sel = setupSelect(w)!
+        const inp = setupInput(w)!
+        expect(sel.value).toBe("cloned")
+        expect(inp.parentNode!.style.display, "克隆模式下源码路径行藏着").toBe("none")
+        sel.value = "external"; sel.onchange!()
+        expect(w.inst.setupMode).toBe("external")
+        expect(setupSelect(w), "切模式不整块重建(下拉还是同一个节点)").toBe(sel)
+        expect(inp.parentNode!.style.display, "切到外部模式后路径行就地显示").toBe("")
+        const go = setupButton(w, /一键安装部署/)!
+        expect(go.disabled).toBe(true)
+        expect(go.title).toContain("外部模式要填 N.E.K.O 源码文件夹的完整路径")
+        expect(text(w.els.sbSetup)).toContain("外部模式要填 N.E.K.O 源码文件夹的完整路径")
+        inp.value = "  E:/neko-src  "; inp.oninput!()
+        expect(w.inst.setupRepo).toBe("  E:/neko-src  ")
+        expect(go.disabled, "填了路径就能点").toBe(false)
+        await w.inst.sbSetupStart()
+        expect(posted, "请求体只有 mode 和 repo(repo 去掉两头空白)").toEqual({ mode: "external", repo: "E:/neko-src" })
+        expect(text(w.els.sbSetup), "后端 400 原样显示").toContain("😢 测试拦下")
+        expect(setupButton(w, /一键安装部署/)!.disabled, "被拒后还能再点").toBe(false)
+      }
+      // 页面自己先校验:空路径、换行、太长,都不发 POST
+      {
+        let posted = 0
+        const w = await openFed(st, { fail: (url, method) => {
+          if (url === SETUP && method === "POST") { posted++; return { status: 400, body: { ok: false, error: "不该发出来" } } }
+          return null
+        } })
+        const sel = setupSelect(w)!
+        sel.value = "external"; sel.onchange!()
+        const inp = setupInput(w)!
+        await w.inst.sbSetupStart()
+        expect(text(w.els.sbSetup)).toContain("外部模式要填")
+        inp.value = "a" + String.fromCharCode(10) + "b"; inp.oninput!()
+        await w.inst.sbSetupStart()
+        expect(text(w.els.sbSetup)).toContain("不能有换行或空字符")
+        inp.value = "x".repeat(4097); inp.oninput!()
+        await w.inst.sbSetupStart()
+        expect(text(w.els.sbSetup)).toContain("太长了")
+        expect(posted, "页面校验没过:一次 POST 都没发").toBe(0)
+      }
+      // 浏览…:降级、取消、选中三种应答;后端降级文案里写着「插件目录」也不回显;请求体只有固定 purpose
+      {
+        let pickBody: Rec | null = null
+        let pickReply: { status: number; body: Rec } = { status: 200, body: { ok: false, fallback: "manual", error: "无法打开系统目录选择窗口,请直接粘贴插件目录路径。" } }
+        const w = await openFed(st, { fail: (url, method, init) => {
+          if (url === "/api/projects/pick-dir" && method === "POST") { pickBody = JSON.parse(String(init && init.body)); return pickReply }
+          return null
+        } })
+        const sel = setupSelect(w)!
+        sel.value = "external"; sel.onchange!()
+        const inp = setupInput(w)!
+        inp.value = "D:/neko-src"; inp.oninput!()
+        const browse = setupButton(w, /浏览…/)!
+        expect(text(w.els.sbSetup)).not.toContain("插件目录")
+        browse.onclick!(); await waitIdle(w)
+        expect(pickBody).toEqual({ purpose: "neko-repo" })
+        expect(text(w.els.sbSetup)).toContain("没法打开目录选择窗口,请直接把 N.E.K.O 源码文件夹")
+        expect(text(w.els.sbSetup)).not.toContain("插件目录")
+        expect(inp.value, "没打开时输入框里的路径不动").toBe("D:/neko-src")
+        pickReply = { status: 200, body: { ok: true, canceled: true } }
+        browse.onclick!(); await waitIdle(w)
+        expect(inp.value).toBe("D:/neko-src")
+        expect(text(w.els.sbSetup)).not.toContain("没法打开目录选择窗口")
+        pickReply = { status: 200, body: { ok: true, canceled: false, dir: "E:/neko-src" } }
+        browse.onclick!(); await waitIdle(w)
+        expect(inp.value).toBe("E:/neko-src")
+        expect(w.inst.setupRepo).toBe("E:/neko-src")
+        expect(setupButton(w, /一键安装部署/)!.disabled).toBe(false)
+        // 连不上也算没打开
+        const w2 = await openFed(st, { fail: (url, method) => { if (url === "/api/projects/pick-dir" && method === "POST") throw new Error("替身:连不上"); return null } })
+        const sel2 = setupSelect(w2)!; sel2.value = "external"; sel2.onchange!()
+        setupButton(w2, /浏览…/)!.onclick!(); await waitIdle(w2)
+        expect(text(w2.els.sbSetup)).toContain("没法打开目录选择窗口")
+      }
+    }, 120000)
+
+    test("37 已有 config 的按钮只发 mode;409 文案原样显示;429 只重取一次 GET /api/sandbox/setup(不碰服务状态)并接上在跑的那一次;503 带 forge 时更新提示并收起按钮", async () => {
+      const stExt = { forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: true, repoBroken: "", repoReady: true, repoMode: "external", repoDir: "D:/neko-src", ...CAP, venvExists: false }
+      // 外部补齐:不要求填路径,POST 只有 mode;进程里没有下拉和输入框
+      {
+        let posted: Rec | null = null
+        const w = await openFed(stExt, { fail: (url, method, init) => {
+          if (url === SETUP && method === "POST") { posted = JSON.parse(String(init && init.body)); return { status: 409, body: { ok: false, code: "service_state_present", error: "沙箱文件夹里有 sandbox.json,可能还有沙箱服务在跑。先到「🔁 服务状态」点「⏹ 停止沙箱服务」;如果 forge 还没取到,请先确认没有沙箱进程在跑,再把 D:/x/sandbox/sandbox.json 这个文件删掉或改名,然后回来重试。" } } }
+          return null
+        } })
+        expect(setupSelect(w)).toBeUndefined(); expect(setupInput(w)).toBeUndefined()
+        expect(text(w.els.sbSetup)).toContain("🧩 一键补齐环境")
+        await w.inst.sbSetupStart()
+        expect(posted).toEqual({ mode: "external" })
+        expect(text(w.els.sbSetup), "409 文案原样显示").toContain("删掉或改名")
+        expect(text(w.els.sbSetup)).toContain("sandbox.json")
+        expect(setupButton(w, /一键补齐环境/)!.disabled, "被 409 拒了之后还能再点").toBe(false)
+      }
+      // 克隆补齐:POST {mode:"cloned"}
+      {
+        let posted: Rec | null = null
+        const w = await openFed({ ...stExt, repoMode: "cloned", repoDir: "D:/x/sandbox/repo" }, { fail: (url, method, init) => {
+          if (url === SETUP && method === "POST") { posted = JSON.parse(String(init && init.body)); return { status: 400, body: { ok: false, error: "x" } } }
+          return null
+        } })
+        await w.inst.sbSetupStart()
+        expect(posted).toEqual({ mode: "cloned" })
+      }
+      // 429:后端那句原样显示;只重取一次 GET /api/sandbox/setup,不多发服务状态;按钮恢复能点
+      {
+        const w = await openFed(stExt, { fail: (url, method) => {
+          if (url === SETUP && method === "POST") return { status: 429, body: { ok: false, code: "update_running", error: "工坊正在检查或安装更新,等它完成再安装部署" } }
+          return null
+        } })
+        const svcBefore = w.requests.filter((r) => r.url === "/api/sandbox/service").length
+        const setupBefore = w.requests.filter((r) => r.url === SETUP && r.method === "GET").length
+        await w.inst.sbSetupStart()
+        expect(text(w.els.sbSetup)).toContain("😢 工坊正在检查或安装更新,等它完成再安装部署")
+        expect(w.requests.filter((r) => r.url === SETUP && r.method === "GET").length, "429 后重取了一次 setup 状态").toBe(setupBefore + 1)
+        expect(w.requests.filter((r) => r.url === "/api/sandbox/service").length, "不重取服务状态").toBe(svcBefore)
+        expect(setupButton(w, /一键补齐环境/)!.disabled).toBe(false)
+      }
+      // 429 且后端其实有另一次部署在跑(GET setup 带 busy/op):接上它,轮询到结束显示完成
+      {
+        const busyOp = { id: "sb_other", kind: "setup", stage: "doctor", pid: 4321, startedAt: Date.now(), alive: true, mode: "external", warnings: [], plan: [
+          { name: "pull-forge", label: "取 forge", state: "skipped", skipReason: "forge 已经就位", startedAt: null, endedAt: null, exitCode: null },
+          { name: "doctor", label: "环境检查", state: "running", skipReason: "", startedAt: 1, endedAt: null, exitCode: null },
+          { name: "prepare", label: "取源码", state: "skipped", skipReason: "沙箱里已有 config.json,不用重新取源码", startedAt: null, endedAt: null, exitCode: null },
+          { name: "sync", label: "同步源码", state: "skipped", skipReason: "外部模式不同步你自己的源码目录(需要更新请自己 git pull)", startedAt: null, endedAt: null, exitCode: null },
+          { name: "install", label: "装依赖", state: "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null },
+        ] }
+        const doneRun = { id: "sb_other", kind: "setup", mode: "external", repoDir: "D:/neko-src", warnings: [], pid: 4321, startedAt: 1, endedAt: 2, alive: false, exitCode: 0, spawnError: "", stopped: false, timedOut: false, stopFailed: "", yesUsed: false, stage: "install", stageAborted: "", stages: [], overflow: false, droppedLines: 0, total: 0,
+          plan: busyOp.plan.map((s) => ({ ...s, state: s.name === "install" ? "ok" : s.state === "running" ? "ok" : s.state, detail: null })) }
+        let getSetupN = 0
+        const w = pageWorld(html, base, { fail: (url, method) => {
+          if (url === "/api/sandbox/status") return { status: 200, body: { ...baseSt, ...stExt } }
+          if (url === SETUP && method === "GET") { getSetupN++; return getSetupN === 2 ? { status: 200, body: { ok: true, busy: true, op: busyOp, trialRunning: false, serviceBusy: false, setupRunning: true } } : null }
+          if (url === SETUP && method === "POST") return { status: 429, body: { ok: false, code: "setup_busy", error: "已有一次安装部署在进行,等它结束或者先停止它" } }
+          if (url.startsWith("/api/sandbox/run?id=" + busyOp.id + "&")) return { status: 200, body: { ok: true, run: doneRun, lines: [], stderrTail: "" } }
+          return null
+        } })
+        await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+        await w.inst.sbSetupStart()
+        expect((w.inst.setup as Rec).id, "429 之后接上在跑的那一次").toBe("sb_other")
+        await drain(w)
+        expect(text(w.els.sbSetup)).toContain("✅ 部署完成")
+      }
+      // 503 带 forge:更新 #sbGate 和 sbSt.forge,后端那句原样显示,一键按钮收起
+      {
+        const forge = { ok: false, reason: "mismatch", error: "forge 的脚本和钉住的那一份对不上:整个删掉再重新取。" }
+        const w = await openFed(stExt, { fail: (url, method) => {
+          if (url === SETUP && method === "POST") return { status: 503, body: { ok: false, error: forge.error, forge } }
+          return null
+        } })
+        await w.inst.sbSetupStart()
+        expect(text(w.els.sbGate)).toContain(forge.error)
+        expect(text(w.els.sbSetup)).toContain("😢 " + forge.error)
+        expect(setupButton(w, /一键/), "forge 修不了之后按钮收起").toBeUndefined()
+      }
+    }, 120000)
+
+    test("38 刷新页面接上进行中的部署:进度、当前阶段、PID、warnings、五步、停止按钮、表单锁都在;轮询继续;记录没了(404)时作废本地那份、说清并重开面板", async () => {
+      const runningOp = { id: "sb_live1", kind: "setup", stage: "doctor", pid: 4242, startedAt: Date.now() - 5000, alive: true, mode: "cloned", warnings: ["沙箱路径里有非英文字符:准备沙箱时可能会失败;可考虑用 wb-studio.config.json 的 sandboxRoot 指到纯英文路径"],
+        plan: [
+          { name: "pull-forge", label: "取 forge", state: "skipped", skipReason: "forge 已经就位", startedAt: null, endedAt: null, exitCode: null },
+          { name: "doctor", label: "环境检查", state: "running", skipReason: "", startedAt: 111, endedAt: null, exitCode: null },
+          { name: "prepare", label: "取源码", state: "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null },
+          { name: "sync", label: "同步源码", state: "skipped", skipReason: "这次刚取好源码,不用再同步", startedAt: null, endedAt: null, exitCode: null },
+          { name: "install", label: "装依赖", state: "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null },
+        ] }
+      const aliveRun = { ...runningOp, endedAt: null, exitCode: null, spawnError: "", stopped: false, timedOut: false, stopFailed: "", yesUsed: false, stageAborted: "", stages: [{ name: "doctor", startedAt: 111, endedAt: null, exitCode: null }], overflow: false, droppedLines: 0, total: 1, plan: runningOp.plan.map((s) => ({ ...s, detail: null })) }
+      const stCfg = { ...baseSt, forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: true, repoBroken: "", repoReady: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", venvExists: false, ...CAP }
+      let runN = 0, gone = false
+      const w = pageWorld(html, base, { fail: (url, method) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: stCfg }
+        if (url === SETUP && method === "GET") return gone ? { status: 200, body: { ok: true, busy: false, op: null, trialRunning: false, serviceBusy: false, setupRunning: false } } : { status: 200, body: { ok: true, busy: true, op: runningOp, trialRunning: false, serviceBusy: false, setupRunning: true } }
+        if (url.startsWith("/api/sandbox/run?id=" + runningOp.id + "&")) {
+          if (runN++ === 0) return { status: 200, body: { ok: true, run: aliveRun, lines: [{ n: 0, stage: "doctor", text: "{\"schema\":\"neko-sandbox/run-event@1\",\"step\":\"doctor\",\"status\":\"ok\",\"exit_code\":0}" }], stderrTail: "checking...\n" } }
+          gone = true
+          return { status: 404, body: { ok: false, error: "这次安装部署的记录已经没了" } }
+        }
+        return null
+      } })
+      await w.inst.sbOpen(); await waitIdle(w)
+      // 接上了:进度、当前阶段、PID、warnings、五步、停止按钮、表单锁
+      expect((w.inst.setup as Rec).id).toBe("sb_live1")
+      expect(w.els.sbSetup.style.display).toBe("")
+      const t = text(w.els.sbSetup)
+      expect(t).toContain("⏳ 进行中")
+      expect(t).toContain("当前阶段:环境检查")
+      expect(t).toContain("进程号(PID) 4242")
+      expect(t).toContain("沙箱路径里有非英文字符")
+      expect(t).toContain("环境检查 · 进行中")
+      expect(t).toContain("取源码 · 待开始")
+      expect(t).toContain("同步源码 · 已跳过(这次刚取好源码,不用再同步)")
+      expect(t).toContain("装依赖 · 待开始")
+      expect(setupButton(w, /按 PID 停止/)!.disabled).toBe(false)
+      expect(w.els.sbPlugin.disabled, "部署进行中:表单锁上").toBe(true)
+      expect(w.els.sbRun.disabled).toBe(true)
+      // 第一轮轮询:进行中,带上事件行和 stderr 尾巴 → 继续排下一轮
+      await tick(w, 1); await waitIdle(w)
+      expect((w.inst.setup as Rec).alive).toBe(true)
+      expect(text(w.els.sbSetup)).toContain("checking...")
+      expect(w.timers.size, "进行中:排着下一轮轮询").toBe(1)
+      // 第二轮轮询:404(工坊重启过)→ 本地作废、说清、重开面板(不再接上,因为后端说没有在跑的)
+      await tick(w, 1); await waitIdle(w)
+      expect(w.inst.setup, "记录没了:本地作废").toBeNull()
+      expect(text(w.els.sbSetup)).toContain("这次安装部署的记录已经没了")
+      expect(w.els.sbPlugin.disabled, "不再锁表单").toBe(false)
+      expect(w.timers.size, "作废之后不排轮询").toBe(0)
+    }, 60000)
+
+    test("43 互斥的页面侧:试运行被一键部署挡下(429 setup_busy)说对那句;一键部署进行中/别的页签在部署时,服务启停按钮灰着并写原因", async () => {
+      // 试运行被一键部署挡下
+      {
+        const w = await openFed(null, { fail: (url, method) => (url === "/api/sandbox/run" && method === "POST" ? { status: 429, body: { ok: false, code: "setup_busy", error: "已有一次安装部署在进行,等它结束或者先停止它" } } : null) })
+        await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        expect(text(w.els.sbMsg)).toBe("😢 沙箱正在安装部署,等它完成再试运行。")
+        expect(w.inst.run).toBeNull()
+      }
+      // 这一页接上的部署在跑:启停都不能点,原因指向「⏹ 按 PID 停止」
+      {
+        const w = await openFed(null)
+        const op = { id: "sb_page", kind: "setup", stage: "doctor", pid: 99, startedAt: Date.now(), alive: true, mode: "cloned", warnings: [], plan: [] }
+        w.inst.sbSetupBegin(op)
+        const canStart = w.inst.sbSvcCan("start") as { on: boolean; why: string }
+        const canStop = w.inst.sbSvcCan("stop") as { on: boolean; why: string }
+        expect(canStart.on).toBe(false); expect(canStart.why).toContain("沙箱正在安装部署")
+        expect(canStop.on).toBe(false); expect(canStop.why).toContain("按 PID 停止")
+        w.timers.clear()
+      }
+      // 别的页签点在部署:服务状态里的 setupRunning 让三个按钮都灰着,原因说清去哪个页签按停止、结束后刷新状态
+      {
+        const svcBase = { ok: true, state: "stopped", rootHasConfig: true, file: null, fileCut: [], fileBroken: "", fileKind: "", pidAlive: null, pidNote: "", probe: null, checkedAt: 0, note: "", busy: false, op: null, trialRunning: false }
+        let setupRunning = true
+        const w = await openFed({ forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: true, repoBroken: "", repoReady: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", ...CAP }, { fail: (url) => (url === "/api/sandbox/service" ? { status: 200, body: { ...svcBase, setupRunning } } : null) })
+        const c1 = w.inst.sbSvcCan("start") as { on: boolean; why: string }
+        const c2 = w.inst.sbSvcCan("stop") as { on: boolean; why: string }
+        expect(c1.on).toBe(false); expect(c1.why).toContain("不是在这一页点的"); expect(c1.why).toContain("安装部署")
+        expect(c2.on).toBe(false); expect(c2.why).toContain("安装部署")
+        // 刷新状态:别处部署结束了(setupRunning 变假)→ 恢复能点
+        setupRunning = false
+        await w.inst.sbLoadService(); await tick(w, 1)
+        const c3 = w.inst.sbSvcCan("start") as { on: boolean; why: string }
+        expect(c3.on, c3.why).toBe(true)
+      }
+    }, 60000)
+
+    pyTest("39 页面一键部署端到端(缺 forge,离线假 pull_forge):点按钮→确认→五步进度(含 pull-forge 纯文本)→部署完成→自动刷新状态与命令→表单解锁可试运行;再点刷新结果卡还在", async () => {
+      needPython()
+      const s = await startStudio({ forge: "none", stubPullForge: "ok", stubTools: true })
+      try {
+        const page = await (await s.get("/")).text()
+        const w = pageWorld(page, s)
+        w.els.sbTimeout.value = "60" // 浏览器里这个框的默认值来自 HTML 的 value="60";替身 DOM 不读属性
+        await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+        const before = await status(s)
+        expect(before.forge.ok).toBe(false)
+        const go = setupButton(w, /🚀 一键安装部署/)!
+        expect(go, "缺 forge 且有工具/能力:显示一键安装部署").toBeTruthy()
+        expect(go.disabled, text(w.els.sbSetup)).toBe(false)
+        expect(text(w.els.sbGate)).toContain("还没取到 forge")
+        await w.inst.sbSetupStart()
+        await drain(w, 60000)
+        // 请求:POST setup 只发一次;轮询 GET run 带 id;没有别的 POST
+        expect(w.requests.filter((r) => r.method === "POST")).toEqual([{ url: SETUP, method: "POST" }])
+        expect(w.requests.some((r) => r.url.startsWith("/api/sandbox/run?id=") && r.method === "GET")).toBe(true)
+        // 结果卡留在页面上
+        expect(w.els.sbSetup.style.display).toBe("")
+        const t = text(w.els.sbSetup)
+        expect(t).toContain("✅ 部署完成")
+        expect(t).toContain("取 forge · 完成")
+        expect(t).toContain("环境检查 · 完成")
+        expect(t).toContain("取源码 · 完成")
+        expect(t).toContain("同步源码 · 已跳过(这次刚取好源码,不用再同步)")
+        expect(t).toContain("装依赖 · 完成")
+        expect(t).toContain("[pull-forge] 取 forge 输出(纯文本)")
+        expect(t).not.toContain("不是 JSON")
+        expect(setupButton(w, /🚀 一键安装部署/), "环境就绪后控制按钮收起").toBeUndefined()
+        expect(setupButton(w, /🧩 一键补齐环境/)).toBeUndefined()
+        // 自动刷新:gate 隐藏,表单解锁,可以试运行
+        expect(w.els.sbGate.style.display).toBe("none")
+        expect(w.els.sbPlugin.disabled).toBe(false)
+        expect(w.els.sbRun.disabled).toBe(false)
+        const after = await status(s)
+        expect(after.forge.ok).toBe(true)
+        expect(after.rootHasConfig).toBe(true)
+        expect(after.venvExists).toBe(true)
+        expect(after.repoReady).toBe(true)
+        // 请求序列:最后一次重新打开面板时末两条仍是 history、service,setup 排在 history 之前
+        expect(w.requests.slice(-2)).toEqual([{ url: "/api/sandbox/history", method: "GET" }, { url: "/api/sandbox/service", method: "GET" }])
+        const lastStatus = w.requests.map((r) => r.url).lastIndexOf("/api/sandbox/status")
+        const tail = w.requests.slice(lastStatus).map((r) => r.url.split("?")[0])
+        expect(tail[0]).toBe("/api/sandbox/status")
+        expect(tail[1]).toBe("/api/sandbox/targets")
+        expect(tail.indexOf("/api/sandbox/setup"), "重开面板时取一键部署状态").toBeGreaterThan(1)
+        expect(tail.indexOf("/api/sandbox/setup"), "setup 排在 history 之前").toBeLessThan(tail.indexOf("/api/sandbox/history"))
+        expect(tail.indexOf("/api/sandbox/history")).toBeLessThan(tail.indexOf("/api/sandbox/service"))
+        // 再点一次「🔄 刷新」:结果卡还留着(环境已就绪、控制区没了,结果卡不消失)
+        await w.inst.sbOpen(); await waitIdle(w); await tick(w, 2)
+        expect(w.els.sbSetup.style.display).toBe("")
+        expect(text(w.els.sbSetup)).toContain("✅ 部署完成")
+        expect(text(w.els.sbSetup)).toContain("取 forge · 完成")
+        // 部署完的沙箱能直接试运行(本页点「开始试运行」)
+        await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        await drain(w, 60000)
+        expect(text(w.els.sbCard)).toContain("跑通了")
+      } finally { await settle(s); await s.stop() }
+    }, 180000)
+
+    pyTest("40 页面一键部署端到端(外部模式):选外部→填路径→请求体带 repo→config 写 external→完成后显示手动 plugin-add、工作区插件仍不可选", async () => {
+      needPython()
+      const s = await startStudio({ stubTools: true })
+      try {
+        const repo = join(s.dir, "neko-src")
+        mkdirSync(join(repo, "plugin"), { recursive: true })
+        writeFileSync(join(repo, "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+        writeFileSync(join(repo, "requirements.txt"), "# fake requirements\n", "utf8")
+        mkdirSync(join(repo, ".git"), { recursive: true })
+        const page = await (await s.get("/")).text()
+        const w = pageWorld(page, s)
+        await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+        const sel = setupSelect(w)!
+        expect(sel.value).toBe("cloned")
+        sel.value = "external"; sel.onchange!()
+        const inp = setupInput(w)!
+        expect(inp.parentNode!.style.display).toBe("")
+        expect(setupButton(w, /🚀 一键安装部署/)!.disabled).toBe(true)
+        inp.value = repo; inp.oninput!()
+        expect(setupButton(w, /🚀 一键安装部署/)!.disabled).toBe(false)
+        await w.inst.sbSetupStart()
+        await drain(w, 60000)
+        const t = text(w.els.sbSetup)
+        expect(t).toContain("✅ 部署完成")
+        expect(t).toContain("环境检查 · 完成")
+        expect(t).toContain("取源码 · 完成")
+        expect(t).toContain("同步源码 · 已跳过(这次刚取好源码,不用再同步)")
+        expect(t).toContain("装依赖 · 完成")
+        expect(JSON.parse(readFileSync(join(s.root, "config.json"), "utf8"))).toEqual({ repo, mode: "external" })
+        const calls = readFileSync(join(s.root, "fake-setup-calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        expect(calls.map((c) => c.cmd)).toEqual(["doctor", "prepare", "install"])
+        expect(calls[1].argv).toEqual(["prepare", "--root", s.root, "--repo", repo, "--json"])
+        const st = await status(s)
+        expect(st.repoMode).toBe("external")
+        expect(st.repoReady).toBe(true)
+        expect(st.venvExists).toBe(true)
+        // 外部模式:完成后面板给出「手动放入插件」的整行命令;工作区插件那一组仍不可选
+        expect(w.els.sbPlugin.disabled).toBe(false)
+        expect(w.els.sbModeNote.style.display).toBe("")
+        expect(text(w.els.sbModeNote)).toContain("手动放入插件")
+        expect(text(w.els.sbModeNote)).toContain("plugin-add --root")
+        expect(setupSelect(w)).toBeUndefined()
+      } finally { await settle(s); await s.stop() }
+    }, 180000)
+
+    pyTest("41 页面补齐环境:失败停在环境检查并显示说明与「重试」;去掉标记点结果卡上的「重试」接着跑完(已完成的步骤跳过)", async () => {
+      needPython()
+      const s = await startStudio({ sandboxConfig: { mode: "cloned" }, stubTools: true })
+      try {
+        mkdirSync(join(s.root, "repo", "plugin"), { recursive: true })
+        writeFileSync(join(s.root, "repo", "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+        writeFileSync(join(s.root, "repo", "requirements.txt"), "# fake requirements\n", "utf8")
+        mkdirSync(join(s.root, "repo", ".git"), { recursive: true })
+        touch(join(s.root, "fail-doctor"))
+        const page = await (await s.get("/")).text()
+        const w = pageWorld(page, s)
+        await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+        expect(text(w.els.sbSetup)).toContain("🧩 一键补齐环境")
+        const go = setupButton(w, /🧩 一键补齐环境/)!
+        expect(go.disabled, text(w.els.sbSetup)).toBe(false)
+        expect(w.els.sbGate.style.display, "配置已在:上面的准备命令提示不显示").toBe("none")
+        await w.inst.sbSetupStart()
+        await drain(w, 60000)
+        const t = text(w.els.sbSetup)
+        expect(t).toContain("😢 没成功")
+        expect(t).toContain("停在哪一步:环境检查")
+        expect(t).toContain("fail-doctor")
+        expect(t).toContain("进程退出码:2")
+        expect(t).toContain("环境检查 · 失败")
+        expect(t).toContain("取源码 · 已跳过(沙箱里已有 config.json,不用重新取源码)")
+        expect(t).toContain("同步源码 · 未执行")
+        expect(t).toContain("装依赖 · 未执行")
+        const retry = setupButton(w, /^重试$/)!
+        expect(retry, "失败后结果卡上有重试").toBeTruthy()
+        expect(retry.disabled).toBe(false)
+        expect(w.confirms.length).toBe(1)
+        rmSync(join(s.root, "fail-doctor"), { force: true })
+        retry.onclick!(); await waitIdle(w)
+        await drain(w, 60000)
+        expect(w.confirms.length, "重试也要先确认").toBe(2)
+        const t2 = text(w.els.sbSetup)
+        expect(t2).toContain("✅ 部署完成")
+        expect(t2).not.toContain("没成功")
+        expect(t2).toContain("环境检查 · 完成")
+        expect(t2).toContain("取源码 · 已跳过(沙箱里已有 config.json,不用重新取源码)")
+        expect(t2).toContain("同步源码 · 完成")
+        expect(t2).toContain("装依赖 · 完成")
+        expect(existsSync(join(s.root, ".venv", WIN ? "Scripts/python.exe" : "bin/python"))).toBe(true)
+      } finally { await settle(s); await s.stop() }
+    }, 180000)
+
+    pyTest("42 页面一键部署进行中按 PID 停止:先确认再 POST /api/sandbox/stop(runId 是这次部署);步骤变已取消、后续未执行,进程杀掉,结果卡留着「⏹ 已取消」和「重试」", async () => {
+      needPython()
+      const s = await startStudio({ sandboxConfig: { mode: "cloned" }, stubTools: true })
+      try {
+        mkdirSync(join(s.root, "repo", "plugin"), { recursive: true })
+        writeFileSync(join(s.root, "repo", "plugin", "user_plugin_server.py"), "# fake\n", "utf8")
+        writeFileSync(join(s.root, "repo", "requirements.txt"), "# fake requirements\n", "utf8")
+        mkdirSync(join(s.root, "repo", ".git"), { recursive: true })
+        touch(join(s.root, "hang-doctor"))
+        const page = await (await s.get("/")).text()
+        const w = pageWorld(page, s)
+        await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+        await w.inst.sbSetupStart()
+        await waitIdle(w)
+        const opId = (w.inst.setup as Rec).id as string
+        const pid = (w.inst.setup as Rec).pid as number
+        expect(Number.isInteger(pid), "工坊记下了这阶段进程号").toBe(true)
+        expect(text(w.els.sbSetup)).toContain("⏳ 进行中")
+        expect(text(w.els.sbSetup)).toContain("当前阶段:环境检查")
+        expect(w.els.sbPlugin.disabled, "部署进行中:表单锁着").toBe(true)
+        const stop = setupButton(w, /按 PID 停止/)!
+        expect(stop).toBeTruthy()
+        await stop.onclick!()
+        await waitIdle(w)
+        await drain(w, 60000)
+        expect(w.requests.some((r) => r.url === "/api/sandbox/stop" && r.method === "POST")).toBe(true)
+        expect(w.confirms.some((x) => x.includes("要停止这次部署") || x.includes("要停止这次安装部署吗?"))).toBe(true)
+        const t = text(w.els.sbSetup)
+        expect(t).toContain("⏹ 已取消")
+        expect(t).toContain("环境检查 · 已取消")
+        expect(t).toContain("取源码 · 已跳过(沙箱里已有 config.json,不用重新取源码)")
+        expect(t).toContain("同步源码 · 未执行")
+        expect(t).toContain("装依赖 · 未执行")
+        expect(setupButton(w, /^重试$/)).toBeTruthy()
+        for (let i = 0; i < 80 && pidAlive(pid); i++) await sleep(50)
+        expect(pidAlive(pid), "停止之后阶段进程被杀掉").toBe(false)
+        expect(opId).toMatch(/^sb_/)
+      } finally { await settle(s); await s.stop() }
+    }, 180000)
   })
 })
 

@@ -187,6 +187,17 @@ START_CALLED = "fake-start-called"       # start 一被调就写（内容是进�
 RUN_FAIL = "run-fail"                    # 沙箱根里有它：case.marker 照 case.exit10 演退 10（别的入口不看它）
 RUN_HANG = "run-hang"                    # 沙箱根里有它：case.marker 照 case.hang 演（没有 run-fail 时才轮到它）
 PRIVACY_SENTINEL = "SB-PRIVACY-" + "SENTINEL-4f9c2e7a"
+# 一键安装部署（假脚本新增的 doctor / prepare / sync / install）：
+#   沙箱根里有 fail-<cmd> 就让这条子命令失败（die 退 2、事件 fail）；有 hang-<cmd> 就先睡 60 秒再继续；
+#   每次调用都往 <root>/fake-setup-calls.jsonl 追加一行 {cmd, argv, cwd, env}（env 只记下面这些环境变量，不含别的）。
+SETUP_CALLS_FILE = "fake-setup-calls.jsonl"
+SETUP_HANG_SECONDS = 60
+SETUP_ENV_KEYS = [
+    "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "NEKO_CORPUS_DIR",
+    "PIP_PROGRESS_BAR", "PIP_DISABLE_PIP_VERSION_CHECK", "UV_NO_PROGRESS", "GIT_TERMINAL_PROMPT",
+    "WB_GIT_STRICT_TLS", "WB_GIT_SSL_BACKEND", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY",
+    "HTTP_PROXY", "HTTPS_PROXY",
+]
 # 「版本更新」用的版本串由常量拼出来：源码里不留第二个版本标记，
 # 面板读脚本文本判版本（方案 6.1 第一道检查）时不会被它带偏
 RUN_EVENT_SCHEMA_V2 = RUN_EVENT_SCHEMA[:-1] + "2"
@@ -200,6 +211,10 @@ REAL_SAMPLE = {"host_version": "0.9.1", "sdk": "0.1.0", "commit": "d6d9f83"}
 def load_config(root: Path) -> dict:                       # sandbox.py:55-57
     p = root / CONFIG_FILE
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+
+def save_config(root: Path, data: dict) -> None:           # sandbox.py:59-61（假脚本只写这里用到的两个键）
+    (root / CONFIG_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def repo_dir(root: Path) -> Path:                          # sandbox.py:64-67
@@ -862,6 +877,106 @@ def _refuse_outside(root: Path, target: Path) -> None:
             f"不往 config.json 登记的外部目录复制")
 
 
+def _setup_env_report() -> dict:
+    return {k: os.environ.get(k) for k in SETUP_ENV_KEYS}
+
+
+def _setup_record_call(root: Path, cmd: str) -> None:
+    """把这次调用的 argv / cwd / 抽样环境追加到 <root>/fake-setup-calls.jsonl，给用例断言后端到底怎么调脚本的。"""
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        rec = {"cmd": cmd, "argv": list(sys.argv[1:]), "cwd": os.getcwd(), "env": _setup_env_report()}
+        with (root / SETUP_CALLS_FILE).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _setup_hang(root: Path, cmd: str) -> None:
+    if (root / f"hang-{cmd}").is_file():
+        log(f"{cmd} 挂着（沙箱根里有 hang-{cmd} 标记）")
+        time.sleep(SETUP_HANG_SECONDS)
+
+
+def _setup_fail(root: Path, cmd: str) -> None:
+    if (root / f"fail-{cmd}").is_file():
+        die(f"{cmd} 失败（沙箱根里有 fail-{cmd} 标记，是测试让它失败的）")
+
+
+def cmd_doctor(args):
+    """演 doctor：打印检查表（--json 时改走 stderr），写调用记录；fail-doctor 退 2，hang-doctor 先睡 60 秒。"""
+    root = Path(args.root).expanduser().resolve() if args.root else None
+    if root is not None:
+        _setup_record_call(root, "doctor")
+        _setup_hang(root, "doctor")
+    print(f"  [OK ] python: {sys.version.split()[0]}")
+    print("  [OK ] git: fake-git")
+    print("  [WARN] uv（可选，官方推荐）: 未安装，将回退 pip")
+    if root is not None:
+        _setup_fail(root, "doctor")
+
+
+def cmd_prepare(args):
+    """演 prepare：外部模式写 {repo, mode:external}；克隆模式建一份假仓库（plugin/user_plugin_server.py、requirements.txt、.git）再写 config.json。"""
+    root = Path(args.root).expanduser().resolve()
+    _setup_record_call(root, "prepare")
+    root.mkdir(parents=True, exist_ok=True)
+    for d in ("state", "logs", "plugins"):
+        (root / d).mkdir(exist_ok=True)
+    _setup_hang(root, "prepare")
+    _setup_fail(root, "prepare")
+    entry_rel = Path("plugin") / "user_plugin_server.py"
+    if args.repo:
+        repo = Path(args.repo).expanduser().resolve()
+        if not (repo / entry_rel).is_file():
+            die(f"{repo} 下没有 {entry_rel}，不是 N.E.K.O 源码目录")
+        save_config(root, {"repo": str(repo), "mode": "external"})
+        log(f"已挂载外部源码: {repo}")
+        log(f"当前 HEAD: fake（假脚本不执行 git）")
+        return
+    repo = root / "repo"
+    if (repo / entry_rel).is_file():
+        save_config(root, {"repo": str(repo), "mode": "cloned"})
+        log(f"仓库已存在，跳过克隆: {repo}")
+        return
+    if repo.exists():
+        die(f"{repo} 已存在但不是有效仓库，请先清理")
+    (repo / "plugin").mkdir(parents=True, exist_ok=True)
+    (repo / entry_rel).write_text("# fake N.E.K.O user_plugin_server.py\n", encoding="utf-8")
+    (repo / "requirements.txt").write_text("# fake requirements (no network)\n", encoding="utf-8")
+    (repo / ".git").mkdir(exist_ok=True)
+    save_config(root, {"repo": str(repo), "mode": "cloned"})
+    log(f"克隆(fake) {repo}")
+    log(f"沙箱根目录: {root}")
+
+
+def cmd_sync(args):
+    """演 sync：只校验 .git 与 requirements，不执行 git；--hard 照收、写进调用记录，不执行。"""
+    root = Path(args.root).expanduser().resolve()
+    _setup_record_call(root, "sync")
+    repo = repo_dir(root)
+    if not (repo / ".git").is_dir():
+        die(f"{repo} 不是 git 仓库，无法同步（用 --repo 指向有效 checkout）")
+    _setup_hang(root, "sync")
+    _setup_fail(root, "sync")
+    log(f"已是最新（fake sync：--hard={'1' if args.hard else '0'}，不执行 git）")
+
+
+def cmd_install(args):
+    """演 install：校验 config 与 requirements，建一个 .venv 解释器占位文件；不联网、不执行 pip/uv。"""
+    root = Path(args.root).expanduser().resolve()
+    _setup_record_call(root, "install")
+    repo = repo_dir(root)
+    if not (repo / "requirements.txt").is_file():
+        die("仓库不完整，先 prepare")
+    _setup_hang(root, "install")
+    _setup_fail(root, "install")
+    py = venv_python(root)
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("fake venv python\n", encoding="utf-8")
+    log("依赖安装完成（fake install，未联网）")
+
+
 def cmd_plugin_add(args):
     """真的把 --src 复制进沙箱。同 sandbox.py:419-468，少了软链那一支（--link 照收，但一律复制）。"""
     root = Path(args.root).expanduser().resolve()
@@ -1271,6 +1386,30 @@ def main():
     x.add_argument("--force", action="store_true",
                    help="真脚本是「读不到 pid 命令行时也照杀」；假脚本不查也不杀，带上只是不报错")
     x.set_defaults(func=cmd_stop)
+
+    # 一键安装部署（二期）：四个子命令的开关同 sandbox.py:2998-3023
+    d = j(sub.add_parser("doctor", help="检查环境前置条件（假脚本只打印检查表并写调用记录）"))
+    d.add_argument("--root", default=None)
+    d.add_argument("--port", type=int, default=DEFAULT_PORT)
+    d.set_defaults(func=cmd_doctor)
+
+    p = j(sub.add_parser("prepare", help="挂载已有源码或克隆官方仓库（假脚本建成假仓库并写 config.json）"))
+    p.add_argument("--root", required=True)
+    p.add_argument("--repo", default=None, help="已有的 N.E.K.O 源码目录（假脚本只核对入口文件）")
+    p.set_defaults(func=cmd_prepare)
+
+    y = j(sub.add_parser("sync", help="拉取官方最新源码（假脚本不执行 git）"))
+    y.add_argument("--root", required=True)
+    y.add_argument("--hard", action="store_true", help="照收并写进调用记录，假脚本不执行")
+    y.set_defaults(func=cmd_sync)
+
+    ins = j(sub.add_parser("install", help="安装依赖到沙箱 venv（假脚本只建 .venv 占位文件）"))
+    ins.add_argument("--root", required=True)
+    ins.add_argument("--python", default=None, help="假脚本用不上，照收")
+    ins.add_argument("--no-uv", action="store_true", help="假脚本用不上，照收")
+    ins.add_argument("--insecure-pip", dest="insecure_pip", action="store_true", help="假脚本用不上，照收")
+    ins.add_argument("--py-version", default="3.11", help="假脚本用不上，照收")
+    ins.set_defaults(func=cmd_install)
 
     rn = j(sub.add_parser("run", help="按入口 id 选剧本，回放一次入口调用"))
     rn.add_argument("plugin", help="插件 id（= plugin.toml 的 [plugin].id）；不影响剧本")
