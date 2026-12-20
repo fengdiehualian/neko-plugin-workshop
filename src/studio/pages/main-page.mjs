@@ -1471,6 +1471,8 @@ const projBadge=document.getElementById('projBadge');
 const projChip=document.getElementById('projChip');
 let projState={linked:[],workspace:[],broken:''};
 let projChecks={};
+let projCheckGen={};
+function projKeyOf(item){return (item&&item.linkId)||item.ref}
 function projSay(text,bad){
   if(!projMsg)return;
   projMsg.textContent=text||'';
@@ -1498,7 +1500,7 @@ function projBringToChat(item){
   if(item.warnings&&item.warnings.length){
     lines.push('当前提醒:'+item.warnings.join(';'));
   }
-  const chk=projChecks[item.ref];
+  const chk=projChecks[projKeyOf(item)];
   if(chk){
     lines.push('最近体检(neko_plugin_cli check):'+(chk.passed?'通过':'未通过')+'('+chk.errors+' 个错误,'+chk.warnings+' 个警告)');
     (chk.issues||[]).slice(0,8).forEach(function(iss){
@@ -1577,13 +1579,22 @@ function renderProjects(){
     bChk.textContent='🩺 体检 check';
     bChk.disabled=!!item.missing;
     bChk.onclick=async function(){
+      const key=projKeyOf(item);
+      const gen=(projCheckGen[key]||0)+1;
+      projCheckGen[key]=gen;
       bChk.disabled=true;bChk.textContent='🩺 体检中…';projSay('');
       try{
         const r=await fetch('/api/projects/check',{method:'POST',body:JSON.stringify({ref:item.ref})});
         const j=await r.json();
+        const stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
+        if(!stillSame)return;
         if(!r.ok||!j||!j.ok){projSay('体检失败:'+((j&&j.error)||('HTTP '+r.status)),true)}
-        else{projChecks[item.ref]=j;projSay('体检完成:'+(j.passed?'✅ 通过':'⚠ 未通过')+'('+j.errors+' 错误,'+j.warnings+' 警告)',!j.passed)}
-      }catch(e){projSay('体检请求失败:'+(e&&e.message?e.message:e),true)}
+        else{projChecks[key]=j;projSay('体检完成:'+(j.passed?'✅ 通过':'⚠ 未通过')+'('+j.errors+' 错误,'+j.warnings+' 警告)',!j.passed)}
+      }catch(e){
+        const stillSame=projCheckGen[key]===gen&&(projState.linked||[]).some(function(x){return projKeyOf(x)===key});
+        if(!stillSame)return;
+        projSay('体检请求失败:'+(e&&e.message?e.message:e),true);
+      }
       renderProjects();
     };
     acts.appendChild(bChk);
@@ -1604,14 +1615,16 @@ function renderProjects(){
         const r=await fetch('/api/projects/unlink',{method:'POST',body:JSON.stringify({slug:item.slug})});
         const j=await r.json();
         if(!r.ok||!j||!j.ok){projSay('取消关联失败:'+((j&&j.error)||('HTTP '+r.status)),true);bDel.disabled=false;return}
-        delete projChecks[item.ref];
+        const key=projKeyOf(item);
+        delete projChecks[key];
+        projCheckGen[key]=(projCheckGen[key]||0)+1;
         projSay('已取消关联(原目录文件未改动):'+item.dir);
         await loadProjects(true);
       }catch(e){projSay('取消关联失败:'+(e&&e.message?e.message:e),true);bDel.disabled=false}
     };
     acts.appendChild(bDel);
     card.appendChild(acts);
-    const chk=projChecks[item.ref];
+    const chk=projChecks[projKeyOf(item)];
     if(chk){
       const box=document.createElement('div');
       box.className='pcard-chk';
@@ -4031,7 +4044,7 @@ function sbFixOffered(v){
  *  而且发送按钮灰着的这一小段里输入框是禁用的,随后会被清空。 */
 function sbFixBusy(){return typeof b!=='undefined'&&!!(b&&b.disabled)}
 /** 任务文本:每次重画预览框时现算(预览框自己不存正文)。第三个参数是页面内存里这次的参数原文;刷新页面之后没有,给 null。 */
-function sbFixBody(){const tgt=sbTargetOf(sbRun&&sbRun.pluginRef);return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null,tgt?tgt.dir:'')}
+function sbFixBody(){const dir=(sbRun&&typeof sbRun.pluginDir==='string')?sbRun.pluginDir:'';return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null,dir)}
 /** 预览框里的提醒,每句只说工坊做了什么、没做什么,每次重画时现算:固定的第一句;第二句按这段话里实际有没有说明原文、有没有日志路径说
  *  (说明整段没带时说「本来有…整段没有带」—— 正文里只有占位那一句,不能说成「里面有」;留着半截的和刷新页面之后没法核的各说各的原因);
  *  有说明原文时另加一句,后半句按实际换没换成说(页面手里有参数值可换:换掉了 / 整段没带 / 没认出参数值;刷新之后没法核、没带;

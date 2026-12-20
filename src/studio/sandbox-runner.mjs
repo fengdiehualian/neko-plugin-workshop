@@ -1611,6 +1611,8 @@ export function publicSandboxRun(state, run) {
     stageAborted: run.stageAborted,
     pluginRef: run.pluginRef,
     pluginId: run.pluginId,
+    // 仅外部关联插件的试运行带出本次运行的真实源码目录(来自 _src),供「让 AI 帮我修」定位源码;不进运行历史与公开复现包
+    pluginDir: typeof run.pluginRef === "string" && run.pluginRef.startsWith("ext:") ? run._src : undefined,
     entry: run.entry,
     timeoutSec: run.timeoutSec,
     // 「沙箱脚本没起来」的人话里要写解释器路径:它读自这里,不是事件

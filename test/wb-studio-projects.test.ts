@@ -192,4 +192,52 @@ describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
       try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
     }
   }, 45_000)
+
+  test("slug 复用端到端:关联 A → 存预设 → 解绑 → 关联同名 B,预设与 linkId 不串(且不删旧预设)", async () => {
+    const st = await startStudio()
+    const extRoot = mkdtempSync(join(tmpdir(), "neko-slug-reuse-"))
+    const dirA = join(extRoot, "a", "demo_same")
+    const dirB = join(extRoot, "b", "demo_same")
+    mkdirSync(dirA, { recursive: true })
+    mkdirSync(dirB, { recursive: true })
+    writeFileSync(join(dirA, "plugin.toml"), `[plugin]\nid = "demo_same"\nname = "项目A"\nversion = "0.1.0"\n\n[plugin_runtime]\nauto_start = true\n`, "utf8")
+    writeFileSync(join(dirB, "plugin.toml"), `[plugin]\nid = "demo_same"\nname = "项目B"\nversion = "0.2.0"\n\n[plugin_runtime]\nauto_start = true\n`, "utf8")
+
+    try {
+      const headers = { "content-type": "application/json", "x-wb-token": st.token }
+
+      // 1. 关联 A 并保存一套参数预设
+      const rA = await (await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: dirA }) })).json() as any
+      expect(rA.ok).toBe(true)
+      expect(rA.item.slug).toBe("demo_same")
+      expect(rA.item.linkId).toMatch(/^lnk_/)
+
+      const saveA = await fetch(st.base + "/api/sandbox/presets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "save", pluginRef: "ext:demo_same", pluginId: "demo_same", entry: "ping", name: "A 的参数", argsText: '{"from":"A"}' }),
+      })
+      expect(saveA.status).toBe(200)
+      const listA = await (await fetch(st.base + "/api/sandbox/presets?pluginRef=ext:demo_same&entry=ping", { headers })).json() as any
+      expect(listA.items.length).toBe(1)
+      expect(listA.items[0].name).toBe("A 的参数")
+
+      // 2. 解绑 A 并关联同名目录 B
+      expect((await fetch(st.base + "/api/projects/unlink", { method: "POST", headers, body: JSON.stringify({ slug: "demo_same" }) })).status).toBe(200)
+      const rB = await (await fetch(st.base + "/api/projects/link", { method: "POST", headers, body: JSON.stringify({ dir: dirB }) })).json() as any
+      expect(rB.ok).toBe(true)
+      expect(rB.item.slug).toBe("demo_same")
+      expect(rB.item.linkId).not.toBe(rA.item.linkId)
+
+      // 3. B 查预设为空(不串出 A 的参数),但磁盘上 A 的旧预设并未被删除
+      const listB = await (await fetch(st.base + "/api/sandbox/presets?pluginRef=ext:demo_same&entry=ping", { headers })).json() as any
+      expect(listB.ok).toBe(true)
+      expect(listB.items).toEqual([])
+      const rawPresets = readFileSync(join(st.dir, "runtime", "sandbox-presets.json"), "utf8")
+      expect(rawPresets).toContain(`"ext:${rA.item.linkId}"`)
+    } finally {
+      await st.stop()
+      try { rmSync(extRoot, { recursive: true, force: true }) } catch {}
+    }
+  }, 45_000)
 })

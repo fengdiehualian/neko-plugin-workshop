@@ -2353,12 +2353,13 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
       expect(start(shop, createSandboxState(), { pluginRef: "ext:../evil" }, { projectsFile }).status).toBe(400)
       expect(start(shop, createSandboxState(), { pluginRef: "ext:not_registered" }, { projectsFile }).status).toBe(400)
 
-      // 正常解析并通过 plugin-add --src <extDir> 与 run <id> 执行
+      // 正常解析并通过 plugin-add --src <extDir> 与 run <id> 执行,且运行快照保留当次运行的 pluginDir(供修复流程用)
       const state = createSandboxState()
       const r = start(shop, state, { pluginRef: `ext:${linked.item.slug}`, stages: FULL_STAGES }, { projectsFile })
       try {
         expect(r.ok).toBe(true)
         expect(r.run.pluginId).toBe("ext_real_id")
+        expect(r.run.pluginDir).toBe(extDir)
         await waitEnd(state)
         expect(argvOf(state, "plugin-add")).toContain(extDir)
         expect(argvOf(state, "run").slice(0, 3)).toEqual(["run", "ext_real_id", "case.ok"])

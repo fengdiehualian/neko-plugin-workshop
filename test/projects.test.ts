@@ -4,12 +4,14 @@ import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
 import {
   PROJECTS_FILE_MAX_BYTES,
+  PROJECT_LINK_ID_RE,
   PROJECT_SLUG_RE,
   addLinkedProject,
   inspectLinkedProjects,
   loadLinkedProjects,
   removeLinkedProject,
   resolveLinkedProject,
+  resolvePresetPluginRef,
 } from "../src/studio/projects.mjs"
 
 const tmps: string[] = []
@@ -57,6 +59,8 @@ describe("src/studio/projects.mjs", () => {
     expect(r1.alreadyLinked).toBe(false)
     expect(r1.item.slug).toBe("my_plugin")
     expect(PROJECT_SLUG_RE.test(r1.item.slug)).toBe(true)
+    expect(PROJECT_LINK_ID_RE.test(r1.item.linkId)).toBe(true)
+    expect(resolvePresetPluginRef(file, "ext:my_plugin")).toEqual({ ok: true, pluginRef: `ext:${r1.item.linkId}` })
     expect(r1.meta.id).toBe("my_plugin")
     expect(r1.meta.version).toBe("0.2.0")
     expect(r1.warnings.filter((w) => !w.includes("非 ASCII"))).toEqual([])
@@ -193,5 +197,27 @@ describe("src/studio/projects.mjs", () => {
     })
     expect(r.ok).toBe(false)
     expect(existsSync(`${file}.tmp`)).toBe(false)
+  })
+
+  test("解绑后关联同名目录 B:slug 可复用但 linkId 绝不复用,预设映射键随之隔离", () => {
+    const root = makeTmp()
+    const file = join(root, "runtime", "projects.json")
+    const dirA = makePlugin(join(root, "a"), "same_name", `[plugin]\nid = "demo"\nname = "A"\nversion = "0.1.0"\n`)
+    const dirB = makePlugin(join(root, "b"), "same_name", `[plugin]\nid = "demo"\nname = "B"\nversion = "0.2.0"\n`)
+
+    const a = addLinkedProject(file, dirA)
+    expect(a.ok).toBe(true)
+    expect(a.item.slug).toBe("same_name")
+    expect(PROJECT_LINK_ID_RE.test(a.item.linkId)).toBe(true)
+
+    expect(removeLinkedProject(file, "same_name").ok).toBe(true)
+
+    const b = addLinkedProject(file, dirB)
+    expect(b.ok).toBe(true)
+    expect(b.item.slug).toBe("same_name")
+    expect(PROJECT_LINK_ID_RE.test(b.item.linkId)).toBe(true)
+    expect(b.item.linkId).not.toBe(a.item.linkId)
+
+    expect(resolvePresetPluginRef(file, "ext:same_name")).toEqual({ ok: true, pluginRef: `ext:${b.item.linkId}` })
   })
 })

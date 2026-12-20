@@ -34,7 +34,7 @@ import {
 // 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
 import {
   addLinkedProject, collectProjectWarnings, inspectLinkedProjects, pickDirectoryNative, removeLinkedProject,
-  resolveLinkedProject, runPluginCheck,
+  resolveLinkedProject, resolvePresetPluginRef, runPluginCheck,
 } from "./src/studio/projects.mjs"
 // 运行历史最多留多少条:接口和页面用的是共享模块里的同一个数(页面拿到的是 max,不自己写死)
 import { SANDBOX_HISTORY_MAX } from "./src/studio/sandbox-events.mjs"
@@ -2885,7 +2885,13 @@ const srv = createServer(async (req, res) => {
       if (String(req.headers["x-wb-token"] || "") !== API_TOKEN) {
         return sbJson(403, { ok: false, error: "token 校验失败(请从本工作台页面操作)" })
       }
-      const r = listSandboxPresets(SANDBOX_PRESETS_FILE, url.searchParams.get("pluginRef"), url.searchParams.get("entry"))
+      const mapped = resolvePresetPluginRef(PROJECTS_FILE, url.searchParams.get("pluginRef"))
+      if (!mapped.ok) {
+        // 已解绑的 ext:<slug> 查询预设时返回空列表(不暴露旧项目残留预设)
+        if (mapped.status === 404) return sbJson(200, { ok: true, items: [], broken: "", skipped: 0 })
+        return sbJson(mapped.status, { ok: false, error: mapped.error })
+      }
+      const r = listSandboxPresets(SANDBOX_PRESETS_FILE, mapped.pluginRef, url.searchParams.get("entry"))
       return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, items: r.items, broken: r.broken, skipped: r.skipped } : { ok: false, error: r.error })
     }
     if (req.method === "POST" && url.pathname === "/api/sandbox/presets") {
@@ -2897,7 +2903,9 @@ const srv = createServer(async (req, res) => {
       try { b = JSON.parse(body) } catch {}
       b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
       if (b.action === "save") {
-        const r = saveSandboxPreset(SANDBOX_PRESETS_FILE, { pluginRef: b.pluginRef, pluginId: b.pluginId, entry: b.entry, name: b.name, argsText: b.argsText, id: b.id })
+        const mapped = resolvePresetPluginRef(PROJECTS_FILE, b.pluginRef)
+        if (!mapped.ok) return sbJson(mapped.status === 404 ? 400 : mapped.status, { ok: false, error: mapped.error })
+        const r = saveSandboxPreset(SANDBOX_PRESETS_FILE, { pluginRef: mapped.pluginRef, pluginId: b.pluginId, entry: b.entry, name: b.name, argsText: b.argsText, id: b.id })
         return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, item: r.item } : { ok: false, error: r.error })
       }
       if (b.action === "delete") {
