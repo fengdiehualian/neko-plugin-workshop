@@ -321,7 +321,8 @@ def main():
     def remote_tag_sha(remote):
         # ls-remote 输出是 "<sha>\trefs/tags/<tag>"[annotated 还会多一行 ^{}]:
         # 要取 peeled 行(^{})的提交号来和 local_sha 比;只有轻量 tag 才没有第二行。
-        r = git_tls_run(["ls-remote", remote, "refs/tags/" + tag], cwd=REPO_DIR, timeout=180)
+        # 码云只按精确 pattern 返回行:必须同时问 refs/tags/<tag> 与 ^{},否则只拿到 tag 对象那一行。
+        r = git_tls_run(["ls-remote", remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"], cwd=REPO_DIR, timeout=180)
         want = "refs/tags/" + tag
         raw = ""
         peeled = ""
