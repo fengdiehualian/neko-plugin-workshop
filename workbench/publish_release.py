@@ -305,6 +305,11 @@ def main():
         # issue #27:tag 没打成时以前只打印一行「→ 」就接着往下走。push 必然失败,而两端照样去建 release ——
         # GitHub 遇到不存在的 tag_name 会拿默认分支的 HEAD 替它建一个,发出去的包和 tag 指的提交就对不上了。
         refuse(2, "!! 在本地打不出 tag %s:%s" % (tag, last_line(made.stderr) or last_line(made.stdout) or "git 没有输出"))
+    # 注解 tag 的 `git rev-parse <tag>` 给的是 tag 对象,不是提交;剥一层到提交再和 BUILD_INFO.commit、
+    # 远端 ls-remote 的 peeled 行比较。轻量 tag 剥不动就保留原值。
+    peeled = git_nocred(["rev-parse", local_sha + "^{commit}"], cwd=REPO_DIR).stdout.strip()
+    if peeled:
+        local_sha = peeled
     print(f"  本仓库 {tag} → {local_sha[:7]}")
     # 程序更新包必须出自 tag 指向的那个提交(防止旧载荷/别处构建的包混进来):在 tag 解析(必要时创建)之后、
     # 任何远端 ls-remote / push / 上传 / 签名之前核。
@@ -315,14 +320,18 @@ def main():
 
     def remote_tag_sha(remote):
         # ls-remote 输出是 "<sha>\trefs/tags/<tag>"[annotated 还会多一行 ^{}]:
-        # 取 parts[1] 会把 ref 名当 SHA 比,于是「一致」永远判成「不一致」(我自己踩过,直接挡死发布)
+        # 要取 peeled 行(^{})的提交号来和 local_sha 比;只有轻量 tag 才没有第二行。
         r = git_tls_run(["ls-remote", remote, "refs/tags/" + tag], cwd=REPO_DIR, timeout=180)
         want = "refs/tags/" + tag
+        raw = ""
+        peeled = ""
         for line in (r.stdout or "").splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[1] == want:
-                return parts[0]
-        return ""
+            if len(parts) >= 2 and parts[1] == want + "^{}":
+                peeled = parts[0]
+            elif len(parts) >= 2 and parts[1] == want and not raw:
+                raw = parts[0]
+        return peeled or raw
 
     def release_references_tag(url, headers=None):
         """这个 tag 有没有被 release 引用。
