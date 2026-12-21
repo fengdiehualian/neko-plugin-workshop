@@ -786,11 +786,12 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
     const apply =
       kind === "zip"
         ? [
-            // 绿色包:解压覆盖安装目录(tar 是 Windows 10 自带)。全部用绝对路径,
-            // 避免 PATH 里混进 Git/MSYS 的同名 find/tar 导致脚本行为异常。
+            // 绿色包:解压覆盖安装目录(tar 是 Windows 10 自带)。先 cd 到安装目录,再给 tar 相对路径与 "."
+            // 作 -C:英文版 Windows 的 ACP 不是 UTF-8,命令行里的中文路径经 tar 的 ANSI argv 会被写坏;
+            // 相对路径参数是纯 ASCII,cwd 由 cmd 的 cd /d 按 Unicode 设置。
             `cd /d "${__dirname}"`,
             `"${sys}\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "${stopScript}" -Root "${__dirname}" >nul 2>&1`,
-            `"${sys}\\tar.exe" -xf "${filePath}" -C "${__dirname}"`,
+            `"${sys}\\tar.exe" -xf "runtime\\update\\payload.zip" -C "."`,
             // 解压失败(磁盘满/包半截/被占用):不删包、不删目录、不重启——
             // pending.json 留在原地,下次工坊启动由 resumePendingUpdate 凭它续装,不会循环弹提示
             "if errorlevel 1 (",

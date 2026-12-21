@@ -97,7 +97,7 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
     expect(apply).toContain('writeFileSync(stopScript, stopChildrenScript(), "ascii")')
     expect(apply).toContain("-File \"${stopScript}\" -Root \"${__dirname}\"")
     const iStop = apply.indexOf("-File \"${stopScript}\"")
-    const iTar = apply.indexOf('tar.exe" -xf "${filePath}" -C "${__dirname}"')
+    const iTar = apply.indexOf('tar.exe" -xf "runtime\\\\update\\\\payload.zip" -C "."')
     expect(iStop).toBeGreaterThan(0)
     expect(iTar).toBeGreaterThan(iStop)
     expect(apply).toContain('payload kept for resume on next start')
@@ -257,7 +257,8 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
       // 非 ASCII 目录经 PowerShell Start-Process 启动隐藏控制台的 helper,解压与清理可能要几秒
       const deadline = Date.now() + 90000
       while (Date.now() < deadline && (existsSync(upd) || !existsSync(join(dir, "marker.txt")))) await new Promise((res) => setTimeout(res, 300))
-      expect(existsSync(join(dir, "marker.txt")), "payload 应解压到中文安装目录:" + r.out + r.err).toBe(true)
+      const failedLog = existsSync(join(upd, "apply-failed.log")) ? readFileSync(join(upd, "apply-failed.log"), "utf8") : ""
+      expect(existsSync(join(dir, "marker.txt")), "payload 应解压到中文安装目录:" + r.out + r.err + " apply-failed=" + failedLog).toBe(true)
       expect(readFileSync(join(dir, "子目录", "文件.txt"), "utf8")).toBe("nihao\n")
       expect(existsSync(upd), "成功后应清掉 runtime/update(含 pending.json 与 helper)").toBe(false)
       // helper 最后一步 start "" start.cmd 会新起一个 cmd,等它把占位脚本跑完再删目录,免得撞上目录占用
