@@ -97,7 +97,7 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
     expect(apply).toContain('writeFileSync(stopScript, stopChildrenScript(), "ascii")')
     expect(apply).toContain("-File \"${stopScript}\" -Root \"${__dirname}\"")
     const iStop = apply.indexOf("-File \"${stopScript}\"")
-    const iTar = apply.indexOf('tar.exe" -xf "runtime\\\\update\\\\payload.zip" -C "."')
+    const iTar = apply.indexOf("Expand-Archive -LiteralPath 'runtime\\\\update\\\\payload.zip' -DestinationPath '.' -Force")
     expect(iStop).toBeGreaterThan(0)
     expect(iTar).toBeGreaterThan(iStop)
     expect(apply).toContain('payload kept for resume on next start')
