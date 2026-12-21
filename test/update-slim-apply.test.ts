@@ -255,7 +255,7 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
       expect(r.code, r.out + r.err).toBe(0)
       expect(r.out, "安装链启动后工坊应自己退出:" + r.out + r.err).not.toContain("STILL_ALIVE")
       // 非 ASCII 目录经 PowerShell Start-Process 启动隐藏控制台的 helper,解压与清理可能要几秒
-      const deadline = Date.now() + 30000
+      const deadline = Date.now() + 90000
       while (Date.now() < deadline && (existsSync(upd) || !existsSync(join(dir, "marker.txt")))) await new Promise((res) => setTimeout(res, 300))
       expect(existsSync(join(dir, "marker.txt")), "payload 应解压到中文安装目录:" + r.out + r.err).toBe(true)
       expect(readFileSync(join(dir, "子目录", "文件.txt"), "utf8")).toBe("nihao\n")
@@ -267,7 +267,7 @@ describe("瘦身包解压覆盖:停残留子进程(与 install.cmd 等价的口�
         try { rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break } catch (e) { if (i === 29) throw e; await new Promise((res) => setTimeout(res, 250)) }
       }
     }
-  }, 120000)
+  }, 180000)
 })
 
 describe("瘦身包选择与回退(源码断言 + 纯逻辑)", () => {

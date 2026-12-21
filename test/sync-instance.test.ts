@@ -32,7 +32,7 @@ function resolvePython(): { path: string; why: string } {
 }
 const PY = resolvePython()
 const pyTest = !PY.path && process.env.WB_TEST_ALLOW_SKIP === "1" ? test.skip : test
-const PY_ARGS = ["-I", "-B"]
+const PY_ARGS = ["-I", "-B", "-X", "utf8"]
 const PY_TMP = PY.path ? mkdtempSync(join(tmpdir(), "neko_syncinst_")) : ""
 const PY_ENV = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1",
   ...(PY_TMP ? { TMPDIR: PY_TMP, TEMP: PY_TMP, TMP: PY_TMP } : {}) }
