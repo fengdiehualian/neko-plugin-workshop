@@ -140,7 +140,7 @@ const SHOTS = [
   ["p1-18b-extra-files.png", "有核对不到的文件的提示"],
   ["p1-19-no-venv.png", "这台机器现在准备不了沙箱"],
   ["p1-20-host-down.png", "宿主没起来(并入的说明带着「来自第 6 步」)"],
-  ["p1-21-external-mode.png", "外部模式:「工作区里的插件」一组不可选,给手动放入的整行命令"],
+  ["p1-21-external-mode.png", "外部模式:「工作区里的插件」「已关联的外部插件」两组不可选,给手动放入的整行命令"],
   ["p2-01-history.png", "二期·运行历史:同插件同入口的三条记录(跑通、已停止、没跑通),最新的一条点开着"],
   ["p2-02-compare.png", "二期·两次对比:勾了两条之后并排一张表,不一样的格子标着「变了」"],
   ["p2-03-repro-preview.png", "二期·复现包预览:没勾「带上参数值」,参数是占位,路径里的用户名换成了 <用户>"],
@@ -1588,8 +1588,8 @@ async function shot(ctx, page, file, opts = {}) {
 
 // ---------------------------------------------------------------- 状态断言(每张图截之前核)
 
-const GROUPS_CLONED = ["工作区里的插件(运行前会自动复制进沙箱)", "沙箱里已有的插件"]
-const GROUPS_EXTERNAL = ["工作区里的插件(外部模式:不可选)", "沙箱里已有的插件"]
+const GROUPS_CLONED = ["工作区里的插件(运行前会自动复制进沙箱)", "已关联的外部插件(运行前会自动复制进沙箱)", "沙箱里已有的插件"]
+const GROUPS_EXTERNAL = ["工作区里的插件(外部模式:不可选)", "已关联的外部插件(外部模式:不可选)", "沙箱里已有的插件"]
 const RUNNING = [
   ["#sbCard", "has", "正在试运行"], ["#sbCard", "has", "进程号(PID)"], ["#sbCard", "has", "已进行"], ["#sbCard", "no", "已进行 0 分 0 秒"], ["#sbCard", "btnOn", "按 PID 停止"],
   ["#sbProgress", "shown"], ["#sbProgress", "has", "第 5/7 步:试运行保护扫描"],
@@ -2243,7 +2243,8 @@ async function sceneExternal(ctx, s) {
         expand: "#sbPlugin",
         rules: [
           ["#sbPlugin", "groups", GROUPS_EXTERNAL], ["#sbPlugin", "optOff", "外部模式:工坊不会自动把工作区里的插件复制进去"],
-          ["#sbModeNote", "shown"], ["#sbModeNote", "has", "工坊不会自动把工作区里的插件复制进去"], ["#sbModeNote", "has", "plugin-add --root"],
+          ["#sbPlugin", "optOff", "外部模式:工坊不会自动把已关联的外部插件复制进去"],
+          ["#sbModeNote", "shown"], ["#sbModeNote", "has", "工坊不会自动把工作区里的插件和已关联的外部插件复制进去"], ["#sbModeNote", "has", "plugin-add --root"],
           ["#sbModeNote", "btnOn", "📋 复制"], ["#sbGate", "hidden"], ["#sbCard", "hidden"], ["#sbRun", "enabled"],
         ],
       })
