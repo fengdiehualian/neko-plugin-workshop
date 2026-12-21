@@ -22,6 +22,31 @@ export function stopChildrenScript() {
     "exit 0\r\n"
 }
 
+// 瘦身包(zip)解压:用 .NET ZipFile 按 Unicode 逐项解出并覆盖已有文件,不依赖系统 ACP/tar 对中文名参数的转换
+// (英文版 Windows 的 ACP=1252 会把 tar 参数里的中文包内文件名写坏)。纯 ASCII 的独立 .ps1,带 zip-slip 前缀校验。
+export function extractUpdateScript() {
+  return [
+    "param([Parameter(Mandatory=$true)][string]$Zip, [Parameter(Mandatory=$true)][string]$Dest)",
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+    "$root = [IO.Path]::GetFullPath($Dest)",
+    "$rootPrefix = $root.TrimEnd('\\') + '\\'",
+    "$arc = [IO.Compression.ZipFile]::OpenRead($Zip)",
+    "try {",
+    "  foreach ($e in $arc.Entries) {",
+    "    $rel = $e.FullName.Replace('/', '\\')",
+    "    if ($rel.EndsWith('\\')) { continue }",
+    "    $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $rel))",
+    "    if (-not $target.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw ('unsafe zip entry: ' + $e.FullName) }",
+    "    $dir = [IO.Path]::GetDirectoryName($target)",
+    "    if ($dir -and -not [IO.Directory]::Exists($dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }",
+    "    [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)",
+    "  }",
+    "} finally { $arc.Dispose() }",
+    "exit 0",
+  ].join("\r\n") + "\r\n"
+}
+
 export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, canExit }) {
   const __dirname = rootDir
   const APP_VERSION = appVersion
@@ -778,23 +803,24 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
     const helper = join(UPDATE_DIR, "apply-update.cmd")
     const sys = "%SystemRoot%\\System32"
     // 瘦身包(zip)解压前停掉本文件夹里残留的子进程(与 install.cmd :stop_workshop 同一个思路,只管可执行文件在
-    // 安装目录里的那些:_zcode\\node.exe、_py\\python.exe 等),否则占着文件时 tar 覆盖会失败。
-    // 写成独立的 .ps1(纯 ASCII,无引号/百分号转义问题),找不到 PowerShell 也无妨,后续 tar 照常按 errorlevel 处理。
+    // 安装目录里的那些:_zcode\\node.exe、_py\\python.exe 等),否则占着文件时覆盖会失败。
+    // 两个独立的 .ps1(纯 ASCII,无引号/百分号转义问题),找不到 PowerShell 也无妨,后续解压照常按 errorlevel 处理。
     const stopScript = join(UPDATE_DIR, "stop-children.ps1")
+    const extractScript = join(UPDATE_DIR, "extract-update.ps1")
     // exe 分支装完要核对的版本号:只留版本号字符,免得拼进批处理/命令行时带进特殊字符
     const targetVersion = String(updateState.latest || "").replace(/[^0-9A-Za-z._-]/g, "")
     const apply =
       kind === "zip"
         ? [
-            // 绿色包:解压覆盖安装目录。先 cd 到安装目录,由 PowerShell 的 Expand-Archive(.NET ZipFile)按
-            // Unicode 解压并用相对路径传参:英文版 Windows 的 ACP 不是 UTF-8,tar.exe 会把命令行/包内的中文名写坏。
+            // 绿色包:解压覆盖安装目录。先 cd 到安装目录,交给独立的 extract-update.ps1(.NET ZipFile)按 Unicode
+            // 逐项解压:不依赖系统 ACP,英文版 Windows 上中文安装路径与包内中文文件名都能正确落盘。
             `cd /d "${__dirname}"`,
             `"${sys}\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "${stopScript}" -Root "${__dirname}" >nul 2>&1`,
-            `"${sys}\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { Expand-Archive -LiteralPath 'runtime\\update\\payload.zip' -DestinationPath '.' -Force -ErrorAction Stop; exit 0 } catch { exit 1 }"`,
+            `"${sys}\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "${extractScript}" -Zip "${filePath}" -Dest "${__dirname}" > "${join(UPDATE_DIR, "apply-failed.log")}" 2>&1`,
             // 解压失败(磁盘满/包半截/被占用):不删包、不删目录、不重启——
             // pending.json 留在原地,下次工坊启动由 resumePendingUpdate 凭它续装,不会循环弹提示
             "if errorlevel 1 (",
-            `  echo tar extract failed, payload kept for resume on next start > "${join(UPDATE_DIR, "apply-failed.log")}"`,
+            `  echo payload kept for resume on next start >> "${join(UPDATE_DIR, "apply-failed.log")}"`,
             "  exit /b 1",
             ")",
             `"${sys}\\cmd.exe" /c start "" "${join(__dirname, "start.cmd")}"`,
@@ -819,6 +845,7 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
           ]
     if (kind === "zip") {
       writeFileSync(stopScript, stopChildrenScript(), "ascii")
+      writeFileSync(extractScript, extractUpdateScript(), "ascii")
     }
     const lines = [
       "@echo off",
