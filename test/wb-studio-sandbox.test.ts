@@ -6811,7 +6811,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(evs.find((x) => x.ev && x.ev.step === "prepare")!.ev!.fake.argv).toEqual(["prepare", "--root", s.root, "--json"])
         const allText = JSON.stringify(evs)
         for (const bad of ["--hard", "--force", "--insecure-pip", "--no-uv", "--python", "--py-version"]) expect(allText).not.toContain(bad)
-        // 假 forge 自己记下的完整 argv / cwd / 环境(每个命令一行):cwd 是工坊根,环境只带白名单和关进度条的项
+        // 假 forge 自己记下的完整 argv / cwd / 环境(每个命令一行):cwd 是工坊根,环境只带白名单、关进度条的项与非密钥的代理/证书/镜像
         const callsFile = join(s.root, "fake-setup-calls.jsonl")
         expect(existsSync(callsFile)).toBe(true)
         const setupCalls = readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
@@ -6825,7 +6825,9 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
             PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
             PIP_PROGRESS_BAR: "off", PIP_DISABLE_PIP_VERSION_CHECK: "1", UV_NO_PROGRESS: "1", GIT_TERMINAL_PROMPT: "0",
             PYTHONPATH: null, NEKO_CORPUS_DIR: null, GITHUB_TOKEN: null, GH_TOKEN: null, OPENAI_API_KEY: null,
-            HTTP_PROXY: null, HTTPS_PROXY: null, WB_GIT_STRICT_TLS: null, WB_GIT_SSL_BACKEND: null,
+            // 代理/CA/镜像按父环境透传(测试机上没设就是 null);密钥与 PYTHONPATH 仍不传
+            HTTP_PROXY: process.env.HTTP_PROXY ?? null, HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+            WB_GIT_STRICT_TLS: null, WB_GIT_SSL_BACKEND: null,
           })
         }
         // status 变成已就绪
@@ -6842,13 +6844,16 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         // GET setup 结束态;不进运行历史
         expect((await getSetup(s)).json).toMatchObject({ busy: false, op: null, setupRunning: false })
         expect(((await (await s.get("/api/sandbox/history")).json()) as Rec).items).toEqual([])
-        // pull_forge 桩收到的环境:补了 NEKO_CORPUS_DIR,不带密钥/代理/证书
+        // pull_forge 桩收到的环境:补了 NEKO_CORPUS_DIR,代理/证书按父环境透传,不带密钥与 PYTHONPATH
         const calls = pullCallsOf(s)
         const pull = calls.filter((c) => !c.check)
         expect(pull.length).toBe(1)
         expect(pull[0].scriptPath).toBe(join(s.dir, "workbench", "pull_forge.cjs"))
         expect(pull[0].cwd).toBe(s.dir)
-        expect(pull[0].env).toMatchObject({ NEKO_CORPUS_DIR: s.corpus, PYTHONPATH: null, GITHUB_TOKEN: null, GH_TOKEN: null, HTTP_PROXY: null, PIP_CERT: null })
+        expect(pull[0].env).toMatchObject({
+          NEKO_CORPUS_DIR: s.corpus, PYTHONPATH: null, GITHUB_TOKEN: null, GH_TOKEN: null,
+          HTTP_PROXY: process.env.HTTP_PROXY ?? null, PIP_CERT: process.env.PIP_CERT ?? null,
+        })
         // 事件行 / pull 输出不进实例输出与 studio.log
         expect(s.out()).not.toContain("stub pull forge ok")
         expect(s.out()).not.toContain('"schema"')
@@ -7481,6 +7486,100 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(text(w.els.sbSetup)).toContain("这次安装部署的记录已经没了")
       expect(w.els.sbPlugin.disabled, "不再锁表单").toBe(false)
       expect(w.timers.size, "作废之后不排轮询").toBe(0)
+    }, 60000)
+
+    test("38b 进行中的轮询就地更新:停止按钮节点不换、已展开的 <details> 不被收起、焦点不被弹走;整块重建/跑完才重建卡片,并按记号还原展开状态与焦点", async () => {
+      const planOf = (state: string) => [
+        { name: "pull-forge", label: "取 forge", state: "skipped", skipReason: "forge 已经就位", startedAt: null, endedAt: null, exitCode: null },
+        { name: "doctor", label: "环境检查", state, skipReason: "", startedAt: 111, endedAt: state === "ok" ? 2 : null, exitCode: state === "ok" ? 0 : null },
+        { name: "prepare", label: "取源码", state: state === "ok" ? "ok" : "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null },
+        { name: "sync", label: "同步源码", state: "skipped", skipReason: "这次刚取好源码,不用再同步", startedAt: null, endedAt: null, exitCode: null },
+        { name: "install", label: "装依赖", state: state === "ok" ? "ok" : "pending", skipReason: "", startedAt: null, endedAt: null, exitCode: null },
+      ]
+      const runningOp = { id: "sb_live2", kind: "setup", stage: "doctor", pid: 4242, startedAt: Date.now() - 5000, alive: true, mode: "cloned", warnings: [], plan: planOf("running") }
+      const runAt = (alive: boolean) => ({
+        ...runningOp, alive, endedAt: alive ? null : 2, exitCode: alive ? null : 0, spawnError: "", stopped: false, timedOut: false, stopFailed: "", yesUsed: false,
+        stageAborted: "", stages: [{ name: "doctor", startedAt: 111, endedAt: alive ? null : 2, exitCode: alive ? null : 0 }],
+        overflow: false, droppedLines: 0, total: 4,
+        plan: planOf(alive ? "running" : "ok").map((s) => ({ ...s, detail: null })),
+      })
+      const stCfg = { ...baseSt, forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: true, repoBroken: "", repoReady: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", venvExists: false, ...CAP }
+      const evText = (i: number) => JSON.stringify({ schema: "neko-sandbox/run-event@1", step: "doctor", status: "ok", i })
+      let runN = 0, setupGets = 0
+      const w = pageWorld(html, base, { fail: (url, method) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: stCfg }
+        if (url === SETUP && method === "GET") {
+          setupGets++
+          return setupGets === 1
+            ? { status: 200, body: { ok: true, busy: true, op: runningOp, trialRunning: false, serviceBusy: false, setupRunning: true } }
+            : { status: 200, body: { ok: true, busy: false, op: null, trialRunning: false, serviceBusy: false, setupRunning: false } }
+        }
+        if (url.startsWith("/api/sandbox/run?id=" + runningOp.id + "&")) {
+          const n = runN++
+          if (n === 0) return { status: 200, body: { ok: true, run: runAt(true), lines: [{ n: 0, stage: "doctor", text: evText(0) }, { n: 1, stage: "pull-forge", text: "pull text 0" }], stderrTail: "first\n" } }
+          if (n === 1) return { status: 200, body: { ok: true, run: runAt(true), lines: [{ n: 2, stage: "doctor", text: evText(2) }, { n: 3, stage: "pull-forge", text: "pull text 1" }], stderrTail: "first\nsecond\n" } }
+          return { status: 200, body: { ok: true, run: runAt(false), lines: [], stderrTail: "first\nsecond\n" } }
+        }
+        return null
+      } })
+      const topDetails = () => w.els.sbSetup.all().filter((e) => e.tagName === "details" && e.childNodes[0] && e.childNodes[0].tagName === "summary" && /^这次安装部署/.test(e.childNodes[0].textContent))
+      const linesIn = (det: FakeEl) => det.childNodes.filter((c) => c.tagName === "details")
+      const underSetup = (el: FakeEl) => { for (let n: FakeEl | null = el; n; n = n.parentNode) if (n === w.els.sbSetup) return true; return false }
+      await w.inst.sbOpen(); await waitIdle(w)
+      expect((w.inst.setup as Rec).id).toBe("sb_live2")
+      const stop0 = setupButton(w, /按 PID 停止/)!
+      expect(stop0, "接上进行中的部署:有停止按钮").toBeTruthy()
+      // 第一轮轮询:活着、带了 2 行原始行和 stderr → 在原来的卡片里就地把两个折叠块建出来
+      await tick(w, 1); await waitIdle(w)
+      expect(setupButton(w, /按 PID 停止/), "轮询后停止按钮还是同一个节点").toBe(stop0)
+      const [raw0, err0] = topDetails()
+      expect(raw0 && err0, "原始行与 stderr 两个折叠块出来了").toBeTruthy()
+      expect(linesIn(raw0).length).toBe(2)
+      expect(text(w.els.sbSetup)).toContain("共 2 行")
+      expect(text(w.els.sbSetup)).toContain("first")
+      // 模拟用户:展开两个折叠块、展开第一条原始行、把键盘焦点放在「⏹ 按 PID 停止」上
+      raw0.open = true; err0.open = true; linesIn(raw0)[0].open = true
+      w.doc.activeElement = stop0
+      // 第二轮轮询(仍然活着,多了 2 行、stderr 变长):就地更新,节点一个不换、展开状态与焦点原样
+      await tick(w, 1); await waitIdle(w)
+      const stop1 = setupButton(w, /按 PID 停止/)!
+      expect(stop1, "第二次轮询后停止按钮还是同一个节点(没被重建)").toBe(stop0)
+      expect(underSetup(stop1), "停止按钮仍挂在 #sbSetup 里").toBe(true)
+      const [raw1, err1] = topDetails()
+      expect(raw1, "原始行折叠块还是同一个节点").toBe(raw0)
+      expect(err1, "stderr 折叠块还是同一个节点").toBe(err0)
+      expect(raw1.open, "已展开的原始行折叠块没被收起来").toBe(true)
+      expect(err1.open, "已展开的 stderr 折叠块没被收起来").toBe(true)
+      expect(linesIn(raw1)[0].open, "已展开的单条原始行没被收起来").toBe(true)
+      expect(w.doc.activeElement, "键盘焦点还留在停止按钮上(没被弹到 BODY)").toBe(stop0)
+      expect(stop0.focused, "就地更新不需要重新叫 focus()").toBe(0)
+      expect(linesIn(raw1).length, "新行只追加到末尾(共 4 条,没有重画/重复)").toBe(4)
+      expect(text(raw1)).toContain("pull text 1")
+      expect(text(err1)).toContain("second")
+      expect(text(w.els.sbSetup)).toContain("共 4 行")
+      // 整块重建(比如别处调了 sbRenderSetup):旧卡片节点确实换了,但已展开的 <details> 与焦点按记号还原
+      w.inst.sbRenderSetup()
+      const stop2 = setupButton(w, /按 PID 停止/)!
+      expect(stop2, "整块重建后停止按钮是新节点").not.toBe(stop0)
+      expect(stop2.focused, "焦点按 data-sbfocus 记号还原到新的停止按钮").toBe(1)
+      const [raw2, err2] = topDetails()
+      expect(raw2).not.toBe(raw0)
+      expect(raw2.open, "重建后已展开的原始行折叠块仍展开").toBe(true)
+      expect(err2.open, "重建后已展开的 stderr 折叠块仍展开").toBe(true)
+      expect(linesIn(raw2)[0].open, "重建后已展开的单条原始行仍展开").toBe(true)
+      expect(linesIn(raw2).length).toBe(4)
+      // 第三轮轮询:跑完了 → 结论从进行中变成完成,卡片重建；展开着的折叠块仍保持展开
+      w.doc.activeElement = stop2
+      await tick(w, 1); await drain(w)
+      expect(w.inst.setup, "跑完记录还在(sbOpen 重取状态后不丢)").not.toBeNull()
+      expect(text(w.els.sbSetup)).toContain("✅ 部署完成")
+      expect(setupButton(w, /按 PID 停止/), "完成态没有停止按钮").toBeUndefined()
+      const [raw3, err3] = topDetails()
+      expect(raw3 && err3).toBeTruthy()
+      expect(raw3.open, "跑完重建后展开着的原始行折叠块仍展开").toBe(true)
+      expect(err3.open, "跑完重建后展开着的 stderr 折叠块仍展开").toBe(true)
+      expect(linesIn(raw3)[0].open, "跑完重建后展开着的单条原始行仍展开").toBe(true)
+      expect(linesIn(raw3).length).toBe(4)
     }, 60000)
 
     test("43 互斥的页面侧:试运行被一键部署挡下(429 setup_busy)说对那句;一键部署进行中/别的页签在部署时,服务启停按钮灰着并写原因", async () => {

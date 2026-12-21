@@ -5,8 +5,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  createSandboxState, killSandboxTreeSync, probeSandboxEnvSync, publicSandboxRun, readSandboxConfig, sandboxRepoReady,
-  sandboxRunSnapshot, sandboxSetupStatus, startSandboxRun, startSandboxServiceOp, startSandboxSetup, stopSandboxRun,
+  createSandboxState, killSandboxTreeSync, probeSandboxEnvSync, publicSandboxRun, readSandboxConfig, sandboxNetEnv,
+  sandboxNetEnvIgnored, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupStatus, startSandboxRun, startSandboxServiceOp,
+  startSandboxSetup, stopSandboxRun,
 } from "../src/studio/sandbox-runner.mjs"
 import {
   planSandboxSetup, publicSetupPlan, SANDBOX_SETUP_LABELS, SANDBOX_SETUP_SKIP, SANDBOX_SETUP_TEXT, SANDBOX_SETUP_WARNINGS,
@@ -301,6 +302,15 @@ describe("一键安装部署:入参校验与步骤计划(纯逻辑)", () => {
     expect(nonAscii.warnings).toEqual([SANDBOX_SETUP_WARNINGS.nonAscii])
     expect(JSON.stringify(nonAscii.warnings)).not.toContain("C:/用户")
     expect(planSandboxSetup({}, facts()).warnings).toEqual([])
+    // 父环境里有没放行的代理/证书/镜像类变量(facts.netEnvIgnored):多一条固定警告,同样不含路径
+    const netOnly = planSandboxSetup({}, facts({ netEnvIgnored: true }))
+    expect(netOnly.ok).toBe(true)
+    expect(netOnly.warnings).toEqual([SANDBOX_SETUP_WARNINGS.netEnvIgnored])
+    expect(JSON.stringify(netOnly.warnings)).not.toContain("C:/w")
+    expect(JSON.stringify(netOnly.warnings)).not.toMatch(/[A-Za-z]:[\\/]/)
+    // 两条都有时按固定顺序都在
+    const both = planSandboxSetup({}, facts({ netEnvIgnored: true, paths: { ...PATHS, root: "C:/用户/沙箱", sandboxJson: "C:/用户/沙箱/sandbox.json" } }))
+    expect(both.warnings).toEqual([SANDBOX_SETUP_WARNINGS.nonAscii, SANDBOX_SETUP_WARNINGS.netEnvIgnored])
 
     const plan = planSandboxSetup({}, facts({ forge: FORGE_MISSING })).plan.map((s: Rec, i: number) => ({
       ...s, detail: "不该带出去", startedAt: i === 1 ? 111 : undefined, endedAt: null, exitCode: i === 1 ? 0 : "bad",
@@ -415,13 +425,16 @@ function makeShop(opts: { forge?: "fake" | "none"; pull?: string } = {}): Shop {
     writeFileSync(dst, fakeSource, "utf8")
   }
   const config: Rec = { workspace: wsRoot, pythonPath: process.execPath, sandboxPython: "", sandboxRoot: root }
-  // 故意塞进密钥、代理、PYTHONPATH、证书路径:子进程环境必须都拿不到
+  // 故意塞进密钥、PYTHONPATH、代理、证书路径、pip 镜像:密钥与 PYTHONPATH 子进程必须拿不到;
+  // 代理/证书/镜像这类非密钥网络配置要原样带进子进程(和用户在终端里手动跑同一批脚本时一致)
   const env: Rec = {
     ...process.env, NEKO_CORPUS_DIR: corpusRoot, PYTHONPATH: join(dir, "_site"),
     OPENAI_API_KEY: "sk-setup-secret-111", ZCODE_TOKEN: "zcode-secret-222",
     GITHUB_TOKEN: "ghp-setup-secret-333", GH_TOKEN: "gho-setup-secret-444",
-    HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", PIP_CERT: "C:/secret/cert.pem",
-    WB_GIT_STRICT_TLS: "1", WB_GIT_SSL_BACKEND: "openssl",
+    HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", ALL_PROXY: "socks5://127.0.0.1:9",
+    NO_PROXY: "localhost,127.0.0.1", PIP_CERT: "C:/secret/cert.pem", PIP_INDEX_URL: "https://pypi.example.invalid/simple",
+    PIP_TRUSTED_HOST: "pypi.example.invalid", GIT_SSL_CAINFO: "C:/secret/ca.pem", SSL_CERT_FILE: "C:/secret/ssl.pem",
+    UV_NATIVE_TLS: "1", WB_GIT_STRICT_TLS: "1", WB_GIT_SSL_BACKEND: "openssl",
   }
   const shop: Shop = {
     dir, workshopRoot, corpusRoot, wsRoot, root, config, env,
@@ -551,14 +564,22 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(evOf(state, "prepare").data.argv).toEqual(["prepare", "--root", shop.root, "--json"])
       expect(evOf(state, "install").data.argv).toEqual(["install", "--root", shop.root, "--json"])
       expect(evOf(state, "prepare").data.cwd).toBe(shop.workshopRoot)
-      // 环境:白名单 + 关进度条/交互;PYTHONPATH、NEKO_CORPUS_DIR、密钥、代理、证书一概不传
+      // 环境:白名单 + 关进度条/交互 + 非密钥的代理/证书/镜像(原样透传);PYTHONPATH、NEKO_CORPUS_DIR、密钥一概不传
       const env = evOf(state, "install").data.env
       expect(env).toMatchObject({
         PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
         PIP_PROGRESS_BAR: "off", PIP_DISABLE_PIP_VERSION_CHECK: "1", UV_NO_PROGRESS: "1", GIT_TERMINAL_PROMPT: "0",
+        HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", ALL_PROXY: "socks5://127.0.0.1:9",
+        NO_PROXY: "localhost,127.0.0.1", PIP_CERT: "C:/secret/cert.pem", PIP_INDEX_URL: "https://pypi.example.invalid/simple",
+        PIP_TRUSTED_HOST: "pypi.example.invalid", GIT_SSL_CAINFO: "C:/secret/ca.pem", SSL_CERT_FILE: "C:/secret/ssl.pem",
+        UV_NATIVE_TLS: "1",
         PYTHONPATH: null, NEKO_CORPUS_DIR: null, GITHUB_TOKEN: null, GH_TOKEN: null, OPENAI_API_KEY: null,
-        HTTP_PROXY: null, HTTPS_PROXY: null, WB_GIT_STRICT_TLS: null, WB_GIT_SSL_BACKEND: null,
+        WB_GIT_STRICT_TLS: null, WB_GIT_SSL_BACKEND: null,
       })
+      // 密钥、PYTHONPATH 绝不出现在给子进程的环境里(上面 toMatchObject 只核了一部分键)
+      for (const k of ["PYTHONPATH", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"]) {
+        expect(env[k], k + " 不该传给子进程").toBe(null)
+      }
       // 日志只有元信息:没有事件行、stderr、参数、密钥、repo 路径
       expect(logs.length).toBeGreaterThan(0)
       expect(logs.every((m) => m.startsWith("[sandbox] "))).toBe(true)
@@ -611,7 +632,7 @@ describe("一键安装部署:阶段链(假 forge)", () => {
     }
   }, 60000)
 
-  test("缺 forge:pull-forge 走 [process.execPath, pull_forge.cjs],env 补回 NEKO_CORPUS_DIR 与 WB_GIT_*,不带密钥/代理;复核默认走 --check", async () => {
+  test("缺 forge:pull-forge 走 [process.execPath, pull_forge.cjs],env 补回 NEKO_CORPUS_DIR 与 WB_GIT_*、并透传代理/证书,不带密钥;复核默认走 --check", async () => {
     const shop = makeShop({ forge: "none", pull: "ok" })
     const state = createSandboxState()
     try {
@@ -634,10 +655,10 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(pull[0].scriptPath).toBe(join(shop.workshopRoot, "workbench", "pull_forge.cjs"))
       expect(pull[0].argv).toEqual([])
       expect(pull[0].cwd).toBe(shop.workshopRoot)
-      // pull-forge 的环境:补回 NEKO_CORPUS_DIR 与 WB_GIT_*;密钥、代理、PIP_CERT、PYTHONPATH 不传
+      // pull-forge 的环境:补回 NEKO_CORPUS_DIR 与 WB_GIT_*,代理/证书/镜像原样透传;密钥、PYTHONPATH 不传
       expect(pull[0].env).toEqual({
         NEKO_CORPUS_DIR: shop.corpusRoot, PYTHONPATH: null, GITHUB_TOKEN: null, GH_TOKEN: null,
-        HTTP_PROXY: null, PIP_CERT: null, WB_GIT_STRICT_TLS: "1", WB_GIT_SSL_BACKEND: "openssl",
+        HTTP_PROXY: "http://127.0.0.1:9", PIP_CERT: "C:/secret/cert.pem", WB_GIT_STRICT_TLS: "1", WB_GIT_SSL_BACKEND: "openssl",
       })
       // 退 0 之后的复核(默认 checkSandboxForge)也看对了语料根:--check 调用带着 NEKO_CORPUS_DIR 并退 0
       const checks = calls.filter((c) => c.check)
@@ -646,6 +667,44 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(checks.every((c) => c.env.GITHUB_TOKEN === null && c.env.GH_TOKEN === null)).toBe(true)
     } finally {
       await settleSetup(state)
+    }
+  }, 60000)
+
+  test("代理/CA/镜像环境变量:父环境里有的原样带到 doctor/prepare/install 子进程,密钥仍不传;不在放行名单里的代理/证书类变量进 warnings", async () => {
+    // 1) 纯函数口径:只挑非密钥网络配置,保留原键名(大小写不混);密钥、PYTHONPATH、普通变量不挑
+    expect(sandboxNetEnv({
+      http_proxy: "http://p:1", HTTPS_PROXY: "http://q:2", ALL_PROXY: "socks5://r:3", no_proxy: "localhost",
+      PIP_CERT: "C:/ca/pip.pem", PIP_INDEX_URL: "https://mirror/simple", PIP_TRUSTED_HOST: "mirror",
+      GIT_SSL_CAINFO: "C:/ca/git.pem", SSL_CERT_FILE: "C:/ca/ssl.pem", UV_NATIVE_TLS: "1",
+      GITHUB_TOKEN: "ghp-secret", OPENAI_API_KEY: "sk-secret", PYTHONPATH: "leak", NEKO_CORPUS_DIR: "corpus",
+    })).toEqual({
+      http_proxy: "http://p:1", HTTPS_PROXY: "http://q:2", ALL_PROXY: "socks5://r:3", no_proxy: "localhost",
+      PIP_CERT: "C:/ca/pip.pem", PIP_INDEX_URL: "https://mirror/simple", PIP_TRUSTED_HOST: "mirror",
+      GIT_SSL_CAINFO: "C:/ca/git.pem", SSL_CERT_FILE: "C:/ca/ssl.pem", UV_NATIVE_TLS: "1",
+    })
+    // 放行名单里的不算被忽略;没放行的代理/证书/镜像类变量(PIP_* / UV_* / *_PROXY / *_CERT ...)要算
+    expect(sandboxNetEnvIgnored({ HTTP_PROXY: "http://p", PIP_CERT: "c", GIT_SSL_CAINFO: "g", SSL_CERT_FILE: "s", UV_NATIVE_TLS: "1", PATH: "x", OPENAI_API_KEY: "sk" })).toEqual([])
+    expect(sandboxNetEnvIgnored({ PIP_REQUIRE_VIRTUALENV: "1", GIT_PROXY_COMMAND: "connect", CUSTOM_CA_CERT: "x", PATH: "x" }))
+      .toEqual(["CUSTOM_CA_CERT", "GIT_PROXY_COMMAND", "PIP_REQUIRE_VIRTUALENV"])
+    // 父环境有无法放行的代理/证书类变量 → 进 warnings
+    {
+      const shop = makeShop()
+      const state = createSandboxState()
+      try {
+        const r = setup(shop, state, { mode: "cloned" }, { env: { ...shop.env, PIP_REQUIRE_VIRTUALENV: "1" } })
+        expect(r.ok, r.error).toBe(true)
+        const run = await waitSetup(state)
+        expect(run.exitCode).toBe(0)
+        expect(run.warnings).toEqual([SANDBOX_SETUP_WARNINGS.netEnvIgnored])
+        // forge 子进程照旧拿到放行的那些
+        expect(evOf(state, "doctor").data.env).toMatchObject({
+          HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", PIP_CERT: "C:/secret/cert.pem",
+          PIP_INDEX_URL: "https://pypi.example.invalid/simple", GIT_SSL_CAINFO: "C:/secret/ca.pem",
+          OPENAI_API_KEY: null, GITHUB_TOKEN: null,
+        })
+      } finally {
+        await settleSetup(state)
+      }
     }
   }, 60000)
 
@@ -1077,12 +1136,14 @@ describe("一键安装部署:阶段链(假 forge)", () => {
         expect(judgeSandboxSetup(createEventState(), publicSandboxRun(state, state.setup))).toMatchObject({ id: "spawn_failed", spawn: "ENOENT", failedStep: "doctor" })
       } finally { await settleSetup(state) }
     }
-    // 2) 命令行过长:spawn 当场抛出(Windows ENAMETOOLONG;别的平台 E2BIG),同样收尾
+    // 2) 命令行过长:spawn 当场抛出(Windows 的 32767 字符上限报 ENAMETOOLONG;类 Unix 上单个参数上限
+    //    MAX_ARG_STRLEN=131072 字节,超过是 E2BIG。所以这里要和 sandbox-runner.test.ts 的同类用例一样
+    //    取 ≥200,000 字符 —— 40,000 只超 Windows 的上限,在 Linux 上 spawn 会成功),同样收尾
     {
       const shop = makeShop()
       const state = createSandboxState()
       try {
-        const r = setup(shop, state, { mode: "cloned" }, { config: { ...shop.config, sandboxRoot: "x".repeat(40000) } })
+        const r = setup(shop, state, { mode: "cloned" }, { config: { ...shop.config, sandboxRoot: "x".repeat(200_000) } })
         expect(r.ok, r.error).toBe(true)
         const run = await waitSetup(state)
         expect(run.alive).toBe(false)

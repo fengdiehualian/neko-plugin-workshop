@@ -44,6 +44,7 @@ export const SANDBOX_SETUP_SKIP = {
 /** 给用户看的固定警告(不含路径,只进 warnings)。 */
 export const SANDBOX_SETUP_WARNINGS = {
   nonAscii: "沙箱路径里有非英文字符:准备沙箱时可能会失败;可考虑用 wb-studio.config.json 的 sandboxRoot 指到纯英文路径",
+  netEnvIgnored: "父环境里有代理/证书/镜像相关的环境变量没传给这次安装部署的子进程(只放行 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY、PIP_CERT、PIP_INDEX_URL、PIP_TRUSTED_HOST、GIT_SSL_CAINFO、SSL_CERT_FILE、UV_NATIVE_TLS 等);如果取 forge、克隆源码或装依赖因为上不了网失败,请改用面板里的手动命令在终端里做这一步。",
 }
 
 /** 给人看的错误文案。带路径的函数由调用方把服务端算好的路径传进来(不信任客户端给的路径文本以外的任何东西)。 */
@@ -320,6 +321,8 @@ export function planSandboxSetup(input, facts) {
 
   const warnings = []
   if (hasNonAscii(root) || (mode === "external" && hasNonAscii(repoDir))) warnings.push(SANDBOX_SETUP_WARNINGS.nonAscii)
+  // 父环境里有没放行的代理/证书/镜像类变量(facts.netEnvIgnored,由 runner 算):说一句,别让用户以为一键部署沿用了全部网络配置
+  if (f.netEnvIgnored === true) warnings.push(SANDBOX_SETUP_WARNINGS.netEnvIgnored)
 
   return { ok: true, plan, mode, repoDir, warnings }
 }

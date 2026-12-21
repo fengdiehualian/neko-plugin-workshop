@@ -112,6 +112,14 @@ const seenSetup = (o) => ({
     OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
     HTTP_PROXY: process.env.HTTP_PROXY ?? null,
     HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+    ALL_PROXY: process.env.ALL_PROXY ?? null,
+    NO_PROXY: process.env.NO_PROXY ?? null,
+    PIP_CERT: process.env.PIP_CERT ?? null,
+    PIP_INDEX_URL: process.env.PIP_INDEX_URL ?? null,
+    PIP_TRUSTED_HOST: process.env.PIP_TRUSTED_HOST ?? null,
+    GIT_SSL_CAINFO: process.env.GIT_SSL_CAINFO ?? null,
+    SSL_CERT_FILE: process.env.SSL_CERT_FILE ?? null,
+    UV_NATIVE_TLS: process.env.UV_NATIVE_TLS ?? null,
   },
 })
 

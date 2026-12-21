@@ -714,6 +714,49 @@ export function sandboxChildEnv(env = process.env) {
   return e
 }
 
+// 一键安装部署的子进程(pull-forge 与 forge 的 doctor / prepare / sync / install)在 sandboxChildEnv 之外还要带的
+// 非密钥网络配置:代理、CA 证书文件、pip / uv 镜像。依赖这些变量的用户在自己终端里跑同一批脚本时它们本来就在环境里,
+// 一刀切剥掉会让取 forge(git clone)、克隆源码、pip / uv install 在代理/企业 CA/内网镜像环境里失败;forge 的 pip
+// 失败提示本身就建议设 PIP_CERT。只放网络配置,不放凭证:GITHUB_TOKEN / GH_TOKEN / API 密钥等仍不传。
+// 代理 URL 里若内嵌了用户名密码,那是用户配给 git / pip 的代理凭证,要原样交给它们才连得上代理。
+const SANDBOX_NET_ENV = new Set([
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+  "PIP_CERT", "PIP_CLIENT_CERT", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_PROXY",
+  "PIP_CONFIG_FILE", "PIP_TIMEOUT", "PIP_RETRIES",
+  "UV_NATIVE_TLS", "UV_SYSTEM_CERTS", "UV_INSECURE_HOST", "UV_HTTP_TIMEOUT", "UV_CONFIG_FILE",
+  "UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_INDEX", "UV_OFFLINE",
+  "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+])
+
+/** 从父环境里挑出 SANDBOX_NET_ENV 列的非密钥网络配置(保留原键名,和 sandboxChildEnv 一样按大写比较)。 */
+export function sandboxNetEnv(env = process.env) {
+  const e = {}
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v === undefined || v === null) continue
+    if (SANDBOX_NET_ENV.has(k.toUpperCase())) e[k] = String(v)
+  }
+  return e
+}
+
+// 父环境里「像代理/证书/镜像、但不在 SANDBOX_NET_ENV 里」的变量(如 PIP_REQUIRE_VIRTUALENV、GIT_PROXY_COMMAND):
+// 它们没传给一键部署的子进程。只用它决定要不要在 warnings 里说一句,不回显变量名与值。
+const SANDBOX_NET_ENV_HINT = /(^|_)(PROXY|CERT|CERTS|CERTIFICATE|CAINFO|CA_BUNDLE|CA_CERT|CA_PATH|SSL_CERT|TRUSTED_HOST|INDEX_URL|MIRROR|REGISTRY)($|_)|^(PIP|UV)_/
+// setupForgeEnv 自己会设的几项:父环境里有同名的也不算「被忽略」。
+const SANDBOX_SETUP_OWN_ENV = new Set(["PIP_PROGRESS_BAR", "PIP_DISABLE_PIP_VERSION_CHECK", "UV_NO_PROGRESS", "GIT_TERMINAL_PROMPT"])
+
+/** 父环境里被忽略的代理/证书/镜像类变量名(按原键名回,排序稳定;给 warnings 判定用,不写进日志或警告正文)。 */
+export function sandboxNetEnvIgnored(env = process.env) {
+  const out = []
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v === undefined || v === null || v === "") continue
+    const u = k.toUpperCase()
+    if (SANDBOX_NET_ENV.has(u) || SANDBOX_SETUP_OWN_ENV.has(u)) continue
+    if (SANDBOX_NET_ENV_HINT.test(u)) out.push(k)
+  }
+  return out.sort()
+}
+
 /** PATH 上找不找得到某个程序(只认文件,不去解析 PATHEXT 以外的东西)。找到给绝对路径,没有给空串。 */
 export function findOnPath(name, env = process.env) {
   const win = process.platform === "win32"
@@ -1132,11 +1175,12 @@ export function startSandboxServiceOp(state, action, ctx) {
 
 // ---------------------------------------------------------------- 一键安装部署(二期)
 
-/** 取 forge 那一步的环境:白名单 + 父环境里有的 NEKO_CORPUS_DIR(workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 都读它,
- *  自定义语料根/测试里 check 与 pull 必须看同一个目录)+ 可选的 WB_GIT_STRICT_TLS / WB_GIT_SSL_BACKEND(非密钥,fetch_corpus.cjs:239-244 读)。
- *  GITHUB_TOKEN / GH_TOKEN(fetch_corpus.cjs:66 会读)、代理、PIP_CERT、UV_* 与各种密钥一律不传。 */
+/** 取 forge 那一步的环境:白名单 + 非密钥网络配置(代理/CA/镜像,见 SANDBOX_NET_ENV)+ 父环境里有的 NEKO_CORPUS_DIR
+ *  (workbench/pull_pinned.cjs:27、fetch_corpus.cjs:33 都读它,自定义语料根/测试里 check 与 pull 必须看同一个目录)
+ *  + 可选的 WB_GIT_STRICT_TLS / WB_GIT_SSL_BACKEND(非密钥,fetch_corpus.cjs:239-244 读)。
+ *  GITHUB_TOKEN / GH_TOKEN(fetch_corpus.cjs:66 会读)与各种密钥一律不传。 */
 function setupPullEnv(env) {
-  const e = sandboxChildEnv(env)
+  const e = { ...sandboxChildEnv(env), ...sandboxNetEnv(env) }
   const src = env && typeof env === "object" ? env : {}
   const pick = (name) => {
     for (const [k, v] of Object.entries(src)) {
@@ -1153,10 +1197,11 @@ function setupPullEnv(env) {
   return e
 }
 
-/** forge 子命令(doctor / prepare / sync / install)的环境:白名单 + 关掉进度条与交互提示(非密钥)。
- *  pip / uv 的进度条用 \r 不换行,不关掉时单行会无限增长;GIT_TERMINAL_PROMPT=0 不让 git 弹凭据窗口。 */
+/** forge 子命令(doctor / prepare / sync / install)的环境:白名单 + 非密钥网络配置(代理/CA/镜像,见 SANDBOX_NET_ENV)
+ *  + 关掉进度条与交互提示(非密钥)。pip / uv 的进度条用 \r 不换行,不关掉时单行会无限增长;GIT_TERMINAL_PROMPT=0
+ *  不让 git 弹凭据窗口。 */
 function setupForgeEnv(env) {
-  const e = sandboxChildEnv(env)
+  const e = { ...sandboxChildEnv(env), ...sandboxNetEnv(env) }
   e.PIP_PROGRESS_BAR = "off"
   e.PIP_DISABLE_PIP_VERSION_CHECK = "1"
   e.UV_NO_PROGRESS = "1"
@@ -1276,6 +1321,8 @@ function setupFacts(req, paths, located, sbcfg, env) {
     effectiveRepoDir, repoExists, repoIsDir, repoHasEntry, repoHasRequirements, repoHasGit, repoReady, repoOverlap,
     serviceStateExists: existsSync(join(root, "sandbox.json")),
     conflict, tools: { gitOk: true, tarOk: true }, forge: null, probe: null,
+    // 父环境里有不在 SANDBOX_NET_ENV 里的代理/证书/镜像类变量:planSandboxSetup 会在 warnings 里说明它们没传给子进程
+    netEnvIgnored: sandboxNetEnvIgnored(env).length > 0,
   }
 }
 

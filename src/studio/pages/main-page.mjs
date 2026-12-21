@@ -4977,6 +4977,8 @@ const SB_SETUP_NO_CAP='装依赖需要完整版 Python(带 venv)或者 uv:工坊
 const SB_SETUP_NO_REPO='外部模式要填 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt)。';
 let sbSetup=null,sbSetupState=null,sbSetupSince=0,sbSetupFails=0,sbSetupTimer=null,sbSetupStderr='',sbSetupErr='',sbSetupSay='',sbSetupKilling=false,sbSetupAvail=false,sbSetupMode='cloned',sbSetupRepo='',sbSetupBusy=false,sbSetupTickEl=null;
 let sbSetupCtlKind='',sbSetupCtlMode=null,sbSetupCtlRepo=null,sbSetupCtlBrowse=null,sbSetupCtlGo=null,sbSetupCtlMsg=null,sbSetupCtlExtRow=null,sbSetupCtlExtNote=null;
+// 结果卡一套节点(见 sbSetupRenderCard),以及整块重建时外围(错误条/警告/控制区)的记号(见 sbSetupOuterSigOf)
+let sbSetupView=null,sbSetupOuterSig='';
 function sbSetupLive(){return !!(sbSetup&&sbSetup.alive)}
 function sbSetupElapsedText(){
   const sec=Math.max(0,Math.floor((Date.now()-((sbSetup&&sbSetup.startedAt)||Date.now()))/1000));
@@ -5091,7 +5093,8 @@ async function sbSetupPoll(){
     sbSetup=j.run;sbSetupStderr=String(j.stderrTail||'');
     (j.lines||[]).forEach(function(l){sbMod.applySandboxLine(sbSetupState,l.text,l.stage,l.n)});
     sbSetupSince=j.run.total;
-    sbRenderSetup();
+    // 轮询成功:就地更新进度/步骤/原始行(停止按钮、焦点、展开的 details 折叠块都不动);只有外围或结论变了才整块重建
+    sbSetupRefresh();
     if(j.run.alive){sbSetupSchedule(SB_SETUP_POLL_MS);return}
     // 结束了:清掉停止的临时状态,解锁表单,再照打开面板的顺序把沙箱状态、插件清单、服务状态都重取一遍
     clearTimeout(sbSetupTimer);
@@ -5191,7 +5194,7 @@ async function sbSetupCancel(){
   }catch(e){
     sbSetupSay='😢 没停掉:'+sbErrText(e);
   }
-  sbRenderSetup();
+  sbSetupRefresh();
 }
 function sbSetupRootText(){const st=sbSt||{};return typeof st.root==='string'&&st.root?st.root:'(工坊没给)'}
 /** stderr 尾巴里最后一条非空行(最多留前 300 字):事件里没有说明时拿它当摘要,并注明不是事件。 */
@@ -5212,17 +5215,24 @@ function sbSetupStepClass(state){
   if(state==='running'||state==='cancelled')return 'sb-i-warn';
   return '';
 }
-/** 原始行(只画这一份):pull-forge 的输出是纯文本,画成折叠块并写明「纯文本」,不套「不是 JSON」;其余行照原始事件流的画法。
- *  export 行沿用 sbDrawLine 的占位提醒。一律 textContent / sbPre。 */
-function sbSetupDrawLines(box){
-  const lines=(sbSetupState&&Array.isArray(sbSetupState.lines))?sbSetupState.lines:[];
-  lines.forEach(function(rec){
-    if(rec.kind!=='event'&&rec.stage==='pull-forge'){
-      const det=sbPut(box,'details','sb-line rej');
-      sbPut(det,'summary',null,'#'+rec.n+' [pull-forge] 取 forge 输出(纯文本)');
-      sbPre(det,sbMod.clipRawLine(rec.raw));
-    }else sbDrawLine(rec,box);
-  });
+/** 原始行里的一条(只画这一份):pull-forge 的输出是纯文本,画成折叠块并写明「纯文本」,不套「不是 JSON」;其余行照原始事件流的画法。
+ *  export 行沿用 sbDrawLine 的占位提醒。一律 textContent / sbPre。每条带 data-sbdet / data-sbfocus 记号:
+ *  整块重建(sbRenderSetup)之后按记号还原展开状态与键盘焦点。 */
+function sbSetupDrawLineRec(rec,box){
+  if(rec.kind!=='event'&&rec.stage==='pull-forge'){
+    const det=sbPut(box,'details','sb-line rej');
+    det.setAttribute('data-sbdet','line:'+rec.n);
+    const sm=sbPut(det,'summary',null,'#'+rec.n+' [pull-forge] 取 forge 输出(纯文本)');
+    sm.setAttribute('data-sbfocus','sum:line:'+rec.n);
+    sbPre(det,sbMod.clipRawLine(rec.raw));
+  }else{
+    const h=sbDrawLine(rec,box);
+    if(h&&h.det){
+      h.det.setAttribute('data-sbdet','line:'+rec.n);
+      const sm=h.det.childNodes&&h.det.childNodes[0];
+      if(sm&&typeof sm.setAttribute==='function')sm.setAttribute('data-sbfocus','sum:line:'+rec.n);
+    }
+  }
 }
 /** 后端没接受请求时那句(原样,前面加 😢);轮询连着 10 次没取到时给一个「重试」接着轮询。 */
 function sbRenderSetupError(){
@@ -5231,7 +5241,8 @@ function sbRenderSetupError(){
   sbPut(box,'div',null,'😢 '+sbSetupErr);
   if(sbSetup&&sbSetup.alive&&sbSetupFails>=10){
     const acts=sbPut(box,'div','sb-acts');
-    sbBtn(acts,'重试',function(){sbSetupFails=0;sbSetupErr='';sbSetupSchedule(0);sbRenderSetup()});
+    const rb=sbBtn(acts,'重试',function(){sbSetupFails=0;sbSetupErr='';sbSetupSchedule(0);sbRenderSetup()});
+    rb.setAttribute('data-sbfocus','err-retry');
   }
 }
 /** 一键安装部署的控制区(模式、外部路径、按钮):只在资格成立时画。样式全部复用表单那几条(.sb-form/.frow/.frow2/.sb-info),不新增 CSS。 */
@@ -5250,6 +5261,7 @@ function sbSetupRenderControls(q){
     sbOpt(sel,'cloned','克隆模式:下载一份 N.E.K.O 源码进沙箱文件夹(推荐)');
     sbOpt(sel,'external','外部模式:直接用你自己的 N.E.K.O 源码文件夹');
     sel.value=mode;
+    sel.setAttribute('data-sbfocus','mode');
     sel.onchange=function(){sbSetupMode=sel.value==='external'?'external':'cloned';sbSetupSyncControls()};
     sbSetupCtlMode=sel;
     const erow=sbPut(wrap,'div','frow');
@@ -5257,8 +5269,10 @@ function sbSetupRenderControls(q){
     const inp=sbPut(erow,'input');inp.id='sbSetupRepo';inp.type='text';inp.spellcheck=false;
     inp.placeholder='粘贴 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt)';
     inp.value=sbSetupRepo;
+    inp.setAttribute('data-sbfocus','repo');
     inp.oninput=function(){sbSetupRepo=inp.value;sbSetupSyncControls()};
     const browse=sbBtn(erow,'浏览…',null,'sb-copy');
+    browse.setAttribute('data-sbfocus','browse');
     sbSetupCtlRepo=inp;sbSetupCtlBrowse=browse;sbSetupCtlExtRow=erow;
     sbShow(erow,false);
     // 浏览没成时的提示写在下面这一行(默认常驻一句怎么选;没成时换成 SB_SETUP_PICK_FAIL)
@@ -5272,34 +5286,89 @@ function sbSetupRenderControls(q){
   if(mode==='external')sbPut(wrap,'div','sb-info','外部模式不会改你的源码文件,但装依赖会在那个目录里执行(可能运行源码里的构建脚本),也不会同步你的源码目录(要更新请自己 git pull)。');
   const acts=sbPut(wrap,'div','frow2');
   const go=sbBtn(acts,kind==='complete'?'🧩 一键补齐环境':'🚀 一键安装部署',function(){sbSetupStart()});
+  go.setAttribute('data-sbfocus','go');
   sbSetupCtlGo=go;
   sbSetupCtlMsg=sbPut(acts,'span','sb-msg','');
   sbSetupSyncControls();
 }
-/** 一键部署的进度/结果卡:结论由共享模块的 judgeSandboxSetup 下;步骤清单按固定顺序画成图标加文字(不只靠颜色)。 */
-function sbSetupRenderCard(){
-  if(!sbSetup||!sbMod)return;
-  const v=sbMod.judgeSandboxSetup(sbSetupState,sbSetup);
-  const tone=v.id==='running'?'sb-card-tint':v.id==='done'?'sb-card-ok':(v.id==='cancelled'||v.id==='timed_out')?'sb-card-warn':'sb-card-err';
-  const card=sbPut(sbSetupEl,'div','sb-card '+tone);
-  const t=sbPut(card,'div','sb-card-t');
+/** 结果卡的基调(按结论)。 */
+function sbSetupToneOf(v){return v.id==='running'?'sb-card-tint':v.id==='done'?'sb-card-ok':(v.id==='cancelled'||v.id==='timed_out')?'sb-card-warn':'sb-card-err'}
+function sbSetupTokOf(el,attr){
+  if(!el)return '';
+  if(typeof el.getAttribute==='function')return el.getAttribute(attr)||'';
+  return (el.attrs&&el.attrs[attr])||'';
+}
+function sbSetupInside(root,el){for(let n=el;n;n=n.parentNode){if(n===root)return true}return false}
+/** 整块重建 #sbSetup 之前记下:哪些 details 折叠块是展开的(按 data-sbdet 记号)、键盘焦点在哪个元素上(按 data-sbfocus 记号)。 */
+function sbSetupKeepBefore(){
+  const open=[];
+  const walk=function(nodes){
+    for(const el of (nodes||[])){
+      if(el.tagName==='details'){const k=sbSetupTokOf(el,'data-sbdet');if(k&&el.open)open.push(k)}
+      walk(el.childNodes);
+    }
+  };
+  walk(sbSetupEl.childNodes);
+  const act=document.activeElement;
+  const focusTok=(act&&sbSetupInside(sbSetupEl,act))?sbSetupTokOf(act,'data-sbfocus'):'';
+  return {open:open,focusTok:focusTok};
+}
+/** 重建之后按记号还原展开状态与焦点(目标已经不在——比如运行结束停止按钮没了——就不硬还)。 */
+function sbSetupKeepAfter(keep){
+  if(!keep)return;
+  if(keep.open.length){
+    const walk=function(nodes){
+      for(const el of (nodes||[])){
+        if(el.tagName==='details'){const k=sbSetupTokOf(el,'data-sbdet');if(k&&keep.open.indexOf(k)>=0)el.open=true}
+        walk(el.childNodes);
+      }
+    };
+    walk(sbSetupEl.childNodes);
+  }
+  if(keep.focusTok){
+    const find=function(nodes){
+      for(const el of (nodes||[])){
+        if(sbSetupTokOf(el,'data-sbfocus')===keep.focusTok)return el;
+        const hit=find(el.childNodes);if(hit)return hit;
+      }
+      return null;
+    };
+    const hit=find(sbSetupEl.childNodes);
+    if(hit&&!hit.disabled&&typeof hit.focus==='function')hit.focus();
+  }
+}
+/** 建一张结果卡的节点骨架(一次 run 一套节点):标题/进度/步骤/按钮/说明/折叠块各占一个子容器,见 sbSetupCardFill。 */
+function sbSetupCardBuild(){
+  const card=sbPut(sbSetupEl,'div','sb-card');
+  return {id:sbSetup?sbSetup.id:'',vid:'',planN:-1,root:card,
+    head:sbPut(card,'div'),live:sbPut(card,'div'),plan:sbPut(card,'div'),acts:sbPut(card,'div'),notes:sbPut(card,'div'),dets:sbPut(card,'div'),
+    stop:null,raw:null,rawSm:null,err:null,errPre:null,drawn:0};
+}
+/** 把当前记录画进结果卡骨架:结论由共享模块的 judgeSandboxSetup 下;步骤清单按固定顺序画成图标加文字(不只靠颜色)。
+ *  纯文字的小块(标题/当前阶段/步骤/说明)每次清空重画(节点不可交互);「⏹ 按 PID 停止」按钮与原始行/stderr 两个 details 折叠块
+ *  不重建 —— 轮询成功和点停止都走这里就地更新,不丢焦点、不把展开的折叠块收起来、旧按钮上的鼠标松开仍然算数。 */
+function sbSetupCardFill(w,v){
+  w.root.className='sb-card '+sbSetupToneOf(v);
+  sbEmpty(w.head);
+  const t=sbPut(w.head,'div','sb-card-t');
   sbPut(t,'span',sbSetupIconClass(v.id),v.icon+' ');
   sbPut(t,'span',null,v.label);
   const modeText=v.mode==='external'?'外部模式':v.mode==='cloned'?'克隆模式':String(v.mode||'(工坊没记到)');
-  sbPut(card,'div','sb-card-s','模式:'+modeText+'(工坊记的,不是事件) · 沙箱文件夹:'+sbSetupRootText());
+  sbPut(w.head,'div','sb-card-s','模式:'+modeText+'(工坊记的,不是事件) · 沙箱文件夹:'+sbSetupRootText());
   const repo=typeof sbSetup.repoDir==='string'&&sbSetup.repoDir?sbSetup.repoDir:((sbSt&&sbSt.repoDir)||'');
-  if(repo)sbPut(card,'div','sb-card-s','源码目录:'+repo+'(工坊记的,不是事件)');
-  (Array.isArray(sbSetup.warnings)?sbSetup.warnings:[]).forEach(function(x){sbPut(card,'div','sb-card-s','⚠ '+String(x))});
+  if(repo)sbPut(w.head,'div','sb-card-s','源码目录:'+repo+'(工坊记的,不是事件)');
+  (Array.isArray(sbSetup.warnings)?sbSetup.warnings:[]).forEach(function(x){sbPut(w.head,'div','sb-card-s','⚠ '+String(x))});
+  sbEmpty(w.live);sbSetupTickEl=null;
   if(v.id==='running'){
-    const line=sbPut(card,'div','sb-card-s');
+    const line=sbPut(w.live,'div','sb-card-s');
     const pid=typeof sbSetup.pid==='number'?String(sbSetup.pid):'(工坊还没记到)';
     sbPut(line,'span',null,'当前阶段:'+(v.stageLabel||'准备中')+' · 进程号(PID) '+pid+'(工坊记的,不是事件) · ');
     sbSetupTickEl=sbPut(line,'span',null,sbSetupElapsedText());
-    if(sbSetup.stopFailed)sbPut(card,'div','sb-card-s','😢 没停掉:'+String(sbSetup.stopFailed)+'。可以再点一次停止。');
   }
+  sbEmpty(w.plan);
   if(v.plan.length){
-    sbPut(card,'div','sb-h','步骤(按顺序;跳过会写原因)');
-    const ps=sbPut(card,'div','sb-preps');
+    sbPut(w.plan,'div','sb-h','步骤(按顺序;跳过会写原因)');
+    const ps=sbPut(w.plan,'div','sb-preps');
     v.plan.forEach(function(s){
       const meta=sbMod.SANDBOX_SETUP_STEP_STATES[s.state]||sbMod.SANDBOX_SETUP_STEP_STATES.pending;
       const chip=sbPut(ps,'span','sb-prep');
@@ -5307,44 +5376,104 @@ function sbSetupRenderCard(){
       sbPut(chip,'span',null,s.label+' · '+meta.label+(s.state==='skipped'&&s.skipReason?'('+s.skipReason+')':''));
     });
     const fin=v.plan.filter(function(s){return s.state==='ok'||s.state==='skipped'}).length;
-    const bar=sbPut(card,'div','sb-bar');
+    const bar=sbPut(w.plan,'div','sb-bar');
     sbPut(bar,'i').style.width=Math.round(fin*100/v.plan.length)+'%';
   }
+  // 运行中的停止按钮:一次 run 只建一个节点,后续轮询只改它的文字与灰不灰,不把它从 DOM 里摘下来
   if(v.id==='running'){
-    const acts=sbPut(card,'div','sb-acts');
-    const stop=sbBtn(acts,sbSetupKilling?'⏹ 正在停止…':'⏹ 按 PID 停止',sbSetupCancel);stop.disabled=sbSetupKilling;
-  }else if(v.id==='done'){
-    sbPut(card,'div','sb-card-s','沙箱已经准备好:现在可以回到上面选插件试运行'+(v.mode==='external'?'(外部模式要先按上面「手动放入插件」的命令把插件放进去)':'')+'。');
+    if(!w.stop){
+      w.stop=sbBtn(w.acts,sbSetupKilling?'⏹ 正在停止…':'⏹ 按 PID 停止',sbSetupCancel);
+      w.stop.setAttribute('data-sbfocus','stop');
+    }else if(w.stop.parentNode!==w.acts)w.acts.appendChild(w.stop);
+    w.stop.textContent=sbSetupKilling?'⏹ 正在停止…':'⏹ 按 PID 停止';
+    w.stop.disabled=!!sbSetupKilling;
+    sbShow(w.acts,true);
   }else{
-    if(v.failedStepLabel)sbPut(card,'div','sb-card-s','停在哪一步:'+v.failedStepLabel+'(工坊记的,不是事件)');
-    if(v.aborted)sbPut(card,'div','sb-card-s','后端记下的原因:'+v.aborted);
-    if(v.spawn)sbPut(card,'div','sb-card-s','安装脚本没起来(系统报错 '+v.spawn+')');
-    if(v.id!=='cancelled'){
-      if(v.detail!==null&&v.detail!==undefined&&v.detail!=='')sbPut(card,'div','sb-card-s','说明(事件原文):'+sbMod.clipText(v.detail));
-      else{const last=sbSetupLastStderrLine();sbPut(card,'div','sb-card-s',last?('stderr 最后一行(不是事件):'+last):'事件里没有说明,stderr 也是空的。')}
+    sbEmpty(w.acts);w.stop=null;
+    if(v.id==='done')sbShow(w.acts,false);
+    else{
+      const why=sbSetupLockWhy();
+      const rb=sbBtn(w.acts,'重试',function(){sbSetupStart()});
+      rb.disabled=!!why;rb.title=why;
+      rb.setAttribute('data-sbfocus','retry');
+      if(why)sbPut(w.acts,'span','sb-msg',why);
+      sbShow(w.acts,true);
     }
-    if(v.procExitCode!==null||v.exitCode!==null)sbPut(card,'div','sb-card-s','进程退出码:'+(v.procExitCode===null?'(工坊没记到)':String(v.procExitCode))+' · 事件里的退出码:'+(v.exitCode===null?'(事件里没有这一项)':String(v.exitCode))+' · 事件状态:'+(v.status===null?'(事件里没有这一项)':String(v.status))+'。');
-    const why=sbSetupLockWhy();
-    const acts=sbPut(card,'div','sb-acts');
-    const rb=sbBtn(acts,'重试',function(){sbSetupStart()});
-    rb.disabled=!!why;rb.title=why;
-    if(why)sbPut(acts,'span','sb-msg',why);
   }
-  if(sbSetup.overflow)sbPut(card,'div','sb-card-s','⚠ 行太多,后面的没有存下来(丢了 '+String(sbSetup.droppedLines||0)+' 行)。');
-  if(sbSetupSay)sbPut(card,'div','sb-card-s',sbSetupSay);
-  if(sbSetupState&&Array.isArray(sbSetupState.lines)&&(sbSetupState.lines.length||sbSetupStderr!=='')){
-    const raw=sbPut(card,'details','sb-line');
-    sbPut(raw,'summary',null,'这次安装部署的输出(原文,一行一条) · 共 '+sbSetupState.lines.length+' 行');
-    sbSetupDrawLines(raw);
-    const err=sbPut(card,'details','sb-line');
-    sbPut(err,'summary',null,'这次安装部署的 stderr(不参与判断)');
-    sbPre(err,sbSetupStderr===''?'(没有输出)':sbSetupStderr);
+  sbEmpty(w.notes);
+  if(v.id==='running'){
+    if(sbSetup.stopFailed)sbPut(w.notes,'div','sb-card-s','😢 没停掉:'+String(sbSetup.stopFailed)+'。可以再点一次停止。');
+  }else if(v.id==='done'){
+    sbPut(w.notes,'div','sb-card-s','沙箱已经准备好:现在可以回到上面选插件试运行'+(v.mode==='external'?'(外部模式要先按上面「手动放入插件」的命令把插件放进去)':'')+'。');
+  }else{
+    if(v.failedStepLabel)sbPut(w.notes,'div','sb-card-s','停在哪一步:'+v.failedStepLabel+'(工坊记的,不是事件)');
+    if(v.aborted)sbPut(w.notes,'div','sb-card-s','后端记下的原因:'+v.aborted);
+    if(v.spawn)sbPut(w.notes,'div','sb-card-s','安装脚本没起来(系统报错 '+v.spawn+')');
+    if(v.id!=='cancelled'){
+      if(v.detail!==null&&v.detail!==undefined&&v.detail!=='')sbPut(w.notes,'div','sb-card-s','说明(事件原文):'+sbMod.clipText(v.detail));
+      else{const last=sbSetupLastStderrLine();sbPut(w.notes,'div','sb-card-s',last?('stderr 最后一行(不是事件):'+last):'事件里没有说明,stderr 也是空的。')}
+    }
+    if(v.procExitCode!==null||v.exitCode!==null)sbPut(w.notes,'div','sb-card-s','进程退出码:'+(v.procExitCode===null?'(工坊没记到)':String(v.procExitCode))+' · 事件里的退出码:'+(v.exitCode===null?'(事件里没有这一项)':String(v.exitCode))+' · 事件状态:'+(v.status===null?'(事件里没有这一项)':String(v.status))+'。');
+  }
+  if(sbSetup.overflow)sbPut(w.notes,'div','sb-card-s','⚠ 行太多,后面的没有存下来(丢了 '+String(sbSetup.droppedLines||0)+' 行)。');
+  if(sbSetupSay)sbPut(w.notes,'div','sb-card-s',sbSetupSay);
+  // 原始行与 stderr 两个折叠块:第一次有内容时建一次,之后一直用同一对节点;轮询只把新行追到末尾、改摘要与 stderr 文字
+  const lines=(sbSetupState&&Array.isArray(sbSetupState.lines))?sbSetupState.lines:[];
+  const stderrText=String(sbSetupStderr||'');
+  if(lines.length||stderrText!==''){
+    if(!w.raw){
+      const raw=sbPut(w.dets,'details','sb-line');
+      raw.setAttribute('data-sbdet','raw');
+      w.raw=raw;
+      w.rawSm=sbPut(raw,'summary',null,'');
+      w.rawSm.setAttribute('data-sbfocus','sum:raw');
+      const err=sbPut(w.dets,'details','sb-line');
+      err.setAttribute('data-sbdet','err');
+      w.err=err;
+      const errSm=sbPut(err,'summary',null,'这次安装部署的 stderr(不参与判断)');
+      errSm.setAttribute('data-sbfocus','sum:err');
+      w.errPre=sbPre(err,'(没有输出)');
+      w.drawn=0;
+    }
+    for(let i=w.drawn;lines.length>i;i++)sbSetupDrawLineRec(lines[i],w.raw);
+    w.drawn=lines.length;
+    w.rawSm.textContent='这次安装部署的输出(原文,一行一条) · 共 '+lines.length+' 行';
+    w.errPre.textContent=stderrText===''?'(没有输出)':stderrText;
   }
 }
-/** 重画一键安装部署这一块(整块重建,节点不保留):控制区按资格、警告按资格、结果卡只要手里有记录就画(环境就绪后照样留着)。 */
+/** 画/更新一键部署的结果卡:同一次 run、结论和步数都没变时就地更新(sbSetupView);否则先把旧卡拿掉再新建一张。 */
+function sbSetupRenderCard(){
+  if(!sbSetup||!sbMod)return;
+  const v=sbMod.judgeSandboxSetup(sbSetupState,sbSetup);
+  let w=sbSetupView;
+  if(!(w&&w.id===sbSetup.id&&w.vid===v.id&&w.planN===v.plan.length&&w.root&&w.root.parentNode===sbSetupEl)){
+    if(w&&w.root&&w.root.parentNode)w.root.parentNode.removeChild(w.root);
+    w=sbSetupCardBuild();
+    w.id=sbSetup.id;w.vid=v.id;w.planN=v.plan.length;
+    sbSetupView=w;
+  }
+  sbSetupCardFill(w,v);
+}
+/** 外围(错误条/警告/控制区/卡片归属)的记号:变了才要整块重建 sbRenderSetup。 */
+function sbSetupOuterSigOf(q){
+  return [q?q.kind:'',q&&q.mode?q.mode:'',sbSetupErr||'',sbSetupBusy?'1':'0',(sbSetup&&sbSetupFails>=10)?'1':'0',sbSetup&&sbSetup.id?sbSetup.id:'',(sbSetup&&sbSetup.alive)?'1':'0'].join('|');
+}
+/** 轮询成功(sbSetupPoll)与点停止(sbSetupCancel)后的刷新:外围没变就只就地更新结果卡与控制区(节点不重建,焦点、展开的
+ *  details 折叠块、停止按钮都留着);外围变了(错误条、资格、记录编号、在跑/结束)才整块重建,重建前后还原展开状态与焦点。 */
+function sbSetupRefresh(){
+  if(!sbSetupEl)return;
+  if(!sbSetupAvail||!sbSt||!sbMod){sbRenderSetup();return}
+  const q=sbSetupQual();
+  if(sbSetupView&&sbSetupView.root&&sbSetupView.root.parentNode===sbSetupEl&&sbSetupOuterSig===sbSetupOuterSigOf(q)){
+    sbSetupRenderCard();sbSetupSyncControls();return;
+  }
+  sbRenderSetup();
+}
+/** 重画一键安装部署这一块(整块重建,节点不保留;重建前后按记号还原展开的 details 折叠块与键盘焦点):控制区按资格、警告按资格、结果卡只要手里有记录就画(环境就绪后照样留着)。 */
 function sbRenderSetup(){
   if(!sbSetupEl)return;
-  sbEmpty(sbSetupEl);sbSetupTickEl=null;
+  const keep=sbSetupKeepBefore();
+  sbEmpty(sbSetupEl);sbSetupTickEl=null;sbSetupView=null;sbSetupOuterSig='';
   sbSetupCtlKind='';sbSetupCtlMode=null;sbSetupCtlRepo=null;sbSetupCtlBrowse=null;sbSetupCtlGo=null;sbSetupCtlMsg=null;sbSetupCtlExtRow=null;sbSetupCtlExtNote=null;
   if(!sbSetupAvail||!sbSt||!sbMod){sbShow(sbSetupEl,false);return}
   const q=sbSetupQual();
@@ -5353,6 +5482,8 @@ function sbRenderSetup(){
   if(q.kind==='install'||q.kind==='complete')sbSetupRenderControls(q);
   if(sbSetup)sbSetupRenderCard();
   sbShow(sbSetupEl,!!(sbSetupErr||q.kind==='warn'||q.kind==='install'||q.kind==='complete'||sbSetup));
+  sbSetupOuterSig=sbSetupOuterSigOf(q);
+  sbSetupKeepAfter(keep);
 }
 // ---- 事件绑定(试运行沙箱收尾) ----
 // 服务状态(查看)那一段到「二期·服务状态的启停」那一行为止,启停那一段到「二期·一键安装部署」那一行为止,
