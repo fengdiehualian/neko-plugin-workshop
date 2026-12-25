@@ -29,8 +29,8 @@ import { loadConfig } from "./src/studio/config.mjs"
 import {
   bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnvSync,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
-  sandboxPullTools, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupStatus, startSandboxRunAsync, startSandboxServiceOp,
-  startSandboxSetup, stopSandboxRun, WS_DIR_RE,
+  sandboxPullTools, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupDiagnostics, sandboxSetupStatus, startSandboxRunAsync,
+  startSandboxServiceOp, startSandboxSetup, stopSandboxRun, WS_DIR_RE,
 } from "./src/studio/sandbox-runner.mjs"
 // 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
 import {
@@ -3043,6 +3043,17 @@ const srv = createServer(async (req, res) => {
       // 不另外要 token。只给元信息 + 公开计划(不带事件行、stderr、detail、argv、repoDir);页面刷新后靠它接上进行中的部署。
       // 永远回 200:有没有在部署由 busy / op 说话
       return sbJson(200, sandboxSetupStatus(sandboxState))
+    }
+    if (req.method === "GET" && url.pathname === "/api/sandbox/setup/diagnostics") {
+      // 最近一次已结束的一键安装部署的脱敏诊断(二期,部署失败后的「让 AI 帮我修」用):只读内存 state.setupDiag
+      // (只在部署结束时写,下一次部署一开始就清空,工坊重启即无),不读盘、不写盘、不打日志。
+      // 应答里有每步说明、stderr 末尾、沙箱根与源码目录和预检环境事实(都已在 runner 里脱敏截断),所以读也校验 token,
+      // 和读事件行的 GET /api/sandbox/run 同一待遇;没有诊断时回 404,error 说人话。
+      if (String(req.headers["x-wb-token"] || "") !== API_TOKEN) {
+        return sbJson(403, { ok: false, error: "token 校验失败(请从本工作台页面操作)" })
+      }
+      const r = sandboxSetupDiagnostics(sandboxState)
+      return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, diag: r.diag } : { ok: false, error: r.error })
     }
     if (req.method === "POST" && url.pathname === "/api/sandbox/setup") {
       // 一键安装部署(二期,取 forge → doctor → prepare → sync → install)。写门禁在前面统一过了(application/json + x-wb-token + Host/Origin)。

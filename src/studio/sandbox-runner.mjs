@@ -53,8 +53,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 // 所以引进来时换个名字
 import {
   SANDBOX_EVENT_SCHEMA, SANDBOX_HISTORY_MAX, SANDBOX_HISTORY_REASON_HELD, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS,
-  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_LABELS, applySandboxLine, createSandboxLineSplitter,
-  createSandboxState as createSandboxEventState, extractSandboxRunSummary, judgeSandboxRun, maskSandboxReasonLabel, pushSandboxHistory,
+  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_DIAG_DETAIL_CHARS, SANDBOX_SETUP_LABELS, applySandboxLine,
+  buildSandboxSetupDiagnostics, clipText, createSandboxLineSplitter, createSandboxState as createSandboxEventState,
+  extractSandboxRunSummary, judgeSandboxRun, judgeSandboxSetup, maskSandboxReasonLabel, pushSandboxHistory,
 } from "./sandbox-events.mjs"
 import { planSandboxSetup, publicSetupPlan, validateSetupInput } from "./sandbox-setup.mjs"
 import { resolveLinkedProject } from "./projects.mjs"
@@ -926,9 +927,12 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
  *  和 cur 分开放,不顶掉上一次试运行的事件行;启停不进运行历史。
  *  几样都只在内存里:不进配置、不落盘,工坊重启即清空。
  *  setup 是一键安装部署的记录(二期,同一条起进程/切行/杀树的路;下一次安装部署开始就整体替换),和 cur / svc 分开放,
- *  不顶掉试运行与启停的事件行;同样不进运行历史、不落盘。 */
+ *  不顶掉试运行与启停的事件行;同样不进运行历史、不落盘。
+ *  setupDiag 是最近一次已结束的一键安装部署的脱敏诊断(只留一份,只在 finishRun 写、下一次安装部署一开始就清空):
+ *  里面有沙箱根、源码目录、每步说明(脱敏、最多 500 字)、stderr 末尾(脱敏、最多 8192 字)和部署开始时的预检环境事实;
+ *  只在内存里,不进配置、不落盘、不进日志。 */
 export function createSandboxState() {
-  return { cur: null, grant: null, usedGrants: [], history: [], svc: null, setup: null }
+  return { cur: null, grant: null, usedGrants: [], history: [], svc: null, setup: null, setupDiag: null }
 }
 
 const CONFIRM_EXPIRED = "确认已失效(换了插件、入口或参数,或者超过 15 分钟):请先不带确认再跑一次。"
@@ -1426,8 +1430,22 @@ export function startSandboxSetup(state, input, ctx) {
     _makeSplitter: typeof ctx.makeSplitter === "function" ? ctx.makeSplitter : createSandboxLineSplitter,
     _recheckForge: typeof ctx.recheckForge === "function" ? ctx.recheckForge : null,
     _recheckPrepare: typeof ctx.recheckPrepare === "function" ? ctx.recheckPrepare : null,
+    // 部署开始时预检的事实(只含布尔、枚举和解释器路径;结束时的脱敏诊断要带出去,publicSandboxRun 不会带出 _ 开头的键)
+    _facts: {
+      python: paths.python,
+      pythonRuns: facts.probe && facts.probe.pythonRuns === true,
+      pythonHasVenv: facts.probe && facts.probe.pythonHasVenv === true,
+      uvOnPath: facts.probe && facts.probe.uvOnPath === true,
+      venvExists: facts.probe && facts.probe.venvExists === true,
+      gitOk: facts.tools && facts.tools.gitOk === true,
+      tarOk: facts.tools && facts.tools.tarOk === true,
+      forgeOk: facts.forge && facts.forge.ok === true,
+      forgeReason: facts.forge && typeof facts.forge.reason === "string" ? facts.forge.reason : "",
+    },
   }
   state.setup = op
+  // 新部署一开始就清掉上一次已结束部署的诊断:在跑期间 GET /api/sandbox/setup/diagnostics 回 404
+  state.setupDiag = null
   log(op, `安装部署开始 模式=${planned.mode}`)
   startNextStage(op)
   return { ok: true, op: publicSandboxRun(state, op) }
@@ -1859,6 +1877,50 @@ function finishRun(run) {
   run.endedAt = Date.now()
   // 运行历史只记试运行:启停与一键安装部署不是试运行,不进历史
   if (run.kind === "trial") recordHistory(run)
+  // 一键部署结束(成功、失败、超时、取消、起不来都算):记下这一次的脱敏诊断,只留最近一次已结束的
+  if (run.kind === "setup") recordSetupDiagnostics(run)
+}
+
+/** 一键安装部署结束,记下这一次的脱敏诊断(二期:GET /api/sandbox/setup/diagnostics 与部署版「让 AI 帮我修」用)。
+ *  必须在 alive 置假、endedAt 记下之后调(结论要按「进程已结束」算);finishRun 幂等,不会重复写。
+ *  做法和 recordHistory 一样:建一个新的事件状态,把这次存下的行逐行并进去,再下结论、交给共享模块的
+ *  buildSandboxSetupDiagnostics 按白名单脱敏截断(密钥类内容换成 <已隐去>,用户文件夹下的用户名换成 <用户>,
+ *  每步说明最多 500 字、stderr 只留最后 8192 字;沙箱根、源码目录保留真实路径)。
+ *  只挂在 state.setupDiag 上,下一次安装部署一开始就清空(startSandboxSetup),工坊重启即无;不落盘、不进日志、不进运行历史。
+ *  互斥保证旧 run 的收尾不会晚于新部署开始(startSandboxSetup 先看 state.setup.alive),所以不会写坏新诊断。
+ *  整段包在 try / catch 里:finishRun() 跑在子进程 close 的事件处理器里,这里抛错会把整个工坊进程带下去。
+ *  出错只写错误的类型名(和 recordHistory 同一个规矩),不把事件行、stderr、说明原文传给日志。 */
+function recordSetupDiagnostics(run) {
+  const state = run._state
+  try {
+    const st = createSandboxEventState()
+    for (const line of run.lines) applySandboxLine(st, line.text, line.stage, line.n)
+    const proc = publicSandboxRun(state, run)
+    const verdict = judgeSandboxSetup(st, proc)
+    state.setupDiag = buildSandboxSetupDiagnostics({
+      id: run.id, mode: run.mode, root: run._root, repoDir: run.repoDir,
+      startedAt: run.startedAt, endedAt: run.endedAt, exitCode: run.exitCode,
+      stopped: run.stopped, timedOut: run.timedOut, spawnError: run.spawnError,
+      stage: run.stage, stageAborted: run.stageAborted, verdict,
+      stages: run.stages.map((s) => ({ name: s.name, startedAt: s.startedAt, endedAt: s.endedAt, exitCode: s.exitCode })),
+      stderrTail: run.stderrTail, overflow: run.overflow, droppedLines: run.droppedLines,
+      totalLines: run.lines.length, env: run._facts || {},
+    })
+    log(run, `已记下部署诊断 ${run.id}`)
+  } catch (e) {
+    const kind = e && typeof e.name === "string" && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "Error"
+    log(run, `记录部署诊断失败:${kind}`)
+  }
+}
+
+/** GET /api/sandbox/setup/diagnostics 的应答(只读内存 state.setupDiag,不读盘、不写盘、不打日志):
+ *  { ok: true, diag } 或 { ok: false, status: 404, error }。
+ *  setupDiag 只在 finishRun 写、只在 startSandboxSetup 建新记录时清;所以 200 只在「最近一次部署已结束、
+ *  工坊没重启、也没开始新的一次部署」时出现。新部署在跑期间没有诊断,回 404。 */
+export function sandboxSetupDiagnostics(state) {
+  const d = state && typeof state === "object" ? state.setupDiag : null
+  if (d && typeof d === "object") return { ok: true, diag: d }
+  return { ok: false, status: 404, error: "没有可以取的部署诊断(只留最近一次已结束的部署;工坊重启过,或者又开始了新的一次部署就没了)" }
 }
 
 /** 一次试运行结束,记一条运行历史(二期,方案 9.1)。必须在 alive 置假、endedAt 记下之后调:结论要按「进程已结束」算。
@@ -2200,7 +2262,9 @@ export function killSandboxTreeSync(state) {
   return pids
 }
 
-/** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。 */
+/** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。
+ *  超过 500 字的用共享模块的 clipText 截:留前 500 字再加「…」(长度 501),不静默切掉尾巴 ——
+ *  buildSandboxSetupDiagnostics 按「进诊断前的 detail.length > 500」认 detailCut,任务文本据此写「只带了前 500 字」那一句。 */
 function setupStepDetail(run, name) {
   if (!run || !Array.isArray(run.lines) || !name) return null
   for (let i = run.lines.length - 1; i >= 0; i--) {
@@ -2210,7 +2274,7 @@ function setupStepDetail(run, name) {
     try { ev = JSON.parse(line.text) } catch { continue }
     if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue
     if (ev.step !== name) continue
-    if (typeof ev.detail === "string" && ev.detail) return ev.detail.length > 500 ? ev.detail.slice(0, 500) : ev.detail
+    if (typeof ev.detail === "string" && ev.detail) return clipText(ev.detail, SANDBOX_SETUP_DIAG_DETAIL_CHARS)
   }
   return null
 }

@@ -211,4 +211,73 @@ describe("试运行沙箱一键安装部署与已有插件文档口径", () => {
       "一键安装部署",
     ], "src/studio/README.md")
   })
+  test("部署失败后的「让 AI 帮我修（部署）」与部署诊断:三份文档都写了失败后可修、先预览(写明会发给模型服务商、不会自动发送)、放进输入框不自动发送、诊断只留内存、脱敏口径(含环境预检解释器那一行)与两行真实路径、没附上什么", () => {
+    hasAll(manual, [
+      "🛠 让 AI 帮我修（部署）",
+      "点了先出预览(预览里写明这段话会进入对话记录、发给模型服务商,不会自动发送),再点「放进输入框(不发送)」才进输入框,不自动发送",
+      "点了先出预览(预览里写明这段话会进入对话记录、发给模型服务商,不会自动发送),点「放进输入框(不发送)」才进输入框,不自动发送(输入框里按回车就会发送),发不发由你定",
+      "沙箱文件夹和源码目录这两行的真实路径",
+      "每一步的说明(每步最多 500 字,超过的只带前 500 字并注明)",
+      "stderr 末尾(最多 8192 字)和部署开始时预检的环境事实",
+      "说明、stderr 和环境预检里能认出来的密钥类内容已经换成 <已隐去>,用户文件夹下的用户名已经换成 <用户>(环境预检里解释器那一行也换)",
+      "工坊没有附上入口参数值(部署没有)、原始事件行和插件返回的数据",
+      "沙箱文件夹和源码目录这两行写的是真实路径(没有替换),所以这段话不能往公开的地方贴",
+      "诊断只在内存里留着最近一次已结束的部署,下一次部署一开始就清掉,工坊重启就没有了",
+      "刷新页面后只要工坊还留着这次诊断,结果卡和按钮照常恢复",
+      "部署进行中、已经完成或者你自己点停止的卡上没有这个按钮",
+      "只有你按了发送才会离开这台机器",
+      "Authorization 头",
+      "PRIVATE KEY----- 私钥块",
+    ], "使用说明.txt")
+    hasAll(readme, [
+      "🛠 让 AI 帮我修（部署）",
+      "GET /api/sandbox/setup/diagnostics",
+      "state.setupDiag",
+      "buildSandboxSetupDiagnostics",
+      "buildSandboxSetupFixTask",
+      "maskSandboxSecrets",
+      "maskSandboxSetupText",
+      "detailCut",
+      "stderrTruncated",
+      "沙箱文件夹和源码目录两行保留真实路径",
+      "只留最近一次已结束的部署,下一次部署一开始就清掉",
+      "先出预览,点「放进输入框(不发送)」才进输入框",
+      "预览里写明这段话会进入对话记录、发给模型服务商,不会自动发送",
+      "能认出来的密钥类内容换成 <已隐去>",
+      "环境预检里解释器那一行也换",
+      "环境预检里解释器路径也换",
+      "工坊没有附上入口参数值(部署没有)、原始事件行和插件返回的数据",
+      "Authorization 头",
+      "PEM 私钥块",
+      "sk-/ghp_ 等形态的密钥",
+      "带 token/key/api_key/sig 等参数的网址",
+    ], "README.md")
+    hasAll(studioReadme, [
+      "buildSandboxSetupDiagnostics",
+      "buildSandboxSetupFixTask",
+      "maskSandboxSecrets",
+      "maskSandboxSetupText",
+      "sandboxSetupDiagnostics",
+      "recordSetupDiagnostics",
+      "setupStepDetail",
+      "clipText",
+      "SANDBOX_SETUP_DIAG_STDERR_CHARS",
+      "SANDBOX_SETUP_DIAG_DETAIL_CHARS",
+      "SANDBOX_SETUP_FIX_TITLE",
+      "GET /api/sandbox/setup/diagnostics",
+      "state.setupDiag",
+      "detailCut",
+      "stderrTruncated",
+      "沙箱文件夹和源码目录两行保留真实路径",
+      "先出预览，点「放进输入框(不发送)」才进输入框",
+      "环境预检里解释器路径也换",
+      "能认出来的密钥类内容与网址里的「用户名:密码@」换成 <已隐去>",
+    ], "src/studio/README.md")
+    // 旧口径「事件行与 stderr 只经要 token 的 GET /api/sandbox/run 下发」不能是唯一渠道:两份 README 都要同时写上诊断路由(要 token)
+    for (const [name, text] of [["README.md", readme], ["src/studio/README.md", studioReadme]] as const) {
+      expect(squash(text), `${name} 缺 GET /api/sandbox/run`).toContain(squash("GET /api/sandbox/run"))
+      expect(squash(text), `${name} 缺诊断路由`).toContain(squash("GET /api/sandbox/setup/diagnostics"))
+      expect(squash(text), `${name} 的诊断路由没写要 token`).toContain(squash("要 token 的"))
+    }
+  })
 })

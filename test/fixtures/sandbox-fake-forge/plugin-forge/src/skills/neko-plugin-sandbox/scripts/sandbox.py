@@ -899,6 +899,10 @@ def _setup_hang(root: Path, cmd: str) -> None:
 
 
 def _setup_fail(root: Path, cmd: str) -> None:
+    if (root / f"fail-{cmd}-long").is_file():
+        # 说明超过 500 字:emit 照 forge 的 _short(detail, 500) 截在 500 字 +「…」,后面的内容事件里就没有了
+        # (前 500 字之后还有「TAIL_500_后面还有内容」;给「说明被截到 500 字」的注意句用)
+        die(f"{cmd} 失败（沙箱根里有 fail-{cmd}-long 标记，是测试让它失败的）；" + "长" * 600 + " TAIL_500_后面还有内容")
     if (root / f"fail-{cmd}").is_file():
         die(f"{cmd} 失败（沙箱根里有 fail-{cmd} 标记，是测试让它失败的）")
 

@@ -353,12 +353,19 @@ function cmdPluginAdd(o) {
 
 /** 一键安装部署(二期)的四个子命令。沙箱根里的标记:
  *    fail-<cmd>         发 fail、退 2   hang-<cmd>  先挂着不退(25 秒后返回 0)
+ *    fail-<cmd>-long    发 fail、退 2,说明超过 500 字(前 500 字之后还有「TAIL_500_后面还有内容」;给「说明被截到 500 字」的注意句用)
  *    delay-<cmd>        内容是毫秒数:先睡这么久再发 ok(给「进行中」轮询用)
  *    prepare-bad-config prepare 写一份 mode/repo 不对的 config.json 再退 0(给「退 0 但复核失败」用) */
 async function cmdSetup(o, cmd) {
   const root = o.root ? resolve(o.root) : ""
   if (root && marker(root, "big-stderr")) {
     process.stderr.write("甲".repeat(30000) + "乙".repeat(20000))
+  }
+  // 诊断脱敏用:带上各类要换掉的东西(OpenAI 形态密钥、Bearer、网址里的 user:pass、查询参数、用户文件夹路径)。
+  // 分两行写:Authorization 那条规则会把同一行后面到行尾的内容一起换掉(R4 的过掩),网址和路径另起一行才看得出它们各自的脱敏。
+  // 写在 big-stderr 之后、fail-<cmd> 之前;用例不要和 big-stderr 同用(不然这一行会被 30000 字挤掉)
+  if (root && marker(root, "leak-stderr")) {
+    process.stderr.write("OPENAI_API_KEY=sk-live-ABCdef1234567890 Authorization: Bearer abcdef1234567890\nhttps://bob:SI_SECRET_PW@mirror.invalid/simple?token=SI_TOKEN_1&api_key=SI_KEY_2 C:\\Users\\alice\\x\n")
   }
   if (root && cmd === "doctor" && marker(root, "flood-doctor")) {
     for (let i = 0; i < 2100; i++) emit("doctor", "ok", { i })
@@ -371,6 +378,12 @@ async function cmdSetup(o, cmd) {
   if (root && marker(root, `hang-${cmd}`)) {
     await sleep(LIFE_MS)
     return 0
+  }
+  if (root && marker(root, `fail-${cmd}-long`)) {
+    // 说明超过 500 字:事件里的 detail 原样(不截,和真 forge 截在 500 字 +「…」是两种形态,工坊两边都要认成 detailCut);
+    // 前 500 字之后还有内容(TAIL_500_后面还有内容),「只带了前 500 字」的注意句就是给它写的
+    emit(cmd, "fail", { exit_code: 2, detail: `${cmd} 失败（沙箱根里有 fail-${cmd}-long 标记，是测试让它失败的）；` + "长".repeat(600) + " TAIL_500_后面还有内容", data: seenSetup(o) })
+    return 2
   }
   if (root && marker(root, `fail-${cmd}`)) {
     emit(cmd, "fail", { exit_code: 2, detail: `${cmd} 失败（沙箱根里有 fail-${cmd} 标记，是测试让它失败的）`, data: seenSetup(o) })

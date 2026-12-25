@@ -6,15 +6,16 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   createSandboxState, killSandboxTreeSync, probeSandboxEnvSync, publicSandboxRun, readSandboxConfig, sandboxNetEnv,
-  sandboxNetEnvIgnored, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupStatus, startSandboxRun, startSandboxServiceOp,
-  startSandboxSetup, stopSandboxRun,
+  sandboxNetEnvIgnored, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupDiagnostics, sandboxSetupStatus, startSandboxRun,
+  startSandboxServiceOp, startSandboxSetup, stopSandboxRun,
 } from "../src/studio/sandbox-runner.mjs"
 import {
   planSandboxSetup, publicSetupPlan, SANDBOX_SETUP_LABELS, SANDBOX_SETUP_SKIP, SANDBOX_SETUP_TEXT, SANDBOX_SETUP_WARNINGS,
   SETUP_REPO_MAX, validateSetupInput,
 } from "../src/studio/sandbox-setup.mjs"
 import {
-  applySandboxLine, createSandboxState as createEventState, judgeSandboxSetup, SANDBOX_SETUP_LABELS as EVENTS_SETUP_LABELS,
+  applySandboxLine, buildSandboxSetupFixTask, createSandboxState as createEventState, judgeSandboxSetup, maskSandboxSetupText,
+  SANDBOX_SETUP_LABELS as EVENTS_SETUP_LABELS,
 } from "../src/studio/sandbox-events.mjs"
 import { createUpdater } from "../src/studio/update.mjs"
 
@@ -1313,6 +1314,146 @@ describe("一键安装部署:阶段链(假 forge)", () => {
         killSandboxTreeSync(st3)
       }
     }
+  }, 60000)
+
+  test("部署诊断:结束后记下脱敏诊断(id 对齐、plan 的 detail 已掩、env 是预检事实、不含 spec/argv/lines 与密钥);在跑期间与下一次部署一开始就 404", async () => {
+    const shop = makeShop()
+    touch(join(shop.root, "fail-doctor"))
+    touch(join(shop.root, "leak-stderr"))
+    const state = createSandboxState()
+    const logs: string[] = []
+    const missing = { ok: false, status: 404, error: "没有可以取的部署诊断(只留最近一次已结束的部署;工坊重启过,或者又开始了新的一次部署就没了)" }
+    const SENTINELS = ["SI_SECRET_PW", "SI_TOKEN_1", "SI_KEY_2", "sk-live-ABCdef1234567890", "abcdef1234567890", "alice"]
+    try {
+      // 还没部署过:404,error 说人话
+      expect(sandboxSetupDiagnostics(state)).toEqual(missing)
+      expect(sandboxSetupDiagnostics(null)).toEqual(missing)
+      const r = setup(shop, state, { mode: "cloned" }, { log: (m: string) => logs.push(m) })
+      expect(r.ok, r.error).toBe(true)
+      // 在跑期间还没有诊断
+      expect(sandboxSetupDiagnostics(state)).toEqual(missing)
+      const run = await waitSetup(state)
+      expect(run.alive).toBe(false)
+      const res = sandboxSetupDiagnostics(state)
+      expect(res.ok).toBe(true)
+      const diag = res.diag as Rec
+      expect(Object.keys(diag)).toEqual(["schema", "id", "kind", "mode", "root", "repoDir", "stage", "stageAborted", "spawnError", "stopped", "timedOut",
+        "startedAt", "endedAt", "stages", "verdict", "stderrTail", "stderrTruncated", "env", "overflow", "droppedLines", "totalLines"])
+      expect(diag.schema).toBe(1)
+      expect(diag.kind).toBe("setup")
+      expect(diag.id).toBe(run.id)
+      expect(diag.mode).toBe("cloned")
+      // 沙箱根、源码目录保留真实路径
+      expect(diag.root).toBe(shop.root)
+      expect(diag.repoDir).toBe(join(shop.root, "repo"))
+      expect(diag.stage).toBe("doctor")
+      expect(diag.verdict.id).toBe("failed")
+      expect(diag.verdict.failedStep).toBe("doctor")
+      expect(diag.verdict.failedStepLabel).toBe("环境检查")
+      expect(diag.verdict.exitCode).toBe(2)
+      expect(diag.verdict.procExitCode).toBe(2)
+      expect(diag.verdict.status).toBe("fail")
+      // 计划:五步;doctor 失败;detail 照假 forge 的 fail 事件(没有敏感内容),detailCut 是布尔
+      expect(diag.verdict.plan.map((s: Rec) => s.name)).toEqual(["pull-forge", "doctor", "prepare", "sync", "install"])
+      const doc = diag.verdict.plan[1]
+      expect(doc.state).toBe("fail")
+      expect(doc.exitCode).toBe(2)
+      expect(typeof doc.detail).toBe("string")
+      expect(typeof doc.detailCut).toBe("boolean")
+      expect(doc.detailCut).toBe(false)
+      expect(doc.detail).toBe("doctor 失败（沙箱根里有 fail-doctor 标记，是测试让它失败的）")
+      for (const bad of SENTINELS) expect(doc.detail, "plan detail 不该有:" + bad).not.toContain(bad)
+      expect(diag.verdict.detail).toBe(doc.detail)
+      // stderr 尾巴:一行哨兵已脱敏;只有这一行,没有被截断
+      expect(diag.stderrTail).toContain("<已隐去>")
+      expect(diag.stderrTail).toContain("<用户>")
+      expect(diag.stderrTail).not.toContain("Authorization: Bearer")
+      expect(diag.stderrTruncated).toBe(false)
+      expect("stderrCut" in diag).toBe(false)
+      for (const bad of SENTINELS) expect(diag.stderrTail, "stderrTail 不该有:" + bad).not.toContain(bad)
+      // 环境事实:部署开始时预检的(布尔 + 解释器路径,路径里的用户名已换)
+      expect(diag.env).toEqual({
+        python: maskSandboxSetupText(shop.config.pythonPath), pythonRuns: true, pythonHasVenv: true, uvOnPath: false, venvExists: false,
+        gitOk: true, tarOk: true, forgeOk: true, forgeReason: "",
+      })
+      // 禁字段、下划线键、密钥哨兵不进诊断
+      const json = JSON.stringify(diag)
+      for (const bad of ['"lines"', '"spec"', '"argv"', '"_env"', '"_envPull"', '"warnings"', "sk-setup-secret", "ghp-setup-secret", "run-event@", '"schema":"neko-sandbox']) {
+        expect(json, "诊断里不该有:" + bad).not.toContain(bad)
+      }
+      for (const k of Object.keys(diag)) expect(k.startsWith("_")).toBe(false)
+      expect(JSON.stringify({ ...diag, root: "", repoDir: "", env: { ...diag.env, python: "" } }), "root / repoDir / python 之外不该有 alice").not.toContain("alice")
+      // 日志里只有元信息:没有哨兵、密钥、stderr 原文
+      const allLogs = logs.join("\n")
+      for (const bad of [...SENTINELS, "OPENAI_API_KEY", "Authorization:"]) expect(allLogs, "日志里不该有:" + bad).not.toContain(bad)
+      expect(allLogs).not.toContain(shop.root)
+      // 新部署一开始就清掉上一次的诊断:在跑期间 404,结束后换成新的那一份
+      rmSync(join(shop.root, "fail-doctor"))
+      rmSync(join(shop.root, "leak-stderr"))
+      const r2 = setup(shop, state, { mode: "cloned" })
+      expect(r2.ok, r2.error).toBe(true)
+      expect(sandboxSetupDiagnostics(state)).toEqual(missing)
+      const run2 = await waitSetup(state)
+      const res2 = sandboxSetupDiagnostics(state)
+      expect(res2.ok).toBe(true)
+      expect((res2.diag as Rec).id).toBe(run2.id)
+      expect((res2.diag as Rec).verdict.id).toBe("done")
+      expect((res2.diag as Rec).stderrTruncated).toBe(false)
+    } finally { await settleSetup(state) }
+  }, 60000)
+
+  test("部署诊断:说明超过 500 字(事件里的 detail 原样超长)时,公开 run 与诊断的 plan detail 截到 500 字加「…」、detailCut=true;任务文本带「只带了前 500 字」的注意句;说明不到 500 字时 detailCut=false", async () => {
+    const shop = makeShop()
+    touch(join(shop.root, "fail-doctor-long"))
+    const state = createSandboxState()
+    try {
+      const r = setup(shop, state, { mode: "cloned" })
+      expect(r.ok, r.error).toBe(true)
+      const run = await waitSetup(state)
+      expect(run.alive).toBe(false)
+      // 假 forge 发出来的 detail 原样超长(不截):前 500 字之后还有内容
+      const ev = evOf(state, "doctor")
+      expect(typeof ev.detail).toBe("string")
+      expect(ev.detail.length).toBeGreaterThan(500)
+      expect(ev.detail).toContain("TAIL_500_后面还有内容")
+      const cut500 = ev.detail.slice(0, 500) + "…"
+      // 公开 run(GET /api/sandbox/run 的 plan)不再静默切掉尾巴:截到 500 字加「…」,长度 501
+      const docRun = run.plan.find((s: Rec) => s.name === "doctor")
+      expect(docRun.detail).toBe(cut500)
+      expect(docRun.detail.length).toBe(501)
+      expect(docRun.detail.endsWith("…")).toBe(true)
+      expect(docRun.detail).not.toContain("TAIL_500_后面还有内容")
+      // 诊断(真实链路,不是合成对象):detailCut=true,verdict.detail 也截到 500 字加「…」
+      const res = sandboxSetupDiagnostics(state)
+      expect(res.ok).toBe(true)
+      const diag = res.diag as Rec
+      const doc = diag.verdict.plan.find((s: Rec) => s.name === "doctor")
+      expect(doc.detail).toBe(cut500)
+      expect(doc.detailCut).toBe(true)
+      expect(diag.verdict.detail).toBe(cut500)
+      // 任务文本(和页面一样:结论由 judgeSandboxSetup 下,diag 是诊断路由那一份):围栏之后有注意句,被截掉的尾巴不在正文里
+      const judge = judgeSandboxSetup(createEventState(), run)
+      expect(judge.plan.find((s: Rec) => s.name === "doctor").detail).toBe(cut500)
+      const text = buildSandboxSetupFixTask(judge, diag)
+      const lines = text.split("\n")
+      const cutAt = lines.indexOf("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(cutAt, "说明被截到 500 字:任务文本里要有那一句注意").toBeGreaterThan(0)
+      expect(lines[cutAt - 1]).toBe('"""')
+      expect(lines.slice(0, cutAt).join("\n")).toContain(cut500)
+      expect(text).not.toContain("TAIL_500_后面还有内容")
+      // 对照:短说明(fail-doctor)时 detailCut=false、任务文本没有注意句
+      rmSync(join(shop.root, "fail-doctor-long"))
+      touch(join(shop.root, "fail-doctor"))
+      const r2 = setup(shop, state, { mode: "cloned" })
+      expect(r2.ok, r2.error).toBe(true)
+      const run2 = await waitSetup(state)
+      const diag2 = sandboxSetupDiagnostics(state).diag as Rec
+      const doc2 = diag2.verdict.plan.find((s: Rec) => s.name === "doctor")
+      expect(doc2.detailCut).toBe(false)
+      expect(doc2.detail).toBe("doctor 失败（沙箱根里有 fail-doctor 标记，是测试让它失败的）")
+      const text2 = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run2), diag2)
+      expect(text2).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+    } finally { await settleSetup(state) }
   }, 60000)
 })
 
