@@ -53,9 +53,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 // 所以引进来时换个名字
 import {
   SANDBOX_EVENT_SCHEMA, SANDBOX_HISTORY_MAX, SANDBOX_HISTORY_REASON_HELD, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS,
-  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_DIAG_DETAIL_CHARS, SANDBOX_SETUP_LABELS, applySandboxLine,
-  buildSandboxSetupDiagnostics, clipText, createSandboxLineSplitter, createSandboxState as createSandboxEventState,
-  extractSandboxRunSummary, judgeSandboxRun, judgeSandboxSetup, maskSandboxReasonLabel, maskSandboxSecrets, maskSandboxSetupText,
+  SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_LABELS, applySandboxLine,
+  buildSandboxSetupDiagnostics, cleanSandboxSetupDetail, createSandboxLineSplitter, createSandboxState as createSandboxEventState,
+  extractSandboxRunSummary, judgeSandboxRun, judgeSandboxSetup, maskSandboxReasonLabel, maskSandboxSetupText,
   pushSandboxHistory,
 } from "./sandbox-events.mjs"
 import { planSandboxSetup, publicSetupPlan, validateSetupInput } from "./sandbox-setup.mjs"
@@ -1925,6 +1925,7 @@ function recordSetupDiagnostics(run) {
       startedAt: run.startedAt, endedAt: run.endedAt, exitCode: run.exitCode,
       stopped: run.stopped, timedOut: run.timedOut, spawnError: run.spawnError,
       stage: run.stage, stageAborted: run.stageAborted, verdict,
+      detailCuts: setupPlanDetailCuts(run),
       stages: run.stages.map((s) => ({ name: s.name, startedAt: s.startedAt, endedAt: s.endedAt, exitCode: s.exitCode })),
       stderrTail: run.stderrTail, stderrRawLength: run._stderrRawChars, overflow: run.overflow, droppedLines: run.droppedLines,
       totalLines: run.lines.length, env: run._facts || {},
@@ -2286,13 +2287,16 @@ export function killSandboxTreeSync(state) {
 }
 
 /** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。
- *  先脱敏(只用 maskSandboxSecrets:密钥类内容换成 <已隐去>;公开 run.plan[].detail 不换用户名,和以前一致,
- *  诊断和任务文本那一侧还会过 maskSandboxSetupText),再用共享模块的 clipText 截:留前 500 字再加「…」(长度 501) ——
+ *  清洗走共享模块的 cleanSandboxSetupDetail(raw, false):先在脱敏前认上游是不是已经截过(钉版 forge 会先把事件 detail
+ *  截到 500 字再补「…」;原始 501 字等形态),是的话把末尾残缺的凭据片段(网址、KEY=值、sk-/ghp_/Bearer、没合上的引号)
+ *  整段换成 <已隐去>,再用 maskSandboxSecrets 脱敏(公开 run.plan[].detail 不换用户名,和以前一致,诊断和任务文本那一侧
+ *  还会过 maskSandboxSetupText),最后用 clipText 截:留前 500 字再加「…」(长度 501)。
  *  不能先截再脱敏,否则卡在第 500 字处的网址「用户名:密码@」会被切掉 @,脱敏就认不出来了。
- *  buildSandboxSetupDiagnostics 按「进诊断前的 detail.length > 500」认 detailCut,任务文本据此写「只带了前 500 字」那一句。
- *  (钉版 forge 自己还会先把事件 detail 截到 500 字再发:那样被上游切剩半截的凭据片段这里恢复不了,见 tests/docs 的说明。) */
+ *  返回的 detailCut 按抹尾、脱敏之前的原文算(超过 500 字或被上游截断过),抹完变短了也保持 true;
+ *  recordSetupDiagnostics 把它按步骤名交给 buildSandboxSetupDiagnostics,诊断的 detailCut 与任务文本的注意句据此来。 */
 function setupStepDetail(run, name) {
-  if (!run || !Array.isArray(run.lines) || !name) return null
+  const none = { detail: null, detailCut: false }
+  if (!run || !Array.isArray(run.lines) || !name) return none
   for (let i = run.lines.length - 1; i >= 0; i--) {
     const line = run.lines[i]
     if (!line || typeof line.text !== "string") continue
@@ -2300,16 +2304,27 @@ function setupStepDetail(run, name) {
     try { ev = JSON.parse(line.text) } catch { continue }
     if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue
     if (ev.step !== name) continue
-    if (typeof ev.detail === "string" && ev.detail) return clipText(maskSandboxSecrets(ev.detail), SANDBOX_SETUP_DIAG_DETAIL_CHARS)
+    if (typeof ev.detail === "string" && ev.detail) return cleanSandboxSetupDetail(ev.detail, false)
   }
-  return null
+  return none
+}
+
+/** 每步说明的 detailCut(按步骤名):recordSetupDiagnostics 传给 buildSandboxSetupDiagnostics。 */
+function setupPlanDetailCuts(run) {
+  const out = {}
+  const steps = Array.isArray(run && run.plan) ? run.plan : []
+  for (const s of steps) {
+    const name = s && typeof s.name === "string" ? s.name : ""
+    if (name) out[name] = setupStepDetail(run, name).detailCut
+  }
+  return out
 }
 
 /** 一键部署的公开计划(GET /api/sandbox/run 用):公开字段 + 每步最后一条事件的 detail。 */
 function setupRunPlan(run) {
   const steps = Array.isArray(run && run.plan) ? run.plan : []
   const base = publicSetupPlan(steps)
-  return base.map((s) => ({ ...s, detail: setupStepDetail(run, s.name) }))
+  return base.map((s) => ({ ...s, detail: setupStepDetail(run, s.name).detail }))
 }
 
 /** 给页面的进程状态(轮询应答里的 run 对象;启停与一键部署的操作对象也是它)。内部字段一律不带出去。

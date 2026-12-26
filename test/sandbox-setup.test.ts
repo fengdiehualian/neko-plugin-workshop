@@ -1417,7 +1417,7 @@ describe("一键安装部署:阶段链(假 forge)", () => {
     } finally { await settleSetup(state) }
   }, 60000)
 
-  test("部署诊断:说明超过 500 字(事件里的 detail 原样超长)时,公开 run 与诊断的 plan detail 截到 500 字加「…」、detailCut=true;任务文本带「只带了前 500 字」的注意句;说明不到 500 字时 detailCut=false", async () => {
+  test("部署诊断:说明超过 500 字(事件里的 detail 原样超长)时,公开 run 与诊断的 plan detail 截到 500 字加「…」、detailCut=true;任务文本带「这段说明只带了开头部分（最多 500 字），后面没有了」的注意句;说明不到 500 字时 detailCut=false", async () => {
     const shop = makeShop()
     touch(join(shop.root, "fail-doctor-long"))
     const state = createSandboxState()
@@ -1451,7 +1451,7 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(judge.plan.find((s: Rec) => s.name === "doctor").detail).toBe(cut500)
       const text = buildSandboxSetupFixTask(judge, diag)
       const lines = text.split("\n")
-      const cutAt = lines.indexOf("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      const cutAt = lines.indexOf("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
       expect(cutAt, "说明被截到 500 字:任务文本里要有那一句注意").toBeGreaterThan(0)
       expect(lines[cutAt - 1]).toBe('"""')
       expect(lines.slice(0, cutAt).join("\n")).toContain(cut500)
@@ -1467,7 +1467,7 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(doc2.detailCut).toBe(false)
       expect(doc2.detail).toBe("doctor 失败（沙箱根里有 fail-doctor 标记，是测试让它失败的）")
       const text2 = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run2), diag2)
-      expect(text2).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(text2).not.toContain("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
     } finally { await settleSetup(state) }
   }, 60000)
 
@@ -1500,7 +1500,7 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(JSON.stringify(diag)).not.toContain("bob:")
       const text = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run), diag)
       expect(text).toContain(MASKED_DIAG)
-      expect(text).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(text).not.toContain("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
       for (const bad of ["plain-openai", "p@ss word", "plain-token", "SI_SECRET_PW", "bob:", "alice"]) expect(text, "任务文本不该有:" + bad).not.toContain(bad)
       rmSync(join(shop.root, "fail-doctor-secret"))
 
@@ -1530,13 +1530,13 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(doc500.detailCut).toBe(true)
       expect(diag500.verdict.detail).toBe(doc500.detail)
       const text500 = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run500), diag500)
-      expect(text500).toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(text500).toContain("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
       expect(text500).toContain(doc500.detail)
       for (const bad of ["plain-openai", "p@ss word", "SI_SECRET", "bob:", "SI_SECRE"]) expect(text500, "任务文本不该有:" + bad).not.toContain(bad)
     } finally { await settleSetup(state) }
   }, 60000)
 
-  test("已知限制:钉版 forge 先把事件说明截到 500 字再加「…」时(假 forge 的 fail-doctor-forgecut 标记),被上游切剩的半截网址凭据工坊侧恢复不了 —— 钉住残余行为", async () => {
+  test("上游截断:钉版 forge 先把事件说明截到 500 字再加「…」时(假 forge 的 fail-doctor-forgecut 标记),末尾残缺的网址凭据整段换成 <已隐去>、detailCut 按抹尾前原文仍为 true,任务文本仍提示只带了开头部分", async () => {
     const shop = makeShop()
     touch(join(shop.root, "fail-doctor-forgecut"))
     const state = createSandboxState()
@@ -1550,22 +1550,24 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(ev.detail.endsWith("…")).toBe(true)
       expect(ev.detail).toContain("https://bob:SI_SECRE…")
       expect(ev.detail).not.toContain("@mirror")
-      // 工坊仍会换掉它认得出的 KEY=值 赋值;认不出的半截 userinfo 原样留着(先截后脱敏/预截断都恢复不了)
+      // 工坊在脱敏前认出上游截断:末尾残缺的网址凭据整段换成 <已隐去>;前面的 KEY=值 赋值照旧换掉
       const docRun = run.plan.find((s: Rec) => s.name === "doctor")
       expect(docRun.detail).toContain('OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>"')
-      expect(docRun.detail).toContain("https://bob:SI_SECRE…")
-      expect(docRun.detail).not.toContain("SI_SECRET_PW")
+      expect(docRun.detail.endsWith("<已隐去>")).toBe(true)
+      for (const bad of ["https://bob", "SI_SECRET", "SI_SECRE", "bob:"]) expect(docRun.detail, "公开 run 不该有:" + bad).not.toContain(bad)
+      expect(docRun.detail.length).toBeLessThanOrEqual(500)
       const res = sandboxSetupDiagnostics(state)
       expect(res.ok).toBe(true)
       const diag = res.diag as Rec
       const doc = diag.verdict.plan.find((s: Rec) => s.name === "doctor")
       expect(doc.detail).toBe(docRun.detail)
-      // 脱敏变短之后长度不再超过 500:detailCut 变成 false,任务文本不写「只带了前 500 字」那句(尾部仍有 forge 的「…」)
-      expect(doc.detail.length).toBeLessThanOrEqual(500)
-      expect(doc.detailCut).toBe(false)
+      expect(diag.verdict.detail).toBe(doc.detail)
+      // detailCut 按抹尾前的原文算:抹掉残段、脱敏变短之后仍是 true
+      expect(doc.detailCut).toBe(true)
       const text = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run), diag)
-      expect(text).toContain("https://bob:SI_SECRE…")
-      expect(text).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(text).toContain(doc.detail)
+      expect(text).toContain("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
+      for (const bad of ["https://bob", "SI_SECRET", "SI_SECRE", "bob:"]) expect(text, "任务文本不该有:" + bad).not.toContain(bad)
     } finally { await settleSetup(state) }
   }, 60000)
 })

@@ -901,55 +901,51 @@
     },
     {
      "path": "references/neko-sources.md",
-     "sha256": "f1141873df69bd9fdf0587fcb0ee70c00758f10e36758dd6d4cef7515c318d8c"
+     "sha256": "a8a706e36ff829b33daafb92b45df538bdb682adca76a3540c057bfd5b18a16a"
     },
     {
      "path": "references/plugin-system-prompt-template.md",
-     "sha256": "9cac202208b9f5478e8e0c9df62f9061f6f504b57f4d41d8d41471605a87a617"
-    },
-    {
-     "path": "references/system.llm",
-     "sha256": "82e012e0c7510af66e7b690370e1c8e79ff38b0bcd892f5e5adcb199d7a6d9d1"
+     "sha256": "fd989713804d3e4f3ea806cc5d7a57d4494c9dd1c3f4c1e2ba8f4ab86de71b7e"
     },
     {
      "path": "agents/neko-architect.md",
-     "sha256": "c367d8506c199c92448c40a6adf08c7ad9cf82560a049cdadb2b514436e56cbb"
+     "sha256": "ca33e5cd621e2f1c7b44c09ceea49320e09ffa320aa4dff6e02079d344f4283a"
     },
     {
      "path": "agents/neko-planner.md",
-     "sha256": "4a87cb708e41e7a5f54fdd97d8abcb4e6838d4e3fb35019f96869f3c5fc27664"
+     "sha256": "efef58239d5b3d22d205f0c09756d03f726173fef2f87f174ed56c1ffbe8196e"
     },
     {
      "path": "agents/neko-plugin-dev.md",
-     "sha256": "c0db54c42b2c477605a21d293d3bb744c012e142964fddfa277a08271fecf34f"
+     "sha256": "a02138505065d43302eced33279420ae86e6682a3cdb6caa121e7942e371c427"
     },
     {
      "path": "agents/neko-plugin-ops-team-lead.md",
-     "sha256": "4458b3af1fcdb944c0ce252d7125f50c01408a90f572820a360c4705482e3951"
+     "sha256": "2e53ef7cccb5751c7bdcbdb96aa4efa574cf892392aa0b4e37331830af0a75bd"
     },
     {
      "path": "agents/neko-reliability.md",
-     "sha256": "58fdd8f5889f2f04614930bbe00ad4c7d3ed44ebaa1e9fadee93f111f1504ad3"
+     "sha256": "4c9419bbd781fa0e2c9316dd0571d1a929b00bfbae2ee21a9d2970492368941c"
     },
     {
      "path": "agents/neko-reviewer.md",
-     "sha256": "77b90e84aabbe1f54f848899183c9af28e1e1f62ebe0097db2afdca10dab499f"
+     "sha256": "46f1d6f4cce566f276ade70baa26c5e38720ad838897a0dbc50807b10f420b97"
     },
     {
      "path": "agents/neko-security.md",
-     "sha256": "80a31c167b55ba0324ea643bc9ecedd1a35b5bbb0875cab1344b4f5a14251770"
+     "sha256": "108f32dfbd8bbee75bde2cb3d327a3c8c11d2a600ff03ee88b9c8f02c7f746be"
     },
     {
      "path": "agents/neko-simplifier.md",
-     "sha256": "9f67f564b5b9d5038bfb32345b46ae76e8db81591f53574e290689941c533e26"
+     "sha256": "35234fff26866a10f8bf5e3c1038b1b37e5f13454736eb32d901680aa5bf919f"
     },
     {
      "path": "agents/neko-skill-ops.md",
-     "sha256": "f004b13e529006f4cd0e236775471646f94e2896c4eb91ccab9f662a6e8966cb"
+     "sha256": "1a44378f184f9c00a4b94a1ba480c51e3172611c81afdf1a281f56059de0f212"
     },
     {
      "path": "agents/neko-tdd.md",
-     "sha256": "ab9e0d088d0330aaa143403dab988e14e97e03433eab5c80c64473d1f4085473"
+     "sha256": "f394b5ce165d13817b5f75acaa85f01a3f193b2d79d56ea803825a5bbc7353e0"
     }
    ]
   }

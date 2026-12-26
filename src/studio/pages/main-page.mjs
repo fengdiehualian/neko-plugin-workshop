@@ -895,17 +895,60 @@ function add(cls,html){const d=document.createElement('div');d.className='msg '+
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 function fmtTok(n){n=n||0;if(n>=10000)return (n/10000).toFixed(1)+'万';if(n>=1000)return (n/1000).toFixed(1)+'k';return ''+n}
 function usageLine(u){if(!u)return'';const out=(u.output||0)+(u.reasoning||0);let s='Token ↑'+fmtTok(u.input)+' ↓'+fmtTok(out);if(u.reasoning)s+=' (含思考 '+fmtTok(u.reasoning)+')';return '<div class="tusage">'+s+'</div>'}
-// 专家团会诊摘要行(历史消息/最终回复渲染用):几位专家参与、都有谁、用时
-function panelLine(p){
-  if(!p||!p.members||!p.members.length)return '';
-  const done=p.members.filter(function(m){return m.status==='done'});
-  if(!done.length){
-    if(p.routed&&!p.skipped)return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 专家团:主脑判断本轮无需会诊 · 用时 '+Math.round((p.ms||0)/1000)+'s</div>';
-    const why=(p.members.find(function(m){return m.err})||{}).err||'上游限流';
-    return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 专家团会诊未完成('+esc(why)+'),主理人直接回答 · 用时 '+Math.round((p.ms||0)/1000)+'s</div>';
+// 专家团会诊摘要行(历史消息/最终回复渲染用):按会诊结局 status 区分 没选专家/全部失败/限流/部分成功/用户停止
+function panelSelMembers(p){return ((p&&p.members)||[]).filter(function(m){return m.status!=='unselected'})}
+function panelWhy(p){
+  if(p&&p.reason)return String(p.reason);
+  const sel=panelSelMembers(p),errs=[];
+  for(let i=0;i < sel.length;i++){const m=sel[i];if((m.status==='error'||m.status==='skipped')&&m.err){const e=String(m.err).replace(/,已跳过$/,'');if(e&&errs.indexOf(e)<0)errs.push(e)}}
+  return errs.slice(0,2).join('、');
+}
+function panelStatusText(p){
+  const ms=(p&&p.members)||[];
+  const sel=panelSelMembers(p);
+  const done=ms.filter(function(m){return m.status==='done'});
+  const failN=Math.max(0,sel.length-done.length);
+  const known={ok:1,partial:1,no_experts:1,all_failed:1,rate_limited:1,deadline:1,stopped:1,no_api:1};
+  let st=(p&&p.status)||'';
+  if(!known[st]){
+    if(!ms.length)st='no_experts';
+    else if(done.length)st=failN>0?'partial':'ok';
+    else if(!sel.length)st='no_experts';
+    else if(p&&p.skipped)st='rate_limited';
+    else st='all_failed';
   }
+  const why=panelWhy(p);
   const names=done.map(function(m){return m.name}).slice(0,4).join('、');
-  return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 专家团会诊: '+done.length+' 位参与'+(done.length?('('+esc(names)+(done.length>4?'…':'')+')'):'')+' · 用时 '+Math.round((p.ms||0)/1000)+'s</div>';
+  const who=done.length?('('+names+(done.length>4?'…':'')+')'):'';
+  if(st==='ok')return '专家团会诊: '+done.length+' 位参与'+who;
+  if(st==='partial')return '专家团会诊: '+done.length+' 位参与'+who+', '+failN+' 位失败'+(why?'('+why+')':'');
+  if(st==='no_experts')return '专家团:'+(why&&why!=='主脑判断本轮无需会诊'?why:'主脑判断本轮无需会诊');
+  if(st==='stopped')return '专家团会诊:用户已停止';
+  if(st==='rate_limited')return '专家团会诊未完成('+(why||'上游限流')+'),主理人直接回答';
+  if(st==='deadline')return '专家团会诊未完成(已到总时限),主理人直接回答';
+  if(st==='no_api')return '专家团会诊未完成(未配置可用的模型服务),主理人直接回答';
+  if(st==='all_failed')return '专家团会诊未完成(全部失败'+(why?':'+why:'')+'),主理人直接回答';
+  return '专家团会诊未完成'+(why?'('+why+')':'')+',主理人直接回答';
+}
+function panelLine(p){
+  if(!p)return '';
+  const ms=p.members||[];
+  if(!ms.length){
+    if(p.status==='no_experts'||p.status==='no_api')return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 '+esc(panelStatusText(p))+'</div>';
+    return '';
+  }
+  return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 '+esc(panelStatusText(p))+' · 用时 '+Math.round((p.ms||0)/1000)+'s</div>';
+}
+// 实时会诊卡:标题与成员列表按进度状态渲染(与 panelLine 共用同一套 status 文案)
+function epHeadText(p){
+  if(!p||p.phase!=='done')return '🧠 专家团会诊中…';
+  const sec=Math.round(((p.finishedAt||0)-(p.startedAt||0))/1000);
+  return '🧠 '+panelStatusText(p)+' · '+sec+'s';
+}
+function epListHtml(p){
+  const ic={queued:'⏳',running:'🔄',done:'✅',error:'⚠️',skipped:'⏭',unselected:'·'};
+  const nm={queued:'排队',running:'进行中',done:'完成',error:'失败',skipped:'跳过',unselected:'未召集'};
+  return ((p&&p.members)||[]).map(function(m){return '<span style="display:inline-block;margin:2px 10px 2px 0'+(m.status==='unselected'?';opacity:.5':'')+'">'+ic[m.status]+' '+esc(m.name)+(m.role?'('+esc(m.role)+')':'')+' · '+nm[m.status]+(m.status==='done'&&m.ms?' '+Math.round(m.ms/1000)+'s':'')+((m.status==='error'||m.status==='skipped')&&m.err?'('+esc(m.err)+')':'')+(m.via&&m.status!=='unselected'?'<span style="opacity:.6">['+esc(m.via)+']</span>':'')+'</span>'}).join('');
 }
 // Build 模式任务收尾:本次已修改的文件(相对路径,时间序;产物另有下载 chip)
 // 改动文件 = 一块列表(不是一堆气泡);每行可点,点名字在资源管理器里定位该文件
@@ -1202,6 +1245,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
   // 注意:专家团状态检查必须与任务提交并行,不能 await 前置——否则冷启动时
   // 读专家包会拖慢每次发送(400ms 内提交测试会误判成没发请求)
   let epCard=null,epTimer=null,taskFinished=false;
+  const epTaskStart=Date.now();
   fetch('/api/experts').then(function(r){return r.json()}).then(function(ex){
     if(!ex||!ex.enabled||taskFinished)return;
     epCard=document.createElement('div');epCard.className='msg bot';epCard.style.maxWidth='100%';
@@ -1210,18 +1254,14 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     epTimer=setInterval(async function(){
       try{
         const p=await(await fetch('/api/expert-progress')).json();
-        if(!p||!p.members||!p.members.length)return;
-        const ic={queued:'⏳',running:'🔄',done:'✅',error:'⚠️',skipped:'⏭',unselected:'·'};
-        const nm={queued:'排队',running:'进行中',done:'完成',error:'失败',skipped:'跳过',unselected:'未召集'};
+        if(taskFinished||!epCard||!p||!p.members||p.phase==='idle')return;
+        // 上一次任务留下的 done 进度(结束时间早于本次提交):不要当成这一轮的结果
+        if(p.phase==='done'&&p.finishedAt&&p.finishedAt < epTaskStart)return;
         const list=epCard.querySelector('.eplist');
-        if(list)list.innerHTML=p.members.map(function(m){return '<span style="display:inline-block;margin:2px 10px 2px 0'+(m.status==='unselected'?';opacity:.5':'')+'">'+ic[m.status]+' '+esc(m.name)+(m.role?'('+esc(m.role)+')':'')+' · '+nm[m.status]+(m.status==='done'&&m.ms?' '+Math.round(m.ms/1000)+'s':'')+((m.status==='error'||m.status==='skipped')&&m.err?'('+esc(m.err)+')':'')+(m.via&&m.status!=='unselected'?'<span style="opacity:.6">['+esc(m.via)+']</span>':'')+'</span>'}).join('');
+        if(list)list.innerHTML=epListHtml(p);
         const head=epCard.querySelector('.ephead');
-        if(head&&p.phase==='running')head.textContent='🧠 专家团会诊中…';
-        if(p.phase==='done'){
-          const doneN=p.members.filter(function(m){return m.status==='done'}).length;
-          if(head)head.textContent=doneN?'🧠 专家团会诊完成 · '+doneN+' 位专家参与 · '+Math.round(((p.finishedAt||0)-(p.startedAt||0))/1000)+'s':'🧠 会诊未完成(上游限流),主理人直接回答';
-          clearInterval(epTimer);epTimer=null;
-        }
+        if(head)head.textContent=epHeadText(p);
+        if(p.phase==='done'){clearInterval(epTimer);epTimer=null;}
         chat.scrollTop=chat.scrollHeight;
       }catch(e){}
     },700);
@@ -1300,6 +1340,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     // 任务已结束却还没点的确认卡:说明服务端已按拒绝兜底,留个明确说法而不是凭空消失
     for(const id in apCards){apSettled(id,'🚫 未确认,已按拒绝处理')}
     if(epTimer){clearInterval(epTimer);epTimer=null;}
+    if(epCard){epCard.remove();epCard=null;} // 任务结束收起实时会诊卡(结果行由 panelLine 渲染,不留「会诊中」残留)
     if(liveThink){liveThink.remove();liveThink=null;}
     refreshList();
     // 只有用户仍停留在发起任务的会话时才把结果渲染进当前聊天区;
@@ -1309,8 +1350,8 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     if(j.compactAfter){const c=j.compactAfter;add('notice','🗜 本轮结束后上下文已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
     if(j.retries&&j.retries.length){add('notice',retryText(j.retries)+(j.ok?'并恢复':'仍未成功'));}
     if(j.approvals&&j.approvals.length){add('notice',apText(j.approvals));}
-    if(j.stopped){add('err','⏹ 已停止');}
-    else if(!j.ok){add('err',errHtml(j.error,j.rawError||j.detail));if(j.reply)add('bot err',esc(j.reply));}
+    if(j.stopped){add('err','⏹ 已停止'+(j.expertPanel?panelLine(j.expertPanel):''));}
+    else if(!j.ok){add('err',errHtml(j.error,j.rawError||j.detail)+(j.expertPanel?panelLine(j.expertPanel):''));if(j.reply)add('bot err',esc(j.reply));}
     else{
       let html='';
       if(j.thinking)html+='<details class="think"><summary>💭 思考过程</summary><div class="tbody">'+esc(j.thinking)+'</div></details>';
@@ -1326,7 +1367,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     }
     if(j&&j.usage){ctxUsed=(j.usage.input||0)+(j.usage.output||0);updateCtxBar();}
   }catch(err){
-    taskFinished=true;clearInterval(pollTimer);if(epTimer){clearInterval(epTimer);epTimer=null;}if(tyTimer){clearInterval(tyTimer);tyTimer=null}
+    taskFinished=true;clearInterval(pollTimer);if(epTimer){clearInterval(epTimer);epTimer=null;}if(epCard){epCard.remove();epCard=null;}if(tyTimer){clearInterval(tyTimer);tyTimer=null}
     ty.remove();if(liveThink)liveThink.remove();
     // 断网优先说人话:fetch 的网络层失败抛 TypeError(「Failed to fetch」),navigator.onLine=false 也是断网铁证
     if((err&&err instanceof TypeError)||navigator.onLine===false){add('err',errHtml('网络连接断了:检查 Wi-Fi 或代理后点重试',''))}

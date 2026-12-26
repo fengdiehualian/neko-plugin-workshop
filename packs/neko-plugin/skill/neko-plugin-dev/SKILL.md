@@ -166,6 +166,7 @@ class MyPlugin(NekoPluginBase):
 - **消息推送 v2**:`self.push_message(source=..., visibility=["chat","hud"], ai_behavior="respond"|"read", parts=[{"type":"text","text":...}], priority=N)` → 返回 TypedDict,判 `result.get("submitted")`。定时提醒类必须有防重复状态机(`market-examples/sys_monitor/`)。
 - **联网**:`httpx.AsyncClient(timeout=30)` 异步调用,禁止阻塞式 requests(`market-examples/tavily_search/`)。
 - **存储**:`self.data_path("x.json")` 持久数据 / `self.cache_path(...)` 缓存 / `self.store` 键值存储(plugin.toml 开 `[plugin.store] enabled=true`)。
+- **模型网关**:`client = await self.ctx.models.get_client()` → `await client.chat.completions.create(model="<用途名>", messages=[...], max_completion_tokens=400)`。`model` 填 plugin.toml `[plugin.models.<用途名>]` 声明的用途名(不是真实模型名),同时在 plugin.toml 写 `[permissions.require]` 的 `"plugin_sdk.models:invoke"`;`client` 在用到模型的函数里现取,不存进 `self`,也不关闭。`model-403` 是用途名没声明或对不上(`model_usage_not_declared`),或用户没绑定模型(`model_usage_not_bound`),不是插件缺 API key;详见 `sdk-reference.md`。
 - **静态 UI**:`self.register_static_ui("static")` 挂插件自带网页;TSX 面板走 plugin.toml `[[plugin.ui.panel]]`。详见 `hosted-ui.md`。
 
 ## 工作流(本工坊)

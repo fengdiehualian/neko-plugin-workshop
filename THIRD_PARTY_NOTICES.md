@@ -390,19 +390,18 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 | 文件 | 字节 | SHA-256(现算) |
 |---|---|---|
 | `experts/neko-plugin-ops/references/neko-market-patterns.md` | 4548 | `3d894196387c8d073d24e3f5ad1c2a5c7754f09a4bd6157d658a5ead1fd97d4b` |
-| `experts/neko-plugin-ops/references/neko-sources.md` | 4321 | `f1141873df69bd9fdf0587fcb0ee70c00758f10e36758dd6d4cef7515c318d8c` |
-| `experts/neko-plugin-ops/references/plugin-system-prompt-template.md` | 4591 | `9cac202208b9f5478e8e0c9df62f9061f6f504b57f4d41d8d41471605a87a617` |
-| `experts/neko-plugin-ops/references/system.llm` | 50125 | `82e012e0c7510af66e7b690370e1c8e79ff38b0bcd892f5e5adcb199d7a6d9d1` |
-| `experts/neko-plugin-ops/agents/neko-architect.md` | 2753 | `c367d8506c199c92448c40a6adf08c7ad9cf82560a049cdadb2b514436e56cbb` |
-| `experts/neko-plugin-ops/agents/neko-planner.md` | 2003 | `4a87cb708e41e7a5f54fdd97d8abcb4e6838d4e3fb35019f96869f3c5fc27664` |
-| `experts/neko-plugin-ops/agents/neko-plugin-dev.md` | 3395 | `c0db54c42b2c477605a21d293d3bb744c012e142964fddfa277a08271fecf34f` |
-| `experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md` | 10634 | `4458b3af1fcdb944c0ce252d7125f50c01408a90f572820a360c4705482e3951` |
-| `experts/neko-plugin-ops/agents/neko-reliability.md` | 2548 | `58fdd8f5889f2f04614930bbe00ad4c7d3ed44ebaa1e9fadee93f111f1504ad3` |
-| `experts/neko-plugin-ops/agents/neko-reviewer.md` | 2154 | `77b90e84aabbe1f54f848899183c9af28e1e1f62ebe0097db2afdca10dab499f` |
-| `experts/neko-plugin-ops/agents/neko-security.md` | 3021 | `80a31c167b55ba0324ea643bc9ecedd1a35b5bbb0875cab1344b4f5a14251770` |
-| `experts/neko-plugin-ops/agents/neko-simplifier.md` | 2188 | `9f67f564b5b9d5038bfb32345b46ae76e8db81591f53574e290689941c533e26` |
-| `experts/neko-plugin-ops/agents/neko-skill-ops.md` | 2173 | `f004b13e529006f4cd0e236775471646f94e2896c4eb91ccab9f662a6e8966cb` |
-| `experts/neko-plugin-ops/agents/neko-tdd.md` | 2063 | `ab9e0d088d0330aaa143403dab988e14e97e03433eab5c80c64473d1f4085473` |
+| `experts/neko-plugin-ops/references/neko-sources.md` | 4757 | `a8a706e36ff829b33daafb92b45df538bdb682adca76a3540c057bfd5b18a16a` |
+| `experts/neko-plugin-ops/references/plugin-system-prompt-template.md` | 5912 | `fd989713804d3e4f3ea806cc5d7a57d4494c9dd1c3f4c1e2ba8f4ab86de71b7e` |
+| `experts/neko-plugin-ops/agents/neko-architect.md` | 2691 | `ca33e5cd621e2f1c7b44c09ceea49320e09ffa320aa4dff6e02079d344f4283a` |
+| `experts/neko-plugin-ops/agents/neko-planner.md` | 1941 | `efef58239d5b3d22d205f0c09756d03f726173fef2f87f174ed56c1ffbe8196e` |
+| `experts/neko-plugin-ops/agents/neko-plugin-dev.md` | 4144 | `a02138505065d43302eced33279420ae86e6682a3cdb6caa121e7942e371c427` |
+| `experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md` | 9348 | `2e53ef7cccb5751c7bdcbdb96aa4efa574cf892392aa0b4e37331830af0a75bd` |
+| `experts/neko-plugin-ops/agents/neko-reliability.md` | 2486 | `4c9419bbd781fa0e2c9316dd0571d1a929b00bfbae2ee21a9d2970492368941c` |
+| `experts/neko-plugin-ops/agents/neko-reviewer.md` | 2092 | `46f1d6f4cce566f276ade70baa26c5e38720ad838897a0dbc50807b10f420b97` |
+| `experts/neko-plugin-ops/agents/neko-security.md` | 2959 | `108f32dfbd8bbee75bde2cb3d327a3c8c11d2a600ff03ee88b9c8f02c7f746be` |
+| `experts/neko-plugin-ops/agents/neko-simplifier.md` | 2126 | `35234fff26866a10f8bf5e3c1038b1b37e5f13454736eb32d901680aa5bf919f` |
+| `experts/neko-plugin-ops/agents/neko-skill-ops.md` | 2111 | `1a44378f184f9c00a4b94a1ba480c51e3172611c81afdf1a281f56059de0f212` |
+| `experts/neko-plugin-ops/agents/neko-tdd.md` | 2001 | `f394b5ce165d13817b5f75acaa85f01a3f193b2d79d56ea803825a5bbc7353e0` |
 
 
 ## 5. 本仓库生成物
@@ -443,4 +442,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-12-19
+生成于:2026-12-26

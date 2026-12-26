@@ -361,6 +361,34 @@ python_env = unwrap_or(await self.system_info.get_python_env(), {})
 | `ctx.logger` | `Logger` | 日志记录器实例 |
 | `ctx.bus` | `SdkBusContext` | 宿主状态的 read/watch 门面 |
 | `ctx.metadata` | `dict` | 插件元数据 |
+| `ctx.models` | 模型网关 | 用 `await self.ctx.models.get_client()` 现取客户端，见下方「模型网关（ctx.models）」 |
+
+### 模型网关（ctx.models）
+
+插件通过宿主模型网关调用模型。出处：N.E.K.O 仓库 `docs/zh-CN/plugins/models.md` 与 `plugin/sdk/shared/core/models.py`。
+
+```python
+client = await self.ctx.models.get_client()
+response = await client.chat.completions.create(
+    model="summary",
+    messages=[...],
+    max_completion_tokens=400,
+)
+```
+
+- `model` 填 `plugin.toml` 里声明的**用途名**（如 `"summary"`），不是真实模型名。
+- `plugin.toml` 要声明用途与调用权限（完整字段见 [插件配置](./plugin-toml)）：
+
+  ```toml
+  [plugin.models.summary]
+  label = "总结文章"
+
+  [permissions.require]
+  "plugin_sdk.models:invoke" = { reason = "总结你给的文章" }
+  ```
+
+- `client` 在用到模型的函数里现取，**不存进 `self`**，也**不关闭**。
+- `model-403` 的原因是用途名没声明或对不上（`model_usage_not_declared`），或用户没绑定模型（`model_usage_not_bound`）——不是插件缺 API key。
 
 ### Bus 与 Memory
 

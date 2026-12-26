@@ -8545,7 +8545,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       } finally { await settle(s); await s.stop() }
     }, 180000)
 
-    pyTest("44g 说明超过 500 字的部署(假 forge 的 fail-doctor-long 标记):诊断 detailCut=true、detail 是 500 字 +「…」;点「🛠 让 AI 帮我修（部署）」的预览正文里,说明围栏之后带「注意:这段说明工坊只带了前 500 字,后面没有了。」,说明里没有第 500 字之后的尾巴", async () => {
+    pyTest("44g 说明超过 500 字的部署(假 forge 的 fail-doctor-long 标记):诊断 detailCut=true、detail 是 500 字 +「…」;点「🛠 让 AI 帮我修（部署）」的预览正文里,说明围栏之后带「注意:这段说明只带了开头部分（最多 500 字），后面没有了。」,说明里没有第 500 字之后的尾巴", async () => {
       needPython()
       const s = await startStudio({ sandboxConfig: { mode: "cloned" }, stubTools: true })
       try {
@@ -8585,7 +8585,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(lines[headAt + 1]).toBe('"""')
         expect(lines[headAt + 2]).toBe(doc.detail)
         expect(lines[headAt + 3]).toBe('"""')
-        expect(lines[headAt + 4]).toBe("注意:这段说明工坊只带了前 500 字,后面没有了。")
+        expect(lines[headAt + 4]).toBe("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
         expect(lines[headAt + 2]).not.toContain("TAIL_500_后面还有内容")
         expect(lines.at(-1)).toBe(SETUP_LAST)
         // 放进输入框照常;除了开始部署那一次 POST,没有别的 POST、没有发任务
@@ -8596,7 +8596,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       } finally { await settle(s); await s.stop() }
     }, 180000)
 
-    pyTest("44h 说明里带假密钥的部署(在实例的假 forge 里补 fail-doctor-secret 标记,真实链路):公开 run 的 plan detail 不含明文、网址 userinfo 整段换成 <已隐去>、用户名照旧保留;诊断与预览正文里用户名换成 <用户>,预览提醒条照旧;另一段 fail-doctor-secret500 钉住钉版同款 _short(500) 预截断的残余行为(半截 userinfo 工坊侧认不出)", async () => {
+    pyTest("44h 说明里带假密钥的部署(在实例的假 forge 里补 fail-doctor-secret 标记,真实链路):公开 run 的 plan detail 不含明文、网址 userinfo 整段换成 <已隐去>、用户名照旧保留;诊断与预览正文里用户名换成 <用户>,预览提醒条照旧;另一段 fail-doctor-secret500 走钉版同款 _short(500) 预截断:末尾残缺的 userinfo 整段换成 <已隐去>、detailCut 按抹尾前原文仍为 true、预览里提示只带了开头部分", async () => {
       needPython()
       const s = await startStudio({ sandboxConfig: { mode: "cloned" }, stubTools: true })
       try {
@@ -8650,7 +8650,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(nonGet(w)).toEqual([{ url: SETUP, method: "POST" }])
         rmSync(join(s.root, "fail-doctor-secret"))
 
-        // 2) 钉版同款 _short(500) 预截断:事件到手时已是 500 字 +「…」,网址 userinfo 被切成半截、没有 @ —— 工坊侧认不出来,钉住已知限制
+        // 2) 钉版同款 _short(500) 预截断:事件到手时已是 500 字 +「…」,网址 userinfo 被切成半截、没有 @ —— 工坊侧在脱敏前认出上游截断,把末尾残缺凭据整段换成 <已隐去>
         touch(join(s.root, "fail-doctor-secret500"))
         await w.inst.sbSetupStart()
         await drain(w, 60000)
@@ -8659,23 +8659,23 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(runRes2.status).toBe(200)
         const runJson2 = await runRes2.json() as Rec
         const runDoc2 = (runJson2.run.plan as Rec[]).find((x) => x.name === "doctor")!
-        // 上游截断留下的半截 userinfo(没有 @mirror)原样留着;工坊仍换掉认得出的 KEY=值 赋值
+        // 上游截断留下的半截 userinfo 整段换成 <已隐去>;工坊仍换掉认得出的 KEY=值 赋值
         expect(runDoc2.detail).toContain('OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>"')
-        expect(runDoc2.detail).toContain("https://bob:SI_SECRE…")
-        expect(runDoc2.detail).not.toContain("SI_SECRET_PW")
-        expect(runDoc2.detail.endsWith("…")).toBe(true)
+        expect(runDoc2.detail.endsWith("<已隐去>")).toBe(true)
+        for (const bad of ["https://bob", "SI_SECRET", "SI_SECRE", "bob:"]) expect(runDoc2.detail, "公开 run 不该有:" + bad).not.toContain(bad)
+        expect(runDoc2.detail.length).toBeLessThanOrEqual(500)
         const res2 = await s.get(SETUP_DIAG_PATH, true)
         expect(res2.status).toBe(200)
         const diag2 = (await res2.json() as Rec).diag as Rec
         const doc2 = (diag2.verdict.plan as Rec[]).find((x) => x.name === "doctor")!
         expect(doc2.detail).toBe(runDoc2.detail)
-        // 脱敏变短之后不到 500 字:detailCut=false,预览正文里没有「只带了前 500 字」那句(尾部仍有 forge 的「…」)
-        expect(doc2.detail.length).toBeLessThanOrEqual(500)
-        expect(doc2.detailCut).toBe(false)
+        // detailCut 按抹尾前的原文算:原文 501 字,抹尾+脱敏变短之后仍是 true
+        expect(doc2.detailCut).toBe(true)
         await setupFixBtn(w)!.onclick!(); await waitIdle(w)
         body = previewText(w)!
-        expect(body).toContain("https://bob:SI_SECRE…")
-        expect(body).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+        expect(body).toContain(doc2.detail)
+        expect(body).toContain("注意:这段说明只带了开头部分（最多 500 字），后面没有了。")
+        for (const bad of ["https://bob", "SI_SECRET", "SI_SECRE", "bob:"]) expect(body, "预览正文不该有:" + bad).not.toContain(bad)
         expect(previewNotes(w)).toEqual([SETUP_FIX_FIRST, SETUP_DIAG, SETUP_MASK, SETUP_FIX_LAST])
         expect(nonGet(w)).toEqual([{ url: SETUP, method: "POST" }, { url: SETUP, method: "POST" }])
       } finally { await settle(s); await s.stop() }

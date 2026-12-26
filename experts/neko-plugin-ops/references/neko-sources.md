@@ -1,6 +1,6 @@
 # N.E.K.O 官方源（插件开发研究）
 
-> 专家团做 N.E.K.O 插件开发研究时的**权威上游源**。研究需求优先查本文档定的官方源，再结合本地 `neko-plugin-sdk` skill。结论须可溯源；官方文档与本地 SDK 冲突时，以上游文档为准（并记录差异）。
+> 专家团做 N.E.K.O 插件开发研究时的**权威上游源**。研究需求优先查本文档定的官方源，再结合本地 `neko-plugin-dev` skill（含官方 SDK 文档快照）。结论须可溯源；官方文档与本地 SDK 冲突时，以上游文档为准（并记录差异）。
 
 ## 1. 源码仓库
 - **仓库**：https://github.com/Project-N-E-K-O/N.E.K.O
@@ -11,6 +11,7 @@
   - 环境变量：`PLUGIN_CONFIG_ROOT`、`PLUGIN_PACKAGES_ROOT`、`PACKAGE_PROFILES_ROOT`
   - 依赖隔离在 `vendor/`
   - `docs/development` 与 `docs/<lang>/guide` 开发指南
+  - 模型网关：`docs/zh-CN/plugins/models.md`、`plugin/sdk/shared/core/models.py`（`plugin.models` 用途声明与 `ctx.models.get_client()` 调用）
   - 门禁契约：`InstanceAccessMiddleware`（所有服务须遵循，有静态契约测试）
 
 ## 2. 开发者文档（中文站）
@@ -25,7 +26,7 @@
   - API Provider 配置：https://project-neko.online/zh-CN/config/api-providers
 
 ## 3. 本地 SDK 参考
-- `neko-plugin-sdk` skill（本机）：`plugin.toml`、NekoPluginBase、装饰器（`@plugin_entry` / `@lifecycle` / `@timer_interval` / `@message` / `@llm_tool`）、`Ok` / `Err` 结果类型、stub-SDK 测试模式、常见故障 `entry-404` / `startup-failed` / `model-403`。
+- `neko-plugin-dev` skill（本机，含官方 SDK 文档快照）：`plugin.toml`、NekoPluginBase、装饰器（`@plugin_entry` / `@lifecycle` / `@timer_interval` / `@message` / `@llm_tool`）、`Ok` / `Err` 结果类型、stub-SDK 测试模式、常见故障 `entry-404` / `startup-failed` / `model-403`、模型网关 `ctx.models.get_client()`（`model` 填 `plugin.toml` `[plugin.models.<用途名>]` 里声明的用途名；出处：N.E.K.O 仓库 `docs/zh-CN/plugins/models.md`、`plugin/sdk/shared/core/models.py`）。
 
 ## 4. 实战工作坊（补充源）
 - **仓库**：https://github.com/addsas222/neko-plugin-workshop —— N.E.K.O. 插件工坊（一句话生成猫娘计划插件的 AI 工坊；MIT，Owner fengdiehualian）。

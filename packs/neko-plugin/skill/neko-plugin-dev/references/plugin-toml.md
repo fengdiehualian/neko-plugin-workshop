@@ -183,6 +183,25 @@ enabled = true
 
 ---
 
+### `[plugin.models.<用途名>]` 与 `[permissions.require]` — 调用宿主模型
+
+插件通过宿主模型网关调用模型时，在 `plugin.toml` 声明用途名与调用权限（出处：N.E.K.O 仓库 `docs/zh-CN/plugins/models.md`、`plugin/sdk/shared/core/models.py`）：
+
+```toml
+[plugin.models.summary]
+label = "总结文章"
+
+[permissions.require]
+"plugin_sdk.models:invoke" = { reason = "总结你给的文章" }
+```
+
+- `model` 参数填这里声明的**用途名**（如 `"summary"`），不是真实模型名。
+- 调用方式见 [SDK 参考](./sdk-reference) 的「模型网关（ctx.models）」：`client = await self.ctx.models.get_client()`，在用到模型的函数里现取，不存进 `self`，也不关闭。
+- `model-403` 的原因是用途名没声明或对不上（`model_usage_not_declared`），或用户没绑定模型（`model_usage_not_bound`）——不是插件缺 API key。
+- `permissions` 不是顶层必填项；`plugin.toml` 必填字段只有 `id` / `name` / `version` / `entry`。
+
+---
+
 ### `[plugin.ui]` — 自定义界面
 
 ```toml

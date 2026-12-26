@@ -18,7 +18,7 @@
 - 宿主发生破坏性变更，要给插件机队做体检。
 
 N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有 profile 时，
-先在正典里按 `references/profile-template.md` 做契约调研，能力面只许 `[FACT]` 或 `[未核验]`。
+先在正典里按 `references/profile-template.md` 做契约调研，能力面只写已核实的结论或标「未核验」。
 
 ## 怎么走
 

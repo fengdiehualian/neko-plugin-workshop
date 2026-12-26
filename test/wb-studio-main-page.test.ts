@@ -206,7 +206,7 @@ class Doc {
 
 /** 从主页脚本里原样抠出 form.onsubmit=async e=>{...}; 放在一个带 with(scope) 的幽灵作用域里求值:
  *  函数体里读写的页面级变量(t/b/stopbtn/curSession/pendingFiles...)都落在 scope 上,别的状态照常。 */
-function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>) {
+function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, overrides: Rec = {}) {
   const a = MAIN_SCRIPT.indexOf("form.onsubmit=async e=>{")
   const b = MAIN_SCRIPT.indexOf("// 回车发送(", a)
   if (a < 0 || b < a) throw new Error("找不到 form.onsubmit")
@@ -249,6 +249,7 @@ function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>) {
     renderAttach: () => {},
     refreshList: () => {},
     loadCurrent: () => {},
+    ...overrides,
   }
   const fn = new Function(
     "document", "fetch", "navigator", "setInterval", "clearInterval", "setTimeout", "clearTimeout", "FileReader", "__scope",
@@ -344,6 +345,296 @@ describe("form.onsubmit 收尾(K03)", () => {
     expect(rt.messages.map((m) => m.cls)).toEqual(["err"])
     expect(rt.messages[0].html).toContain("太大")
     expect(f.calls).not.toContain("/api/task")
+  })
+})
+
+// ---------------------------------------------------------------- 专家团会诊状态渲染(1-3)
+
+/** 从主页脚本里原样抠出 panelLine/panelStatusText/epHeadText/epListHtml 这几个纯渲染函数 */
+function panelRuntime() {
+  const a = MAIN_SCRIPT.indexOf("function panelSelMembers(")
+  const b = MAIN_SCRIPT.indexOf("// Build 模式任务收尾", a)
+  if (a < 0 || b < a) throw new Error("找不到专家团会诊摘要/实时卡渲染函数")
+  const src = MAIN_SCRIPT.slice(a, b)
+  const esc = (s: any) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  const fn = new Function("esc", src + "\nreturn {panelStatusText,panelWhy,panelLine,epHeadText,epListHtml};")
+  return fn(esc) as Rec
+}
+
+const pMem = (id: string, name: string, status: string, extra: Rec = {}): Rec => ({
+  id, name, role: "", status, ms: 0, err: "", via: "", ...extra,
+})
+const pBase = (extra: Rec): Rec => ({
+  status: "ok", reason: "", selected: 0, done: 0, failed: 0, ms: 2500, skipped: false, routed: false, members: [], ...extra,
+})
+
+describe("专家团会诊状态渲染(1-3)", () => {
+  const { panelLine, panelStatusText, panelWhy, epHeadText, epListHtml } = panelRuntime()
+  const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
+
+  test("ok:显示参与人数与名单,不说无需会诊", () => {
+    const p = pBase({
+      status: "ok", selected: 2, done: 2, failed: 0, routed: true, ms: 3000,
+      members: [pMem("neko-tdd", "云测", "done", { ms: 1200 }), pMem("neko-security", "云安", "done", { ms: 1500 })],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("专家团会诊: 2 位参与(云测、云安)")
+    expect(h).toContain("用时 3s")
+    expect(h).not.toContain("无需会诊")
+    expect(h).not.toContain("未完成")
+  })
+
+  test("partial:显示参与/失败人数与失败原因(部分成功)", () => {
+    const p = pBase({
+      status: "partial", reason: "上游限流", selected: 2, done: 1, failed: 1, routed: true,
+      members: [
+        pMem("neko-tdd", "云测", "done", { ms: 900 }),
+        pMem("neko-security", "云安", "error", { err: "上游限流", via: "主力号 · m" }),
+        pMem("neko-architect", "云远", "unselected", { err: "本次未召集" }),
+      ],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("1 位参与(云测)")
+    expect(h).toContain("1 位失败(上游限流)")
+    expect(h).not.toContain("无需会诊")
+  })
+
+  test("no_experts:主脑真的一个都没选时才显示无需会诊", () => {
+    const p = pBase({
+      status: "no_experts", reason: "主脑判断本轮无需会诊", selected: 0, done: 0, failed: 0, routed: false, ms: 1200,
+      members: [pMem("neko-tdd", "云测", "unselected", { err: "本次未召集" }), pMem("neko-security", "云安", "unselected", { err: "本次未召集" })],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("主脑判断本轮无需会诊")
+    expect(h).toContain("用时 1s")
+    expect(h).not.toContain("未完成")
+  })
+
+  test("all_failed:全部失败显示原因,不显示成无需会诊,也不拿 unselected 的「本次未召集」当原因", () => {
+    const p = pBase({
+      status: "all_failed", reason: "响应超时、连接失败", selected: 2, done: 0, failed: 2, routed: true,
+      members: [
+        pMem("neko-tdd", "云测", "unselected", { err: "本次未召集" }),
+        pMem("neko-security", "云安", "error", { err: "响应超时" }),
+        pMem("neko-architect", "云远", "error", { err: "连接失败" }),
+      ],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("专家团会诊未完成(全部失败:响应超时、连接失败),主理人直接回答")
+    expect(h).not.toContain("无需会诊")
+    expect(h).not.toContain("主脑判断")
+    expect(h).not.toContain("本次未召集")
+  })
+
+  test("rate_limited:1 位限流也显示限流,不显示成无需会诊", () => {
+    const p = pBase({
+      status: "rate_limited", reason: "上游限流", selected: 1, done: 0, failed: 1, routed: true,
+      members: [
+        pMem("neko-tdd", "云测", "error", { err: "上游限流" }),
+        pMem("neko-security", "云安", "unselected", { err: "本次未召集" }),
+      ],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("专家团会诊未完成(上游限流),主理人直接回答")
+    expect(h).not.toContain("无需会诊")
+  })
+
+  test("deadline:到达总时限显示已到总时限,不是时间预算用尽,也不是无需会诊", () => {
+    const p = pBase({
+      status: "deadline", reason: "已到总时限", selected: 2, done: 0, failed: 2, routed: true,
+      members: [pMem("neko-tdd", "云测", "skipped", { err: "已到总时限,已跳过" }), pMem("neko-security", "云安", "skipped", { err: "已到总时限,已跳过" })],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("专家团会诊未完成(已到总时限),主理人直接回答")
+    expect(h).not.toContain("时间预算用尽")
+    expect(h).not.toContain("无需会诊")
+  })
+
+  test("stopped:用户停止显示用户已停止,不是时间预算用尽,也不说主理人直接回答", () => {
+    const p = pBase({
+      status: "stopped", reason: "用户已停止", selected: 2, done: 0, failed: 2, routed: true,
+      members: [
+        pMem("neko-tdd", "云测", "skipped", { err: "用户已停止" }),
+        pMem("neko-security", "云安", "skipped", { err: "用户已停止" }),
+        pMem("neko-architect", "云远", "unselected", { err: "本次未召集" }),
+      ],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("专家团会诊:用户已停止")
+    expect(h).not.toContain("时间预算用尽")
+    expect(h).not.toContain("主理人直接回答")
+    expect(h).not.toContain("无需会诊")
+  })
+
+  test("no_api:未配置可用模型服务显示未配置,不显示成无需会诊", () => {
+    const p = pBase({
+      status: "no_api", reason: "未配置可用的模型服务", selected: 0, done: 0, failed: 0,
+      members: [pMem("neko-tdd", "云测", "skipped", { err: "未配置可用的模型服务" })],
+    })
+    const h = panelLine(p)
+    expect(h).toContain("未配置可用的模型服务")
+    expect(h).not.toContain("无需会诊")
+  })
+
+  test("没有可用专家成员(空成员表,status=no_experts):仍显示说明行", () => {
+    const h = panelLine(pBase({ status: "no_experts", reason: "没有可用的专家成员", members: [] }))
+    expect(h).toContain("专家团:没有可用的专家成员")
+    expect(h).not.toContain("主脑判断本轮无需会诊")
+  })
+
+  test("历史消息没带 status(旧格式):原因只从 selected 成员取,不把 unselected 的「本次未召集」当原因", () => {
+    const legacy = {
+      ms: 1000, routed: true, skipped: false,
+      members: [
+        pMem("neko-tdd", "云测", "unselected", { err: "本次未召集" }),
+        pMem("neko-security", "云安", "error", { err: "响应超时" }),
+      ],
+    }
+    const h = panelLine(legacy)
+    expect(h).toContain("全部失败:响应超时")
+    expect(h).not.toContain("本次未召集")
+    expect(h).not.toContain("无需会诊")
+    expect(panelWhy(legacy)).toBe("响应超时")
+    expect(panelWhy({ members: [pMem("a", "甲", "unselected", { err: "本次未召集" }), pMem("b", "乙", "error", { err: "连接失败" })] })).toBe("连接失败")
+  })
+
+  test("实时卡:标题按状态渲染,0 位成功时不再硬编码上游限流", () => {
+    expect(epHeadText({ phase: "running", members: [] })).toBe("🧠 专家团会诊中…")
+    const failed = pBase({
+      phase: "done", status: "all_failed", reason: "响应超时", selected: 2, done: 0, failed: 2,
+      startedAt: 1000, finishedAt: 3500,
+      members: [pMem("neko-tdd", "云测", "error", { err: "响应超时" }), pMem("neko-security", "云安", "error", { err: "响应超时" })],
+    })
+    const hf = epHeadText(failed)
+    expect(hf).toContain("全部失败:响应超时")
+    expect(hf).toContain("3s")
+    expect(hf).not.toContain("上游限流")
+    const partial = pBase({
+      phase: "done", status: "partial", reason: "上游限流", selected: 2, done: 1, failed: 1, startedAt: 1000, finishedAt: 4000,
+      members: [pMem("neko-tdd", "云测", "done", { ms: 800 }), pMem("neko-security", "云安", "error", { err: "上游限流" })],
+    })
+    expect(epHeadText(partial)).toContain("1 位参与(云测), 1 位失败(上游限流)")
+    expect(epHeadText(partial)).toContain("3s")
+    expect(epHeadText(pBase({ phase: "done", status: "stopped", reason: "用户已停止", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "skipped", { err: "用户已停止" })] }))).toContain("用户已停止")
+    expect(epHeadText(pBase({ phase: "done", status: "no_experts", reason: "主脑判断本轮无需会诊", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "unselected", { err: "本次未召集" })] }))).toContain("主脑判断本轮无需会诊")
+    expect(epHeadText(pBase({ phase: "done", status: "deadline", reason: "已到总时限", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "skipped", { err: "已到总时限,已跳过" })] }))).toContain("已到总时限")
+    expect(epHeadText(pBase({ phase: "done", status: "rate_limited", reason: "上游限流", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "error", { err: "上游限流" })] }))).toContain("上游限流")
+    expect(epHeadText(pBase({ phase: "done", status: "no_api", reason: "未配置可用的模型服务", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "skipped", { err: "未配置可用的模型服务" })] }))).toContain("未配置可用的模型服务")
+  })
+
+  test("实时卡成员列表:未召集不显示 err,失败/跳过显示原因", () => {
+    const p = pBase({
+      members: [
+        pMem("neko-tdd", "云测", "done", { ms: 3000, via: "主力号 · m" }),
+        pMem("neko-security", "云安", "error", { err: "上游限流", via: "主力号 · m" }),
+        pMem("neko-architect", "云远", "skipped", { err: "用户已停止", via: "跟随默认" }),
+        pMem("neko-reviewer", "云严", "unselected", { err: "本次未召集" }),
+      ],
+    })
+    const h = epListHtml(p)
+    expect(h).toContain("云测")
+    expect(h).toContain("完成 3s")
+    expect(h).toContain("(上游限流)")
+    expect(h).toContain("(用户已停止)")
+    expect(h).not.toContain("(本次未召集)")
+  })
+
+  test("panelStatusText 不依赖成员列表也能按 status 给出正确文案", () => {
+    expect(panelStatusText(pBase({ status: "stopped", members: [] }))).toBe("专家团会诊:用户已停止")
+    expect(panelStatusText(pBase({ status: "rate_limited", members: [] }))).toBe("专家团会诊未完成(上游限流),主理人直接回答")
+    expect(panelStatusText(pBase({ status: "all_failed", members: [] }))).toBe("专家团会诊未完成(全部失败),主理人直接回答")
+  })
+
+  test("任务被用户停止:错误气泡除「⏹ 已停止」外还显示专家团用户已停止(不是时间预算用尽)", async () => {
+    const mt = panelRuntime()
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") return jsonResponse({
+        ok: false, stopped: true, error: "任务已停止",
+        expertPanel: pBase({
+          status: "stopped", reason: "用户已停止", selected: 1, done: 0, failed: 1, ms: 2100, routed: true,
+          members: [pMem("neko-tdd", "云测", "skipped", { err: "用户已停止" }), pMem("neko-security", "云安", "unselected", { err: "本次未召集" })],
+        }),
+      })
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, { panelLine: mt.panelLine })
+    rt.scope.t.value = "做个插件"
+    await run(rt)
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "err"])
+    expect(rt.messages[1].html).toContain("⏹ 已停止")
+    expect(rt.messages[1].html).toContain("用户已停止")
+    expect(rt.messages[1].html).not.toContain("时间预算用尽")
+    expect(rt.messages[1].html).not.toContain("无需会诊")
+  })
+
+  test("最终回复带 all_failed 结局:渲染未完成原因,不显示成无需会诊", async () => {
+    const mt = panelRuntime()
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") return jsonResponse({
+        ok: true, reply: "主理人直接回答", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 },
+        expertPanel: pBase({
+          status: "all_failed", reason: "响应超时", selected: 2, done: 0, failed: 2, routed: true,
+          members: [pMem("neko-tdd", "云测", "error", { err: "响应超时" }), pMem("neko-security", "云安", "error", { err: "响应超时" })],
+        }),
+      })
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, { panelLine: mt.panelLine })
+    rt.scope.t.value = "做个插件"
+    await run(rt)
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "ok"])
+    expect(rt.messages[1].html).toContain("全部失败:响应超时")
+    expect(rt.messages[1].html).not.toContain("无需会诊")
+  })
+
+  test("专家团实时卡:任务结束后收起不残留,也不再轮询会诊进度", async () => {
+    const taskD = deferred<any>()
+    const calls: string[] = []
+    const rt = submitRuntime(async (url: string) => {
+      calls.push(String(url))
+      if (url === "/api/task") return taskD.promise
+      if (url === "/api/experts") return jsonResponse({ enabled: true })
+      if (url === "/api/expert-progress") return jsonResponse({ phase: "running", status: "running", startedAt: Date.now(), finishedAt: 0, members: [] })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    })
+    rt.scope.t.value = "做个插件"
+    const p = run(rt)
+    await flush()
+    // 任务进行中:实时会诊卡挂在聊天区
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+    taskD.resolve(jsonResponse({ ok: true, reply: "完成!", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
+    await p
+    // 任务结束:实时卡被收起,不留「会诊中」残留
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+    const epCalls = calls.filter((u) => u === "/api/expert-progress").length
+    await sleep(850)
+    expect(calls.filter((u) => u === "/api/expert-progress").length, "任务结束后不该继续轮询会诊进度").toBe(epCalls)
+  })
+
+  test("专家团实时卡:任务出错(断网)时同样收起,不残留", async () => {
+    const taskD = deferred<any>()
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") return taskD.promise
+      if (url === "/api/experts") return jsonResponse({ enabled: true })
+      if (url === "/api/expert-progress") return jsonResponse({ phase: "running", status: "running", startedAt: Date.now(), finishedAt: 0, members: [] })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    })
+    rt.scope.t.value = "做个插件"
+    const p = run(rt)
+    await flush()
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+    taskD.reject(new TypeError("Failed to fetch"))
+    await p
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "err"])
   })
 })
 

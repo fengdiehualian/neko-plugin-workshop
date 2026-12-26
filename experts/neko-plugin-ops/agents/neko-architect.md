@@ -39,8 +39,8 @@ maxTurns: 60
 - 设计前先查官方源（见 `references/neko-sources.md`：仓库 + 文档 `project-neko.online/zh-CN/` 的架构/智能体框架/插件 SDK 页），以官方架构与插件契约为准。
 - 设计插件结构前先看 `references/neko-market-patterns.md` 的市场惯用法（双注册 / httpx 异步联网 / 定时防重复状态机 / 持久化选择），避免脱离真实插件范式。
 
-## 团队宪法引用
-本团升级版执行型助手宪法（结论先行 + 证据分级 [FACT/INFERENCE/GUESS/VALUE JUDGMENT] + 占位符询问 + 完整可运行交付 + 工具面探测）见主理人文档与 `references/system.llm`，本成员产出须遵循。
+## 团队总原则
+本成员产出遵循主理人文档里的「团队总原则」：先说结论、没把握就说明、不编造、代码完整可运行、调用宿主能力前先查证、不迎合。
 
 ## 回传要求
 用 SendMessage 把设计方案、图路径、深化建议原文回传主理人（neko-plugin-ops-team-lead）。

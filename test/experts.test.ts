@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   EXPERTS_DIR,
   loadExperts,
@@ -9,6 +11,8 @@ import {
   validateExpertManifest,
 } from "../src/index"
 
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const SKILL_DIR = join(ROOT, "packs", "neko-plugin", "skill", "neko-plugin-dev")
 const temps: string[] = []
 
 afterAll(async () => {
@@ -33,14 +37,26 @@ describe("experts 目录", () => {
     expect(neko!.manifest!.members!.length).toBe(10)
     expect(neko!.manifest!.agentName).toBe("neko-plugin-ops-team-lead")
     expect(neko!.files.filter((f) => f.startsWith("avatars/"))).toHaveLength(11)
-    // 三份参考手册随包分发(团队宪法来源)
-    for (const ref of ["references/system.llm", "references/neko-sources.md"]) {
+    // 参考手册随包分发
+    for (const ref of ["references/neko-sources.md", "references/plugin-system-prompt-template.md"]) {
       expect(neko!.files).toContain(ref)
     }
+    // 来源与许可不明的 system.llm 手册已移除,不再随包分发
+    expect(neko!.files.some((f) => f.includes("system.llm"))).toBe(false)
     // 打包脚本要求清单里没有本机绝对路径
     for (const f of ["README.md", "references/neko-sources.md"]) {
       const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", f)).text()
       expect(text).not.toMatch(/C:\/Users|C:\\\\Users|E:\/Users/)
+    }
+  })
+
+  test("neko-plugin-ops 文档里不再残留 system.llm 引用", async () => {
+    const packs = await loadExperts()
+    const neko = packs.find((p) => p.id === "neko-plugin-ops")!
+    for (const f of neko.files) {
+      if (!/\.(md|html|json)$/.test(f)) continue
+      const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", f)).text()
+      expect(text.includes("system.llm"), f + " 还引用 system.llm").toBe(false)
     }
   })
 
@@ -53,6 +69,51 @@ describe("experts 目录", () => {
     expect(packs[0].manifest).toBeNull()
     expect(packs[0].problems).toContain("缺少 .codebuddy-plugin/plugin.json")
     expect(await loadExperts(join(root, "not-exists"))).toEqual([])
+  })
+})
+
+describe("SDK 文档与模板口径(1-4)", () => {
+  test("experts 不再引用不存在的 neko-plugin-sdk skill;模板改用 ctx.models.get_client()", async () => {
+    const dir = join(EXPERTS_DIR, "neko-plugin-ops")
+    for (const f of [
+      "README.md",
+      "intro.html",
+      "agents/neko-plugin-dev.md",
+      "agents/neko-plugin-ops-team-lead.md",
+      "references/neko-sources.md",
+      "references/plugin-system-prompt-template.md",
+    ]) {
+      const text = await Bun.file(join(dir, f)).text()
+      expect(text.includes("neko-plugin-sdk"), f + " 还引用不存在的 neko-plugin-sdk skill").toBe(false)
+    }
+    const dev = await Bun.file(join(dir, "agents/neko-plugin-dev.md")).text()
+    expect(dev, "neko-plugin-dev.md 缺 plugin.toml 四必填字段 id/name/version/entry").toContain(
+      "`id` / `name` / `version` / `entry`",
+    )
+    const tpl = await Bun.file(join(dir, "references/plugin-system-prompt-template.md")).text()
+    expect(tpl, "模板还有 ctx.models.<model>() 旧写法").not.toContain("ctx.models.<model>()")
+    expect(tpl, "模板 entry-404 一行还留着 @message").not.toContain("@message")
+    expect(tpl).toContain("ctx.models.get_client()")
+    expect(tpl).toContain("model_usage_not_declared")
+    expect(tpl).toContain("model_usage_not_bound")
+  })
+
+  test("packs 的 SDK 参考收录 ctx.models 用法与出处", () => {
+    for (const ref of ["sdk-reference.md", "plugin-toml.md"]) {
+      const text = readFileSync(join(SKILL_DIR, "references", ref), "utf8")
+      for (const [what, needle] of [
+        ["ctx.models.get_client()", "ctx.models.get_client()"],
+        ["[plugin.models.summary]", "[plugin.models.summary]"],
+        ["[permissions.require]", "[permissions.require]"],
+        ["plugin_sdk.models:invoke", "plugin_sdk.models:invoke"],
+        ["model_usage_not_declared", "model_usage_not_declared"],
+        ["model_usage_not_bound", "model_usage_not_bound"],
+        ["出处 docs/zh-CN/plugins/models.md", "docs/zh-CN/plugins/models.md"],
+        ["出处 plugin/sdk/shared/core/models.py", "plugin/sdk/shared/core/models.py"],
+      ] as const) {
+        expect(text, ref + " 缺 " + what).toContain(needle)
+      }
+    }
   })
 })
 

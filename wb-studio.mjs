@@ -673,19 +673,43 @@ function readLeadConstitution(pack) {
     return ""
   }
 }
-/** 专家团提示块(未启用/无可用包 → 空串);传 panel 时追加并行会诊结果供主理人汇总 */
+/** 专家团提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明 */
 async function expertPrompt(panel) {
   if (!config.expertMode) return ""
   const pack = pickExpertPack(await getExperts())
   if (!pack) return ""
   let block = formatExpertBlock(pack, readLeadConstitution(pack), 2200, config.expertDisabled || [])
-  if (block && panel && panel.summary) {
-    block += "\n\n【专家团会诊结果(各专家已并行提交)】\n" + panel.summary +
-      "\n\n(以上是专家们的意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列。)"
-  } else if (block && panel && panel.skipped) {
+  if (!block || !panel) return block
+  const st = panel.status || ""
+  const why = panel.reason ? "(" + panel.reason + ")" : ""
+  if (panel.summary) {
+    if (st === "partial") {
+      block += "\n\n【专家团会诊结果(部分完成:已收到 " + (panel.done || 0) + " 位专家意见," + (panel.failed || 0) + " 位未完成" + (panel.reason ? ":" + panel.reason : "") + ")】\n" + panel.summary +
+        "\n\n(以上是已收到的专家意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列;对未完成的专家领域不要假装有他们的意见。)"
+    } else if (st === "stopped") {
+      block += "\n\n【专家团会诊结果(会诊中途被用户停止,仅收到 " + (panel.done || 0) + " 位专家意见)】\n" + panel.summary +
+        "\n\n(以上是停止前已收到的专家意见。你是主理人:请结合它们给出清晰答复,不要假装有未完成专家的意见。)"
+    } else {
+      block += "\n\n【专家团会诊结果(各专家已并行提交)】\n" + panel.summary +
+        "\n\n(以上是专家们的意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列。)"
+    }
+  } else if (st === "no_experts") {
+    // 只有确实没选到专家(主脑选了空 / 没有可用成员)才说无需会诊
+    block += "\n\n(" + (panel.reason && panel.reason.indexOf("没有可用") === 0 ? "本轮没有可用的专家成员" : "主脑判断本轮无需召集专家会诊") + ",请直接给出高质量回答,不要假装引用专家意见。)"
+  } else if (st === "no_api") {
+    block += "\n\n(注意:本轮专家会诊未进行——未配置可用的模型服务,请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+  } else if (st === "rate_limited") {
+    block += "\n\n(注意:本轮专家会诊因上游限流未能完成" + why + ",请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+  } else if (st === "deadline") {
+    block += "\n\n(注意:本轮专家会诊到达总时限未能完成" + why + ",请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+  } else if (st === "stopped") {
+    block += "\n\n(注意:本轮专家会诊被用户停止,未能完成" + why + ",不要假装引用专家意见。)"
+  } else if (st === "all_failed") {
+    block += "\n\n(注意:本轮专家会诊全部失败" + why + ",未能取得专家意见,请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+  } else if (panel.skipped) {
     block += "\n\n(注意:本轮专家会诊因上游限流未能完成,请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
-  } else if (block && panel && panel.routed && !panel.summary) {
-    block += "\n\n(主脑判断本轮无需召集专家会诊,请直接给出高质量回答,不要假装引用专家意见。)"
+  } else {
+    block += "\n\n(注意:本轮专家会诊未能完成" + why + ",请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
   }
   return block
 }
@@ -731,12 +755,17 @@ async function expertsSnapshot() {
 // 任务开始时先由「主脑路由」判断本轮需要哪几位专家(最多 5 位,不相关就不召集),
 // 被召集的专家作为独立子 Agent 并行出意见(2 路并发、单人 120s、失败短重试一次),
 // 主理人汇总后交付;前端轮询 /api/expert-progress 实时展示「谁在干活 / 谁没被召集」。
-const expertProgress = { phase: "idle", startedAt: 0, finishedAt: 0, members: [] }
+const expertProgress = { phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [] }
+// 时间参数可用环境变量覆盖(仅测试用来缩短错峰/重试/超时/总预算,默认值不变)
+const panelMsEnv = (key, def) => {
+  const n = Number(process.env[key])
+  return Number.isFinite(n) && n > 0 ? n : def
+}
 const EXPERT_PANEL_CONCURRENCY = 2
-const EXPERT_PANEL_STAGGER_MS = 2000
-const EXPERT_PANEL_BUDGET_MS = 240000
-const EXPERT_PANEL_TIMEOUT_SEC = 120
-const EXPERT_PANEL_RETRY_MS = 8000 // 成员失败后的短重试(上游限流不重试,交给熔断)
+const EXPERT_PANEL_STAGGER_MS = panelMsEnv("WB_EXPERT_PANEL_STAGGER_MS", 2000)
+const EXPERT_PANEL_BUDGET_MS = panelMsEnv("WB_EXPERT_PANEL_BUDGET_MS", 240000)
+const EXPERT_PANEL_TIMEOUT_SEC = panelMsEnv("WB_EXPERT_PANEL_TIMEOUT_SEC", 120)
+const EXPERT_PANEL_RETRY_MS = panelMsEnv("WB_EXPERT_PANEL_RETRY_MS", 8000) // 成员失败后的短重试(上游限流不重试,交给熔断)
 const EXPERT_ROUTER_TIMEOUT_SEC = 45
 const EXPERT_MAX_SELECTED = 5
 const EXPERT_PANEL_SUMMARY_MAX = 3000
@@ -883,24 +912,51 @@ function heuristicPick(text, members) {
   return members.some((m) => m.id === "neko-plugin-dev") ? ["neko-plugin-dev"] : []
 }
 async function runExpertPanel(text, signal) {
-  const pack = pickExpertPack(await getExperts())
-  if (!pack) return null
-  const members = activeExpertMembers(pack)
-  if (!members.length) return null
-  expertProgress.phase = "running"
-  expertProgress.startedAt = Date.now()
-  expertProgress.finishedAt = 0
-  expertProgress.members = members.map((m) => ({ ...m, status: "queued", ms: 0, err: "", via: "" }))
   const startedAll = Date.now()
+  const pack = pickExpertPack(await getExperts())
+  const members = pack ? activeExpertMembers(pack) : []
+  if (!pack || !members.length) {
+    // 没有可用专家包/成员:明确记为"没选专家",并清掉上一次的进度,避免前端看到残留
+    expertProgress.phase = "done"
+    expertProgress.status = "no_experts"
+    expertProgress.reason = "没有可用的专家成员"
+    expertProgress.startedAt = startedAll
+    expertProgress.finishedAt = Date.now()
+    expertProgress.selected = 0
+    expertProgress.done = 0
+    expertProgress.failed = 0
+    expertProgress.members = []
+    return { status: "no_experts", reason: "没有可用的专家成员", members: [], summary: "", ms: expertProgress.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
+  }
+  expertProgress.phase = "running"
+  expertProgress.status = "running"
+  expertProgress.reason = ""
+  expertProgress.startedAt = startedAll
+  expertProgress.finishedAt = 0
+  expertProgress.selected = 0
+  expertProgress.done = 0
+  expertProgress.failed = 0
+  expertProgress.members = members.map((m) => ({ ...m, status: "queued", ms: 0, err: "", via: "" }))
+  // 没有任何可用的模型服务(无 API 密钥/无 CLI/未用 ZCode/没绑定可用 API):明确说未配置,不能当成"无需会诊"
+  if (!hasValidKey() && !cliEngineReady() && backendCfg.mode !== "zcode" && !members.some((m) => resolveExpertRoute(m.id))) {
+    for (const m of expertProgress.members) { m.status = "skipped"; m.err = "未配置可用的模型服务" }
+    expertProgress.phase = "done"
+    expertProgress.status = "no_api"
+    expertProgress.reason = "未配置可用的模型服务"
+    expertProgress.finishedAt = Date.now()
+    const briefNoApi = expertProgress.members.map(({ id, name, role, status, ms, err, via }) => ({ id, name, role, status, ms, err, via }))
+    return { status: "no_api", reason: "未配置可用的模型服务", members: briefNoApi, summary: "", ms: expertProgress.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
+  }
   const outputs = new Map()
   // 主脑路由:先判断本轮召集哪几位(45s 超时;路由失败退关键词兜底)
   const rr = await runPanelAgent(routerPrompt(text, members), signal, EXPERT_ROUTER_TIMEOUT_SEC)
   let pickedIds = parseRouterIds(rr.out, members)
   const routedOk = pickedIds !== null
-  if (!pickedIds) pickedIds = heuristicPick(text, members)
+  const abortedEarly = !!(signal && signal.aborted)
+  if (!pickedIds) pickedIds = abortedEarly ? [] : heuristicPick(text, members)
   const selected = members.filter((m) => pickedIds.includes(m.id))
   for (const m of expertProgress.members) {
-    if (!pickedIds.includes(m.id)) { m.status = "unselected"; m.err = routedOk ? "本次未召集" : "本次未召集(关键词兜底)" }
+    if (!pickedIds.includes(m.id)) { m.status = "unselected"; m.err = routedOk || abortedEarly ? "本次未召集" : "本次未召集(关键词兜底)" }
   }
   let cursor = 0
   let consecutiveRate = 0
@@ -917,6 +973,9 @@ async function runExpertPanel(text, signal) {
       slot.status = "done"
       outputs.set(m.id, out)
       consecutiveRate = 0
+    } else if (signal && signal.aborted) {
+      slot.status = "skipped"
+      slot.err = "用户已停止"
     } else {
       slot.status = "error"
       slot.err = err
@@ -939,17 +998,64 @@ async function runExpertPanel(text, signal) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(EXPERT_PANEL_CONCURRENCY, selected.length) }, () => worker()))
-  for (const x of expertProgress.members) if (x.status === "queued" || x.status === "running") { x.status = "skipped"; x.err = breaker.tripped ? "上游限流,已跳过" : "时间预算用尽,已跳过" }
+  // 收尾:没跑完的成员按原因分别标记(用户停止 / 上游限流熔断 / 已到总时限),不能一律写成时间预算用尽
+  const aborted = !!(signal && signal.aborted)
+  let deadlineHit = false
+  for (const x of expertProgress.members) {
+    if (x.status === "queued" || x.status === "running") {
+      x.status = "skipped"
+      if (aborted) x.err = "用户已停止"
+      else if (breaker.tripped) x.err = "上游限流,已跳过"
+      else { x.err = "已到总时限,已跳过"; deadlineHit = true }
+    }
+  }
+  const selSlots = expertProgress.members.filter((x) => pickedIds.includes(x.id))
+  const doneSlots = selSlots.filter((x) => x.status === "done")
+  const failedSlots = selSlots.filter((x) => x.status === "error" || x.status === "skipped")
+  const failErrs = []
+  for (const x of failedSlots) {
+    const e = String(x.err || "").replace(/,已跳过$/, "")
+    if (e && failErrs.indexOf(e) < 0) failErrs.push(e)
+  }
+  const failReason = failErrs.slice(0, 2).join("、")
+  let status, reason
+  if (aborted) { status = "stopped"; reason = "用户已停止" }
+  else if (!selSlots.length) { status = "no_experts"; reason = "主脑判断本轮无需会诊" }
+  else if (!doneSlots.length) {
+    if (breaker.tripped || (failedSlots.length && failedSlots.every((x) => x.err === "上游限流"))) { status = "rate_limited"; reason = "上游限流" }
+    else if (deadlineHit) { status = "deadline"; reason = "已到总时限" }
+    else { status = "all_failed"; reason = failReason || "未知原因" }
+  } else if (failedSlots.length) { status = "partial"; reason = failReason }
+  else { status = "ok"; reason = "" }
+  let summary = ""
+  if (doneSlots.length) {
+    summary = expertProgress.members
+      .filter((x) => x.status === "done")
+      .map((x) => `【${x.name}${x.role ? " · " + x.role : ""}】\n${String(outputs.get(x.id)).slice(0, 600)}`)
+      .join("\n\n")
+    if (summary.length > EXPERT_PANEL_SUMMARY_MAX) summary = summary.slice(0, EXPERT_PANEL_SUMMARY_MAX) + "\n…(会诊意见过长已截断)"
+  }
   expertProgress.phase = "done"
+  expertProgress.status = status
+  expertProgress.reason = reason
   expertProgress.finishedAt = Date.now()
+  expertProgress.selected = selSlots.length
+  expertProgress.done = doneSlots.length
+  expertProgress.failed = failedSlots.length
   const brief = expertProgress.members.map(({ id, name, role, status, ms, err, via }) => ({ id, name, role, status, ms, err, via }))
-  if (!outputs.size) return { members: brief, summary: "", ms: Date.now() - startedAll, skipped: breaker.tripped, routed: true }
-  let summary = expertProgress.members
-    .filter((x) => x.status === "done")
-    .map((x) => `【${x.name}${x.role ? " · " + x.role : ""}】\n${String(outputs.get(x.id)).slice(0, 600)}`)
-    .join("\n\n")
-  if (summary.length > EXPERT_PANEL_SUMMARY_MAX) summary = summary.slice(0, EXPERT_PANEL_SUMMARY_MAX) + "\n…(会诊意见过长已截断)"
-  return { members: brief, summary, ms: Date.now() - startedAll, skipped: breaker.tripped, routed: true }
+  return {
+    status, reason, members: brief, summary, ms: expertProgress.finishedAt - startedAll,
+    skipped: breaker.tripped, routed: routedOk && selSlots.length > 0,
+    selected: selSlots.length, done: doneSlots.length, failed: failedSlots.length,
+  }
+}
+/** /api/task 响应与会话消息里存的会诊摘要(带明确 status/reason/参与与失败人数) */
+function panelBriefOf(p) {
+  if (!p) return undefined
+  return {
+    status: p.status, reason: p.reason || "", selected: p.selected || 0, done: p.done || 0, failed: p.failed || 0,
+    members: p.members, ms: p.ms, skipped: p.skipped, routed: p.routed,
+  }
 }
 
 // ---------- 用户长期记忆(runtime\user-memory.json) ----------
@@ -3768,12 +3874,12 @@ const srv = createServer(async (req, res) => {
           if (myAbort.signal.aborted) {
             releaseTask()
             res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止" }))
+            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: panelBriefOf(panelInfo) }))
             return
           }
         }
         const expertBlock = await expertPrompt(panelInfo) // 专家团模式:开启时注入主理人+分工+纪律+会诊结果(空串=未启用)
-        const panelBrief = panelInfo ? { members: panelInfo.members, ms: panelInfo.ms, skipped: panelInfo.skipped, routed: panelInfo.routed } : undefined
+        const panelBrief = panelBriefOf(panelInfo)
         const driveOpts = {
           text: buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock), dir: config.workspace, model: config.model,
           server: config.server, timeout: config.timeoutSec,
