@@ -623,7 +623,7 @@ export const PAGE = `<!doctype html>
     <div style="margin-top:14px;color:var(--muted-2);font-size:11.5px">专家包来自本机 experts/ 目录;只改变回答的工作方式与严谨度,工坊的交付规则(验收、全中文、verify 全绿)不变。开启后从下一个任务开始生效。</div>
   </div>
   <div class="sp-body" id="tab-update" style="display:none">
-    <div class="sp-head">版本更新 <span class="sp-tip">检查与下载自动选更快的通道(GitHub / 码云镜像)</span></div>
+    <div class="sp-head">版本更新 <span class="sp-tip">${process.platform === "win32" ? "检查与下载自动选更快的通道(GitHub / 码云镜像)" : "只检查是否有新版本;Linux 版已暂停更新,不下载、不安装"}</span></div>
     <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span style="font-size:13px;color:var(--ink)">当前版本 <b id="updCur">-</b></span>
       <span style="font-size:13px;color:var(--ink)">最新版本 <b id="updLatest">未检查</b><span id="updLatestAt" style="font-size:11.5px;color:var(--muted-2);margin-left:6px"></span></span>
@@ -640,7 +640,7 @@ export const PAGE = `<!doctype html>
       <div id="updDetail" style="margin-top:6px;font-size:11.5px;color:var(--muted-2)"></div>
       <button type="button" id="updCancelBox" style="display:none;margin-top:8px;border:1px solid var(--border);background:var(--tint);color:var(--ink);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:700;cursor:pointer">✕ 取消下载</button>
     </div>
-    <div style="margin-top:14px;color:var(--muted-2);font-size:11.5px">下载完成后工坊会退出,安装器接管并自动重新启动;安装完成后临时文件自动删除。更新不会动 runtime/(密钥、会话、记忆)与 workspace/(插件项目)。</div>
+    <div style="margin-top:14px;color:var(--muted-2);font-size:11.5px">${process.platform === "win32" ? "下载完成后工坊会退出,安装器接管并自动重新启动;安装完成后临时文件自动删除。更新不会动 runtime/(密钥、会话、记忆)与 workspace/(插件项目)。" : "Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。runtime/(密钥、会话、记忆)与 workspace/(插件项目)都不要删。"}</div>
   </div>
   <!-- 试运行沙箱(一期):固定骨架;所有动态内容都由本页脚本用纯文本接口生成,不拼 HTML -->
   <div class="sp-body" id="tab-sandbox" style="display:none">
@@ -702,7 +702,7 @@ export const PAGE = `<!doctype html>
         <div id="updMBar" style="height:100%;width:0;background:var(--pink);border-radius:999px"></div>
       </div>
       <div style="margin-top:8px;display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted-2)"><span id="updMDetail"></span><span id="updMPct"></span></div>
-      <div style="margin-top:10px;font-size:11.5px;color:var(--muted-2)">下载完成后会自动安装并重启;runtime(密钥/会话/记忆)与 workspace(插件项目)都会保留。</div>
+      <div style="margin-top:10px;font-size:11.5px;color:var(--muted-2)">${process.platform === "win32" ? "下载完成后会自动安装并重启;runtime(密钥/会话/记忆)与 workspace(插件项目)都会保留。" : "Linux 版已暂停更新:当前版本可以照常使用,无需下载或安装更新。"}</div>
     </div>
     <div style="margin-top:18px;display:flex;gap:10px;justify-content:flex-end">
       <button type="button" id="updCancel" style="border:1px solid var(--border);background:var(--tint);color:var(--ink);border-radius:9px;padding:7px 16px;font-size:12.5px;font-weight:700;cursor:pointer">以后再说</button>
@@ -2116,8 +2116,9 @@ document.querySelectorAll('.fontopt').forEach(o=>{o.onclick=()=>applyUi(o.datase
 })();
 const fsReset=document.getElementById('fontSizeReset');
 if(fsReset)fsReset.onclick=()=>applyUi(uiFont,100,true);
-// 版本更新:点击 → 弹窗检查(无论结果如何都有反馈) → 问「是/否」 → 是=自动测速选通道 → 弹窗进度条下载 → 自动退出安装
-const UPD={timer:null,onOk:null,busy:false,last:null};
+// 版本更新:点击 → 弹窗检查(无论结果如何都有反馈) → Windows:问「是/否」→ 是=自动测速选通道 → 弹窗进度条下载 → 自动退出安装;
+// Linux 版已暂停更新:只告知发现新版本/暂停更新,不提供安装入口、不引导下载(autoUpdate===false 走这条)
+const UPD={timer:null,onOk:null,busy:false,last:null,autoUpdate:null};
 const UPD_CACHE_KEY='wb_upd_last';
 function updReadCache(){try{return JSON.parse(localStorage.getItem(UPD_CACHE_KEY)||'null')}catch(e){return null}}
 function updWriteCache(o){try{localStorage.setItem(UPD_CACHE_KEY,JSON.stringify(o))}catch(e){}}
@@ -2182,6 +2183,7 @@ function updSpeedTxt(s){
 const UPD_PHASE_TXT={testing:'🚦 测速中:正在比较 GitHub 与码云谁更快…',downloading:'⬇️ 下载中',merging:'🧩 合并分卷…',verifying:'🔍 校验安装包…',extracting:'📦 解压安装中,工坊即将重启…',applying:'⚙️ 正在安装,工坊即将重启…'};
 function updRender(s){
   if(!s)return;
+  if(typeof s.autoUpdate==='boolean')UPD.autoUpdate=s.autoUpdate;
   const cur=document.getElementById('updCur');
   if(cur&&s.current)cur.textContent='v'+s.current;
   updShowLatest(s);
@@ -2199,7 +2201,7 @@ function updRender(s){
     det.textContent=s.total?updMB(s.received)+' / '+updMB(s.total)+(s.speed?' · '+updMB(s.speed)+'/s':''):updSpeedTxt(s);
     msg.textContent='';
   }else{bar.style.animation='';}
-  if(s.phase==='error'){msg.style.color='#c0392b';msg.textContent='更新失败:'+(s.error||'未知错误');}
+  if(s.phase==='error'){msg.style.color='#c0392b';msg.textContent=(s.autoUpdate===false?'':'更新失败:')+(s.error||'未知错误');}
   else if(s.phase==='done'){msg.style.color='';msg.textContent='已是最新版本';}
 }
 async function updLoad(){try{updRender(await updApi(null,8000))}catch(e){}}
@@ -2217,11 +2219,17 @@ async function updCheck(){
   updSetBusy(true);
   try{
     const j=await updApi({action:'check'},25000);
+    if(j&&typeof j.autoUpdate==='boolean')UPD.autoUpdate=j.autoUpdate;
     if(j&&j.latest)updWriteCache({latest:j.latest,at:Date.now()});
     updRender(j);
     if(!j.ok||j.phase==='error'){
       const why=j.error||'未知错误';
       msg.style.color='#c0392b';msg.textContent='检查失败:'+why;
+      if(j.autoUpdate===false){
+        // Linux 版已暂停更新:不给「重试」和“检查网络”副文案,免得诱导一遍遍重试
+        updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。</span>','知道了',null);
+        return;
+      }
       updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">常见原因:网络不通、代理拦截、GitHub 与码云都不可达。可以稍后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
       return;
     }
@@ -2233,21 +2241,35 @@ async function updCheck(){
       const notesHtml=j.notes?('<div style="margin-top:8px;max-height:170px;overflow:auto;background:var(--tint);border:1px solid var(--border);border-radius:10px;padding:8px 12px;font-size:12px;line-height:1.7">'+esc(String(j.notes)).replace(/\\r?\\n/g,'<br>')+'</div>'):'';
       // 版本号来自远端清单(j.current / j.latest),同样先转义再拼进弹窗(数据不可信,不能原样当 HTML)
       const curTxt=esc(String(j.current)),latTxt=esc(String(j.latest));
-      updShowModal('发现新版本',
-        '当前版本 v'+curTxt+' → 最新版本 <b>v'+latTxt+'</b>,不是最新版哦~'+(notesHtml?'<br><b>更新说明:</b>'+notesHtml:'')+'<br>要现在安装更新吗?<br>来源:'+srcName+
-        '<br><span style="color:var(--muted-2);font-size:12px">点「是」会自动测速选更快的通道下载;更新时工坊会自动退出并重启;runtime(密钥/会话/记忆)与 workspace(插件项目)都会保留。</span>',
-        '是,立即安装',updStart,'否');
+      if(j.autoUpdate===false){
+        // Linux 版已暂停更新:只告知发现新版本,不给「是,立即安装」,也不写测速下载/自动退出重启
+        updShowModal('发现新版本',
+          '当前版本 v'+curTxt+' → 最新版本 <b>v'+latTxt+'</b>'+(notesHtml?'<br><b>更新说明:</b>'+notesHtml:'')+
+          '<br>Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。',
+          '知道了',null);
+      }else{
+        updShowModal('发现新版本',
+          '当前版本 v'+curTxt+' → 最新版本 <b>v'+latTxt+'</b>,不是最新版哦~'+(notesHtml?'<br><b>更新说明:</b>'+notesHtml:'')+'<br>要现在安装更新吗?<br>来源:'+srcName+
+          '<br><span style="color:var(--muted-2);font-size:12px">点「是」会自动测速选更快的通道下载;更新时工坊会自动退出并重启;runtime(密钥/会话/记忆)与 workspace(插件项目)都会保留。</span>',
+          '是,立即安装',updStart,'否');
+      }
     }else{
       msg.textContent='已是最新版本(v'+j.current+')';
       updShowModal('已是最新版本',
         '当前 v'+esc(String(j.current))+',已是最新。<br>来源:'+srcName+' · 检查时间 '+new Date().toLocaleTimeString()+
-        '<br><span style="color:var(--muted-2);font-size:12px">有新版本发布时,这里会提示并可以一键升级。</span>',
+        (j.autoUpdate===false
+          ?'<br><span style="color:var(--muted-2);font-size:12px">Linux 版已暂停更新,当前版本可以照常使用。</span>'
+          :'<br><span style="color:var(--muted-2);font-size:12px">有新版本发布时,这里会提示并可以一键升级。</span>'),
         '知道了',null);
     }
   }catch(e){
     const why=e.message||'检查失败';
     msg.style.color='#c0392b';msg.textContent='检查失败:'+why;
-    updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">请检查网络后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
+    if(UPD.autoUpdate===false){
+      updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。</span>','知道了',null);
+    }else{
+      updShowModal('检查更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">请检查网络后重试。</span>','重试',()=>setTimeout(updCheck,50),'关闭');
+    }
   }finally{
     updSetBusy(false);
   }
@@ -2297,7 +2319,12 @@ function updRenderModal(s){
   if(UPD_BUSY.indexOf(s.phase)>=0)updModalProgress(s);
   else if(s.phase==='error'){
     const why=s.error||'未知错误';
-    updShowModal('更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">可以重试(会重新测速选通道);还是不行请检查网络或稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
+    if(s.autoUpdate===false){
+      // Linux 版已暂停更新:只展示暂停说明与后端原因,不给「重试」和“检查网络”副文案
+      updShowModal('Linux 版已暂停更新','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">当前版本可以照常使用,无需下载或安装更新。</span>','知道了',null);
+    }else{
+      updShowModal('更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">可以重试(会重新测速选通道);还是不行请检查网络或稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
+    }
   }
   else if(s.phase==='done'){updCloseModal();}
 }

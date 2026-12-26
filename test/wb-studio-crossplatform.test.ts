@@ -305,12 +305,14 @@ describe("Linux 版:自更新只检查、不安装(规格 6)", () => {
     }
   }, 60000)
 
-  test.skipIf(WIN)("点「开始更新」:不下载、不落盘、不退出,回一句人话并给出发布页", async () => {
+  test.skipIf(WIN)("点「开始更新」:不下载、不落盘、不退出,只回一句「Linux 版已暂停更新」(不引导下载)", async () => {
     const s = await startStudio()
     try {
       const idle = await getJson(s, "/api/update")
       expect(idle.ok).toBe(true)
       expect(idle.phase).toBe("idle")
+      // 快照带 autoUpdate:false,前端据此只展示暂停说明、不给安装入口
+      expect(idle.autoUpdate).toBe(false)
       const started = await post(s, "/api/update", { action: "start" })
       expect(started.status).toBe(200)
       // 页面是靠轮询看到结果的:照页面的样子等状态变成 error
@@ -322,9 +324,13 @@ describe("Linux 版:自更新只检查、不安装(规格 6)", () => {
         await sleep(200)
       }
       expect(snap.phase, "输出:\n" + s.out().slice(-1500)).toBe("error")
-      expect(String(snap.error)).toContain("当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。")
-      expect(String(snap.error)).toContain("https://github.com/fengdiehualian/neko-plugin-workshop/releases")
-      expect(String(snap.error)).toContain("https://gitee.com/maple-butterfly-flower-love/neko-plugin-workshop/releases")
+      expect(snap.autoUpdate).toBe(false)
+      expect(String(snap.error)).toContain("Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。")
+      // 不再引导下载:发布页链接、Linux 的 tar.gz 与 Setup.exe 下载指引都不该出现
+      const err = String(snap.error)
+      for (const bad of ["发布页", "releases", "下载新的压缩包", "解压覆盖", "要下的是文件名里带 linux", ".tar.gz", "Setup.exe"]) {
+        expect(err, "暂停更新文案不该引导下载:" + bad).not.toContain(bad)
+      }
       // 没有下载、没有落盘:runtime/update 压根不该出现,更不会有 pending.json
       expect(existsSync(join(s.dir, "runtime", "update"))).toBe(false)
       expect(s.alive(), "拒装之后服务必须还在").toBe(true)
@@ -1002,12 +1008,38 @@ describe("源码断言:每处改动在 Windows 上走的还是原来的分支", 
     // pending.json 只在 scheduleApply 里写
     expect(updateSrc.match(/join\(UPDATE_DIR, "pending\.json"\)/g)?.length).toBe(2)
     expect(betweenIn(updateSrc, "async function checkUpdate()", "function updateTotalBytes()")).not.toContain("process.platform")
-    expect(updateSrc).toContain("`当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。`")
-    // 措辞不点名平台(这句话在所有非 Windows 平台上都会出现);哪一句指点该下哪个文件,只对 Linux 说
+    // Linux 版已暂停更新:拒装提示只告知暂停,不再引导去发布页下载/解压覆盖,也不点名 .tar.gz / Setup.exe
+    // (切片从 const MANUAL_UPDATE_HINT = 开始,到 const UPDATE_DIR 之前:常量里不许混进下载指引)
+    const hint = betweenIn(updateSrc, "const MANUAL_UPDATE_HINT =", "const UPDATE_DIR")
+    expect(hint).toContain("`Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。`")
+    expect(hint).toContain("Linux 版已暂停更新")
+    for (const bad of ["下载新的压缩包", "解压覆盖", "releases", "要下的是文件名里带 linux", ".tar.gz", "Setup.exe"]) {
+      expect(hint, "MANUAL_UPDATE_HINT 里不该出现:" + bad).not.toContain(bad)
+    }
+    // 旧口径整段清掉;告警日志也改成暂停更新口径
     expect(updateSrc).not.toContain("Linux 版暂时不能自动更新")
-    expect(updateSrc).toContain('process.platform === "linux" ? `要下的是文件名里带 linux 的那个压缩包(.tar.gz),不是 Setup.exe` : ``')
+    expect(updateSrc).not.toContain("当前平台的安装包暂时不能自动更新")
+    expect(updateSrc).not.toContain("要下的是文件名里带 linux 的那个压缩包")
+    expect(updateSrc).not.toContain("这个平台不能自动更新")
+    expect(updateSrc).toContain("Linux 版已暂停更新,已拒绝安装")
+    // 发布页链接仍留在 Windows 侧(续装失败等提示仍会用),只是不再进 Linux 的暂停更新文案
     expect(updateSrc).toContain("https://github.com/${GH_REPO}/releases")
     expect(updateSrc).toContain("https://gitee.com/${GITEE_REPO}/releases")
+    // 快照带 autoUpdate:只有 Windows 为 true(前端据此给出「立即安装」入口);既有键序不变,running 仍留在最后一个键
+    const snap = betweenIn(updateSrc, "function updSnapshot()", "async function fetchJSON(")
+    expect(snap).toContain('autoUpdate: process.platform === "win32"')
+    expect(snap.indexOf("autoUpdate:")).toBeGreaterThan(snap.indexOf("hasUpdate:"))
+    expect(snap.indexOf("autoUpdate:")).toBeLessThan(snap.indexOf("running:"))
+  })
+
+  test("规格 6b:Linux 版暂停更新的界面收口——静态说明按服务端平台取值,前端按 autoUpdate===false 不引导下载/安装", () => {
+    // 设置页「版本更新」静态说明按服务端平台取值:Windows 原句不变,Linux 不再写自动下载/退出重启
+    expect(pageSrc).toContain('process.platform === "win32" ? "检查与下载自动选更快的通道(GitHub / 码云镜像)" : "只检查是否有新版本;Linux 版已暂停更新,不下载、不安装"')
+    expect(pageSrc).toContain('process.platform === "win32" ? "下载完成后工坊会退出,安装器接管并自动重新启动;安装完成后临时文件自动删除。更新不会动 runtime/(密钥、会话、记忆)与 workspace/(插件项目)。" : "Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。')
+    // 前端用 === false 判断:既有不带 autoUpdate 的 mock / Windows 响应仍走原来的「是,立即安装」
+    expect(pageSrc).toContain("if(j.autoUpdate===false){")
+    expect(pageSrc).toContain("if(s.autoUpdate===false){")
+    expect(pageSrc).toContain("只告知发现新版本,不给「是,立即安装」")
   })
 
   test("规格 8:导出 Markdown 的产物名同时按 / 和 \\\\ 拆;端口被占的提示按平台点名启动脚本", () => {

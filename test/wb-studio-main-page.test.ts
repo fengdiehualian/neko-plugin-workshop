@@ -429,6 +429,99 @@ describe("更新弹窗转义(K05)", () => {
     expect(h).not.toContain("<svg")
     expect(h).toContain("&lt;svg onload=alert(1)&gt;下载失败")
   })
+
+  test("Linux(autoUpdate:false)发现新版本:只弹暂停更新说明、只给「知道了」,不提供立即安装/测速下载/退出重启", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({
+      ok: true, phase: "idle", source: "github", hasUpdate: true, autoUpdate: false,
+      current: "1.2.96", latest: "1.2.97", notes: "修复 <b>x</b>",
+    })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("发现新版本")
+    expect(doc.els.updGo.textContent).toBe("知道了")
+    expect(doc.els.updCancel.style.display).toBe("none")
+    const h = body()
+    expect(h).toContain("当前版本 v1.2.96 → 最新版本 <b>v1.2.97</b>")
+    expect(h).toContain("Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。")
+    expect(h).toContain("&lt;b&gt;x&lt;/b&gt;")
+    for (const bad of ["是,立即安装", "要现在安装更新吗", "自动测速", "自动退出并重启"]) {
+      expect(h, "Linux 暂停更新弹窗不该出现:" + bad).not.toContain(bad)
+    }
+  })
+
+  test("Linux(autoUpdate:false)检查失败(ok:false/error 相位):只给暂停说明与「知道了」,不给「重试」与“检查网络”", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({
+      ok: false, phase: "error", autoUpdate: false,
+      error: "Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。",
+    })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("检查更新失败")
+    expect(doc.els.updGo.textContent).toBe("知道了")
+    expect(doc.els.updCancel.style.display).toBe("none")
+    const h = body()
+    expect(h).toContain("Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。")
+    expect(h).not.toContain("重试")
+    expect(h).not.toContain("检查网络")
+  })
+
+  test("Linux(autoUpdate:false)更新失败相位(updRenderModal error):只展示暂停说明与「知道了」,不给「重试」「检查网络」", () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({})])
+    inst.updRenderModal({
+      phase: "error", autoUpdate: false,
+      error: "<svg onload=alert(1)>Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。",
+    })
+    expect(doc.els.updTitle.textContent).toBe("Linux 版已暂停更新")
+    expect(doc.els.updGo.textContent).toBe("知道了")
+    expect(doc.els.updCancel.style.display).toBe("none")
+    const h = body()
+    expect(h).not.toContain("<svg")
+    expect(h).toContain("Linux 版已暂停更新")
+    expect(h).toContain("当前版本可以照常使用,无需下载或安装更新。")
+    expect(h).not.toContain("重试")
+    expect(h).not.toContain("检查网络")
+    expect(h).not.toContain("重新测速")
+  })
+
+  test("Linux(autoUpdate:false)已是最新版本:不承诺一键升级,提示 Linux 版已暂停更新", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({
+      ok: true, phase: "idle", source: "github", hasUpdate: false, autoUpdate: false,
+      current: "1.2.96", latest: "1.2.96",
+    })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("已是最新版本")
+    const h = body()
+    expect(h).toContain("当前 v1.2.96,已是最新")
+    expect(h).toContain("Linux 版已暂停更新,当前版本可以照常使用。")
+    expect(h).not.toContain("一键升级")
+  })
+
+  test("Linux(autoUpdate:false)检查抛错:记住服务端快照的 autoUpdate:false 后,不给「重试」与“检查网络”", async () => {
+    const { doc, inst, body } = mk([
+      async () => jsonResponse({ ok: true, phase: "idle", source: "github", hasUpdate: false, autoUpdate: false, current: "1.2.96", latest: "1.2.96" }),
+      async () => { throw new Error("请求超时(网络无响应)") },
+    ])
+    await inst.updCheck()
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("检查更新失败")
+    expect(doc.els.updGo.textContent).toBe("知道了")
+    expect(doc.els.updCancel.style.display).toBe("none")
+    const h = body()
+    expect(h).toContain("请求超时(网络无响应)")
+    expect(h).toContain("Linux 版已暂停更新")
+    expect(h).not.toContain("重试")
+    expect(h).not.toContain("检查网络")
+  })
+
+  test("Windows(autoUpdate:true)发现新版本仍走原来的「是,立即安装」弹窗(autoUpdate===false 才收口)", async () => {
+    const { doc, inst, body } = mk([async () => jsonResponse({
+      ok: true, phase: "idle", source: "github", hasUpdate: true, autoUpdate: true,
+      current: "1.2.96", latest: "1.2.97", notes: "",
+    })])
+    await inst.updCheck()
+    expect(doc.els.updTitle.textContent).toBe("发现新版本")
+    expect(doc.els.updGo.textContent).toBe("是,立即安装")
+    expect(doc.els.updCancel.style.display).toBe("")
+    expect(body()).toContain("点「是」会自动测速选更快的通道下载")
+  })
 })
 
 // ---------------------------------------------------------------- 已有插件弹窗(K15/K36/K37/K41)

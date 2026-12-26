@@ -1567,17 +1567,17 @@ export function slimInstallBlockers(slim, probe) {
   return reasons
 }
 
-// 校验判定:缺校验值一律不许装(宁让人手动安装,也不静默跳过校验)。
+// 校验判定:缺校验值一律不许装(Windows 提示到发布页手动安装,Linux 版已暂停更新只告知暂停;不静默跳过校验)。
 // wantSha(issue #7):上层已经决定了「这次以什么为准」(签名清单 > 资产 digest > 正文声明),
 // 这里必须用那个值比对;自己再算一遍 expectedSha256(src) 会把清单依据丢掉,
 // 变成「明明按清单放行了,却拿正文哈希验收」——清单与正文不一致时就会出岔子。
 export function verifyUpdateIntegrity(src, actualSha, wantSha) {
   const want = String(wantSha || "").toLowerCase() || expectedSha256(src)
   const got = String(actualSha || "").toLowerCase()
-  // 引导手动安装的说法按平台出:setup.exe 双击安装只适用于 Windows,别的平台是下载压缩包解压覆盖
+  // 拒绝原因按平台出:Windows 引导到发布页手动下载 setup.exe 双击安装;别的平台(Linux 版已暂停更新)只告知暂停更新、不引导下载
   if (!want) return { ok: false, want, got, reason: process.platform === "win32"
     ? "更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载 setup.exe 双击安装"
-    : "更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)" }
+    : "更新包没有登记校验值(SHA256),为安全起见不自动安装;Linux 版已暂停更新,当前版本可以照常使用,无需下载或安装更新" }
   if (!/^[0-9a-f]{64}$/.test(got)) return { ok: false, want, got, reason: "更新包校验值算不出来(文件可能已被占用或损坏),已取消安装" }
   if (got !== want) return { ok: false, want, got, reason: "更新包校验不通过(SHA256 不一致,可能被供应商/镜像改包),已放弃此通道;期望 " + want.slice(0, 12) + "… 实算 " + got.slice(0, 12) + "…" }
   return { ok: true, want, got, reason: "" }

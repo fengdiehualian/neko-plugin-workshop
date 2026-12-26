@@ -211,6 +211,27 @@ describe("试运行沙箱一键安装部署与已有插件文档口径", () => {
       "一键安装部署",
     ], "src/studio/README.md")
   })
+  test("Linux 版暂停更新的文档口径:README 与使用说明的 Linux 更新段只告知暂停更新,不引导下载", () => {
+    const r = readme.slice(readme.indexOf("### Linux 第一版的限制"), readme.indexOf("- **怎么退出工坊**"))
+    expect(r, "README 找不到 Linux 第一版的限制一节").toContain("**已暂停更新**")
+    expect(r).toContain("Linux 版已暂停更新,不再随版本发布新的 Linux 安装包,也不再自动安装;当前版本可以照常使用,无需下载或安装更新。")
+    expect(r).toContain("「检查更新」照常能提示有新版本")
+    expect(r).toContain("`runtime/`、`workspace/` 和 `wb-studio.config.json` 不要删")
+    for (const bad of ["请到发布页下载新的压缩包", "解压覆盖", "上一级目录", ".tar.gz", "Setup.exe"]) {
+      expect(r, "README 的 Linux 暂停更新段不该引导下载:" + bad).not.toContain(bad)
+    }
+    const sec = manual.slice(manual.indexOf("Linux 版不一样的地方:"))
+    const m = sec.slice(sec.indexOf("- 更新:"), sec.indexOf("- 试运行沙箱:"))
+    expect(m, "使用说明找不到 Linux 的更新一条").toContain("- 更新:Linux 版已暂停更新,不再随版本发布新的 Linux 安装包,也不再自动安装更新;当前版本可以照常使用,无需下载或安装更新。")
+    expect(m).toContain("「检查更新」照常能提示有新版本")
+    expect(m).toContain("runtime 和 workspace 两个文件夹不要删")
+    for (const bad of ["到发布页下载新的压缩包", "解压", "上一级目录", ".tar.gz", "Setup.exe"]) {
+      expect(m, "使用说明的 Linux 更新一条不该引导下载:" + bad).not.toContain(bad)
+    }
+    // 已有的「暂停更新」表述保留(README 的 Linux 版一开头、使用说明的 Linux 版一节开头);历史 notes 不在本测试范围
+    expect(readme).toContain("**Linux 版暂停更新**:从 v1.2.91 起不再随版本发布新的 Linux 首装包")
+    expect(manual).toContain("Linux 版目前暂停更新,下面这些只给已经在用 Linux 版的用户参考。")
+  })
   test("部署失败后的「让 AI 帮我修（部署）」与部署诊断:三份文档都写了失败后可修、先预览(写明会发给模型服务商、不会自动发送)、放进输入框不自动发送、诊断只留内存、脱敏口径(含环境预检解释器那一行)与两行真实路径、没附上什么", () => {
     hasAll(manual, [
       "🛠 让 AI 帮我修（部署）",

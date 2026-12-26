@@ -156,22 +156,34 @@ describe("verifyUpdateIntegrity:缺校验值/不一致一律不许装", () => {
     expect(r.reason).toContain(HEX.slice(0, 12))
     expect(r.reason).toContain(OTHER.slice(0, 12))
   })
-  test("源没给校验值 → 拒绝(不是静默跳过),并引导手动安装", () => {
+  test("源没给校验值 → 拒绝(不是静默跳过),拒绝原因按平台出", () => {
     const r = verifyUpdateIntegrity({ assets: [], notes: "没有校验信息" }, HEX)
     expect(r.ok).toBe(false)
     expect(r.want).toBe("")
     expect(r.reason).toContain("没有登记校验值")
-    expect(r.reason).toContain("手动")
+    if (process.platform === "win32") {
+      expect(r.reason).toContain("手动")
+    } else {
+      expect(r.reason).toContain("暂停更新")
+      expect(r.reason).toContain("无需下载或安装更新")
+      expect(r.reason).not.toContain("手动下载")
+      expect(r.reason).not.toContain("请到发布页")
+    }
   })
-  test("引导手动安装的说法按平台出:Windows 是 setup.exe 双击安装,别的平台是下载压缩包解压覆盖", () => {
+  test("拒绝原因按平台出:Windows 引导到发布页下载 setup.exe 双击安装;别的平台(Linux 版已暂停更新)只告知暂停更新、不引导下载", () => {
     const r = verifyUpdateIntegrity({ assets: [], notes: "没有校验信息" }, HEX)
     if (process.platform === "win32") {
       expect(r.reason).toBe("更新包没有登记校验值(SHA256),为安全起见不自动安装:请到发布页手动下载 setup.exe 双击安装")
       expect(r.reason).not.toContain("解压覆盖")
     } else {
-      expect(r.reason).toContain("请到发布页手动下载新的压缩包,解压覆盖到工坊文件夹")
+      expect(r.reason).toBe("更新包没有登记校验值(SHA256),为安全起见不自动安装;Linux 版已暂停更新,当前版本可以照常使用,无需下载或安装更新")
+      expect(r.reason).toContain("Linux 版已暂停更新")
+      expect(r.reason).toContain("无需下载或安装更新")
+      expect(r.reason).not.toContain("请到发布页")
+      expect(r.reason).not.toContain("解压覆盖")
       expect(r.reason).not.toContain("setup.exe")
       expect(r.reason).not.toContain("双击")
+      expect(r.reason).not.toContain("手动下载")
     }
   })
   test("本地哈希算不出/被截短 → 拒绝", () => {

@@ -75,13 +75,12 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
   // 所以先落盘,再交给一个等待本进程退出的 cmd 去安装,装完自动启动新版本并删临时文件。
   const GH_REPO = "fengdiehualian/neko-plugin-workshop"
   const GITEE_REPO = "maple-butterfly-flower-love/neko-plugin-workshop"
-  // 非 Windows 第一版不做自更新:上面的安装链整个是批处理(cmd.exe / tasklist / tar.exe),那边没有对应物。
-  // 检查更新照常(能提示有新版本);「开始更新」到 runUpdate 就停下,把这句话给用户 —— 不下载、不落盘、不退出
-  // 措辞不点名平台:这句话在所有非 Windows 平台上都会出现,不只有 Linux
+  // 非 Windows 不做自更新:上面的安装链整个是批处理(cmd.exe / tasklist / tar.exe),那边没有对应物。
+  // Linux 版已暂停更新:不再随版本发布新的 Linux 安装包。检查更新照常(能提示有新版本);
+  // 「开始更新」到 runUpdate 就停下,只告知 Linux 版已暂停更新 —— 不下载、不落盘、不退出,也不再引导下载或安装
+  // (这句在所有非 Windows 平台上都会出现,不只有 Linux)
   const MANUAL_UPDATE_HINT =
-    `当前平台的安装包暂时不能自动更新:请到发布页下载新的压缩包,解压覆盖到工坊文件夹(runtime/ 与 workspace/ 不要删)。` +
-    `发布页:https://github.com/${GH_REPO}/releases(GitHub 打不开就用码云:https://gitee.com/${GITEE_REPO}/releases)。` +
-    (process.platform === "linux" ? `要下的是文件名里带 linux 的那个压缩包(.tar.gz),不是 Setup.exe` : ``)
+    `Linux 版已暂停更新:不再随版本发布新的 Linux 安装包,当前版本可以照常使用,无需下载或安装更新。`
   const UPDATE_DIR = join(__dirname, "runtime", "update")
   // 瘦身包续装多次失败后记在这个持久化文件里(不在 runtime/update 里:那里每次下载/丢弃都会被清掉):
   // 工坊重启后仍然记得这个版本上次连续解压失败,下一次检查更新直接改走完整安装包
@@ -174,7 +173,9 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       blockReason: updateState.blockReason,
       checkedAt: updateState.checkedAt,
       hasUpdate: !!updateState.latest && cmpVersion(updateState.latest, updateState.current) > 0,
-      // 更新正在跑,或者断点续装正在检查/复核(一键安装部署的预检据此 429 update_running);追加在末尾,不动既有键序
+      // 本平台是否支持自动更新:目前只有 Windows 有安装链,Linux 版已暂停更新(前端据此不引导下载/安装);不动既有键序
+      autoUpdate: process.platform === "win32",
+      // 更新正在跑,或者断点续装正在检查/复核(一键安装部署的预检据此 429 update_running);必须留在最后一个键(键序断言见 test/sandbox-setup.test.ts)
       running: !!(updateRunning || resumeBusy),
     }
   }
@@ -787,13 +788,13 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
   }
 
   function scheduleApply(filePath, kind, attempts = 0) {
-    // 兜底闸一:非 Windows 不装。安装链整个是批处理(下面的 cmd.exe / tasklist / tar.exe),而且它会先写
+    // 兜底闸一:非 Windows 不装(Linux 版已暂停更新)。安装链整个是批处理(下面的 cmd.exe / tasklist / tar.exe),而且它会先写
     // pending.json 再退出 —— 真走到这里,下次启动 resumePendingUpdate 还会再走一遍。
     // 正常路径在 runUpdate / resumePendingUpdate 进门时就拦住了,这里防的是以后有人新增调用
     if (process.platform !== "win32") {
       updateState.phase = "error"
       updateState.error = MANUAL_UPDATE_HINT
-      console.warn("[wb-studio] scheduleApply 被拒绝:这个平台不能自动更新", filePath)
+      console.warn("[wb-studio] scheduleApply 被拒绝:Linux 版已暂停更新,已拒绝安装", filePath)
       return
     }
     // 兜底闸二:没通过 SHA256 校验的包绝不落地执行(正常路径在 downloadFrom 里就抛了,
@@ -957,12 +958,12 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
 
   async function runUpdate() {
     if (updateRunning) return updSnapshot()
-    // 非 Windows 第一版不做自更新(见 MANUAL_UPDATE_HINT):检查更新照常,「开始更新」到这里就停。
-    // 必须在任何下载、落盘之前返回 —— pending.json 只在 scheduleApply 里写,走不到那儿就不会留
+    // 非 Windows 不做自更新,Linux 版已暂停更新(见 MANUAL_UPDATE_HINT):检查更新照常,「开始更新」到这里就停,
+    // 只告知已暂停更新、不引导下载。必须在任何下载、落盘之前返回 —— pending.json 只在 scheduleApply 里写,走不到那儿就不会留
     if (process.platform !== "win32") {
       updateState.phase = "error"
       updateState.error = MANUAL_UPDATE_HINT
-      console.warn("[wb-studio] 这个平台不能自动更新,已拒绝安装")
+      console.warn("[wb-studio] Linux 版已暂停更新,已拒绝安装")
       return updSnapshot()
     }
     updateRunning = true
