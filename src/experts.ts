@@ -33,8 +33,102 @@ export interface ExpertPack {
   files: string[]
   /** agent 文档 frontmatter 里的 name,按文件名排序 */
   agentIds: string[]
+  /** 每位成员(主理人除外)的会诊卡,按 agent id(文件名)索引;缺卡/无该段为 null */
+  cards?: Record<string, ConsultCard | null>
   /** 清单问题;空数组=自洽 */
   problems: string[]
+}
+
+// ---------- 会诊卡(3-1):每位参与会诊的专家文档里的「## 会诊卡」段 ----------
+/** 专家文档里会诊卡的标题 */
+export const CONSULT_CARD_HEADING = "## 会诊卡"
+/** 单张会诊卡正文字数上限(去除空白后的字符数) */
+export const CONSULT_CARD_MAX_CHARS = 400
+/** 会诊卡四字段:[对象字段名, 文档里的标签] */
+export const CONSULT_CARD_FIELDS = [
+  ["duty", "职责"],
+  ["excluded", "不管什么"],
+  ["checkpoints", "检查要点"],
+  ["outputFormat", "输出格式"],
+] as const
+
+export interface ConsultCard {
+  /** 职责 */
+  duty: string
+  /** 不管什么 */
+  excluded: string
+  /** 检查要点 */
+  checkpoints: string
+  /** 输出格式 */
+  outputFormat: string
+  /** 卡片正文原文(去掉「## 会诊卡」标题行,首尾空白已 trim) */
+  raw: string
+  /** 正文去除空白后的字符数(Unicode 码点) */
+  chars: number
+}
+
+const CARD_INLINE_RE = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(职责|不管什么|检查要点|输出格式)(?:\*\*|__)?\s*[:：]\s*(.*)$/
+const CARD_HEADING_RE = /^\s*#{3,4}\s*(职责|不管什么|检查要点|输出格式)\s*[:：]?\s*$/
+const CARD_LABEL_TO_KEY: Record<string, "duty" | "excluded" | "checkpoints" | "outputFormat"> = {
+  职责: "duty",
+  不管什么: "excluded",
+  检查要点: "checkpoints",
+  输出格式: "outputFormat",
+}
+
+/** 解析专家文档里的「## 会诊卡」段;没有这一段返回 null */
+export function parseConsultCard(text: string): ConsultCard | null {
+  const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n")
+  const lines = normalized.split("\n")
+  const start = lines.findIndex((line) => line.trim() === CONSULT_CARD_HEADING)
+  if (start < 0) return null
+  const bodyLines: string[] = []
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^#{1,2}\s/.test(lines[i])) break
+    bodyLines.push(lines[i])
+  }
+  const raw = bodyLines.join("\n").trim()
+  const card: ConsultCard = {
+    duty: "",
+    excluded: "",
+    checkpoints: "",
+    outputFormat: "",
+    raw,
+    chars: Array.from(raw.replace(/\s+/g, "")).length,
+  }
+  let current: "duty" | "excluded" | "checkpoints" | "outputFormat" | null = null
+  for (const line of bodyLines) {
+    const inline = line.match(CARD_INLINE_RE)
+    if (inline) {
+      current = CARD_LABEL_TO_KEY[inline[1]]
+      card[current] = inline[2].trim()
+      continue
+    }
+    const heading = line.match(CARD_HEADING_RE)
+    if (heading) {
+      current = CARD_LABEL_TO_KEY[heading[1]]
+      card[current] = ""
+      continue
+    }
+    if (current && line.trim()) {
+      const piece = line.trim()
+      card[current] = card[current] ? card[current] + "\n" + piece : piece
+    }
+  }
+  return card
+}
+
+/** 校验一张会诊卡:缺卡、缺四字段之一、超过 400 字都会记问题 */
+export function validateConsultCard(card: ConsultCard | null | undefined, id: string): string[] {
+  if (!card) return [`缺会诊卡:${id}`]
+  const problems: string[] = []
+  for (const [key, label] of CONSULT_CARD_FIELDS) {
+    if (!isStr(card[key])) problems.push(`会诊卡缺「${label}」:${id}`)
+  }
+  if (card.chars > CONSULT_CARD_MAX_CHARS) {
+    problems.push(`会诊卡超过 ${CONSULT_CARD_MAX_CHARS} 字(实际 ${card.chars} 字):${id}`)
+  }
+  return problems
 }
 
 /** 取 markdown frontmatter 的 name 字段(没有 frontmatter 返回 null) */
@@ -57,12 +151,12 @@ const isStr = (v: unknown): v is string => typeof v === "string" && v.trim().len
  */
 export function validateExpertManifest(
   manifest: unknown,
-  ctx: { files: string[]; agentIds: string[] },
+  ctx: { files: string[]; agentIds: string[]; cards?: Record<string, ConsultCard | null> },
 ): string[] {
   const problems: string[] = []
   if (!manifest || typeof manifest !== "object") return ["plugin.json 不是合法对象"]
   const m = manifest as Partial<ExpertManifest>
-  const { files, agentIds } = ctx
+  const { files, agentIds, cards } = ctx
 
   if (!isStr(m.name)) problems.push("缺少 name")
 
@@ -126,6 +220,15 @@ export function validateExpertManifest(
     if (!agentIds.includes(sub)) problems.push(`teamInfo.memberAgents 找不到对应文档:${sub}`)
   }
 
+  // 会诊卡:所有参与会诊的专家(主理人除外,按 members / agents 实际名单)必须有「## 会诊卡」,
+  // 四字段齐全且不超过 400 字;缺段或不合规都记问题(启用专家包时会被 pickExpertPack 拦下)
+  const memberIds = members.map((mem) => (isStr(mem?.id) ? mem.id : "")).filter(Boolean)
+  const onDiskStems = onDisk.map((f) => f.slice("agents/".length, -".md".length))
+  const cardIds = Array.from(
+    new Set((memberIds.length ? memberIds : onDiskStems).filter((id) => id !== String(lead ?? ""))),
+  )
+  for (const id of cardIds) problems.push(...validateConsultCard(cards?.[id], id))
+
   return problems
 }
 
@@ -161,14 +264,17 @@ export async function loadExperts(root: string = EXPERTS_DIR): Promise<ExpertPac
     }
 
     const agentIds: string[] = []
+    const cards: Record<string, ConsultCard | null> = {}
     for (const f of files.filter((x) => /^agents\/[^/]+\.md$/.test(x))) {
-      const name = readFrontmatterName(await readFile(join(dir, f), "utf8"))
+      const text = await readFile(join(dir, f), "utf8")
+      const name = readFrontmatterName(text)
       if (name) agentIds.push(name)
+      cards[f.slice("agents/".length, -".md".length)] = parseConsultCard(text)
     }
     agentIds.sort()
 
-    if (manifest) problems.push(...validateExpertManifest(manifest, { files, agentIds }))
-    packs.push({ id: entry.name, dir, manifest, files, agentIds, problems })
+    if (manifest) problems.push(...validateExpertManifest(manifest, { files, agentIds, cards }))
+    packs.push({ id: entry.name, dir, manifest, files, agentIds, cards, problems })
   }
   return packs
 }

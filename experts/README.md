@@ -32,7 +32,7 @@ Compress-Archive -Path experts/neko-plugin-ops -DestinationPath experts/neko-plu
 
 ### 一致性校验
 
-`test/experts.test.ts` 会校验每个专家包的清单：`plugin.json` 可解析、`agents`/`avatars` 引用的文件都存在、`members` 与 `teamInfo` 对得上、每个 agent 文档都有 frontmatter。新增专家包时不需要改测试，目录一放进去就会被纳入校验。
+`test/experts.test.ts` 会校验每个专家包的清单：`plugin.json` 可解析、`agents`/`avatars` 引用的文件都存在、`members` 与 `teamInfo` 对得上、每个 agent 文档都有 frontmatter，且参与会诊的专家（主理人除外）都有「## 会诊卡」（职责 / 不管什么 / 检查要点 / 输出格式，四字段齐全且 ≤400 字）。新增专家包时不需要改测试，目录一放进去就会被纳入校验。
 
 ```bash
 bun test test/experts.test.ts

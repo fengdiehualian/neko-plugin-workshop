@@ -5,9 +5,13 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
+  CONSULT_CARD_FIELDS,
+  CONSULT_CARD_MAX_CHARS,
   EXPERTS_DIR,
   loadExperts,
+  parseConsultCard,
   readFrontmatterName,
+  validateConsultCard,
   validateExpertManifest,
 } from "../src/index"
 
@@ -149,6 +153,116 @@ describe("validateExpertManifest(错误输入)", () => {
       validateExpertManifest({ ...ok, members: [{ id: "ghost" }] }, { files, agentIds }).join("\n"),
     ).toContain("members.id 找不到对应 agent 文档")
     expect(validateExpertManifest(null, { files, agentIds })).toEqual(["plugin.json 不是合法对象"])
+  })
+})
+
+describe("会诊卡(3-1)", () => {
+  test("neko-plugin-ops:9 位参与会诊的专家都有会诊卡,四字段齐全且不超过 400 字", async () => {
+    const packs = await loadExperts()
+    const neko = packs.find((p) => p.id === "neko-plugin-ops")!
+    expect(neko.problems).toEqual([])
+    const lead = neko.manifest!.teamInfo?.leadAgent ?? neko.manifest!.agentName
+    const memberIds = neko.manifest!.members!.map((m) => m.id).filter((id) => id !== lead)
+    expect(memberIds).toHaveLength(9)
+    expect([...memberIds].sort()).toEqual([...(neko.manifest!.teamInfo?.memberAgents || [])].sort())
+    for (const id of memberIds) {
+      const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", "agents", id + ".md")).text()
+      const card = parseConsultCard(text)
+      expect(card, id + " 缺「## 会诊卡」段").not.toBeNull()
+      for (const [key, label] of CONSULT_CARD_FIELDS) {
+        expect(String((card as any)[key]).trim(), id + " 会诊卡缺「" + label + "」").not.toBe("")
+      }
+      expect(card!.chars, id + " 会诊卡超过 " + CONSULT_CARD_MAX_CHARS + " 字").toBeLessThanOrEqual(
+        CONSULT_CARD_MAX_CHARS,
+      )
+      expect(neko.cards?.[id], id + " 的会诊卡应随 loadExperts 解析").toEqual(card)
+    }
+  })
+
+  test("解析:支持 CRLF 与子标题写法;缺段返回 null;正文不吞后面的二级标题", () => {
+    const card = parseConsultCard(
+      "\uFEFF---\r\nname: a\r\n---\r\n\r\n# A\r\n\r\n## 会诊卡\r\n### 职责\r\n看边界\r\n### 不管什么\r\n不写实现\r\n### 检查要点\r\n- 第一点\r\n### 输出格式\r\n结论先行\r\n\r\n## 核心能力\r\n不应进卡\r\n",
+    )
+    expect(card).not.toBeNull()
+    expect(card!.duty).toBe("看边界")
+    expect(card!.excluded).toBe("不写实现")
+    expect(card!.checkpoints).toBe("- 第一点")
+    expect(card!.outputFormat).toBe("结论先行")
+    expect(card!.raw).not.toContain("核心能力")
+    expect(parseConsultCard("# 没有会诊卡\n正文")).toBeNull()
+  })
+
+  test("校验:缺卡 / 缺字段 / 超过 400 字都会报问题", () => {
+    expect(validateConsultCard(null, "x")).toEqual(["缺会诊卡:x"])
+    const okCard = parseConsultCard(
+      "## 会诊卡\n- **职责**：a\n- **不管什么**：b\n- **检查要点**：c\n- **输出格式**：d\n",
+    )
+    expect(validateConsultCard(okCard, "x")).toEqual([])
+    const partial = parseConsultCard("## 会诊卡\n- **职责**：a\n- **检查要点**：c\n")
+    const problems = validateConsultCard(partial, "x").join("\n")
+    expect(problems).toContain("会诊卡缺「不管什么」:x")
+    expect(problems).toContain("会诊卡缺「输出格式」:x")
+    const long = parseConsultCard(
+      "## 会诊卡\n- **职责**：" + "字".repeat(401) + "\n- **不管什么**：b\n- **检查要点**：c\n- **输出格式**：d\n",
+    )
+    expect(validateConsultCard(long, "x").join("\n")).toContain("会诊卡超过 400 字")
+  })
+
+  test("清单校验:主理人不要求会诊卡;缺卡的成员文档记入 problems", async () => {
+    const manifest = {
+      name: "demo",
+      agents: ["./agents/lead.md", "./agents/a.md"],
+      agentName: "lead",
+      members: [{ id: "lead" }, { id: "a" }],
+      teamInfo: { leadAgent: "lead", memberAgents: ["lead", "a"] },
+    }
+    const files = ["agents/lead.md", "agents/a.md"]
+    const agentIds = ["lead", "a"]
+    expect(validateExpertManifest(manifest, { files, agentIds, cards: { lead: null, a: null } })).toEqual([
+      "缺会诊卡:a",
+    ])
+    const okCard = parseConsultCard(
+      "## 会诊卡\n- **职责**：a\n- **不管什么**：b\n- **检查要点**：c\n- **输出格式**：d\n",
+    )
+    expect(
+      validateExpertManifest(manifest, { files, agentIds, cards: { lead: null, a: okCard } }),
+    ).toEqual([])
+
+    // 真实目录:成员文档缺「## 会诊卡」时 loadExperts 记问题(缺这一段测试会报错)
+    const root = await mkdtemp(join(tmpdir(), "wb-experts-card-"))
+    temps.push(root)
+    const dir = join(root, "demo-pack")
+    await Bun.write(join(dir, ".codebuddy-plugin", "plugin.json"), JSON.stringify(manifest))
+    await Bun.write(join(dir, "agents", "lead.md"), "---\nname: lead\n---\n# lead\n")
+    await Bun.write(join(dir, "agents", "a.md"), "---\nname: a\n---\n# a 没有会诊卡\n")
+    const packs = await loadExperts(root)
+    expect(packs).toHaveLength(1)
+    expect(packs[0].problems).toContain("缺会诊卡:a")
+  })
+})
+
+describe("主理人文档清理与降级流程(3-5)", () => {
+  test("主理人文档不再含自动装第三方工具/关闭钩子指令,写明专家会诊与无多 Agent 时的降级流程", async () => {
+    const dir = join(EXPERTS_DIR, "neko-plugin-ops")
+    const lead = await Bun.file(join(dir, "agents", "neko-plugin-ops-team-lead.md")).text()
+    for (const bad of ["npx skills use", "marketplace add", "关闭它", "Exa", "AnySearch", "Evomap", "mem0"]) {
+      expect(lead, "主理人文档还残留:" + bad).not.toContain(bad)
+    }
+    expect(lead).toContain("专家会诊")
+    expect(lead).toContain("专家之间不互相对话")
+    expect(lead).toContain("底座不支持多 Agent 时的降级流程")
+    expect(lead).toContain("不伪造多角色发言")
+    expect(lead).toContain("当前底座不支持多 Agent，已降级为单 Agent 专家视角会诊")
+    expect(lead).toContain("单 agent 直调路由表")
+    expect(lead).toContain("## 团队总原则")
+    // 9 位成员的回传要求都补了 SendMessage 不可用时的降级出口
+    const neko = (await loadExperts()).find((p) => p.id === "neko-plugin-ops")!
+    const leadId = neko.manifest!.teamInfo?.leadAgent ?? neko.manifest!.agentName
+    for (const id of neko.manifest!.members!.map((m) => m.id).filter((x) => x !== leadId)) {
+      const text = await Bun.file(join(dir, "agents", id + ".md")).text()
+      expect(text, id + " 的回传要求缺降级说明").toContain("SendMessage 不可用")
+      expect(text, id + " 的回传要求缺降级说明").toContain("不伪造其他角色发言")
+    }
   })
 })
 

@@ -20,7 +20,7 @@ import { join, dirname, basename, normalize, resolve, relative, isAbsolute, deli
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, enginePermissionConfig, pathEscapeKind } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, formatConsultCard, buildConsultInput, WORKSHOP_INJECTION_TEXT, enginePermissionConfig, pathEscapeKind } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -659,29 +659,16 @@ async function getExperts() {
 function pickExpertPack(packs) {
   return packs.find((p) => p.id === "neko-plugin-ops" && !p.problems.length) || packs.find((p) => !p.problems.length) || null
 }
-/** 从主理人 agent 文档提取「团队总原则」小节(执行纪律) */
-function readLeadConstitution(pack) {
-  try {
-    const lead = (pack.manifest && (pack.manifest.teamInfo?.leadAgent || pack.manifest.agentName)) || ""
-    if (!lead) return ""
-    const md = readFileSync(join(pack.dir, "agents", lead + ".md"), "utf8")
-    const i = md.indexOf("## 团队总原则")
-    if (i < 0) return ""
-    const j = md.indexOf("\n## ", i + 3)
-    return md.slice(i, j > 0 ? j : md.length).trim()
-  } catch {
-    return ""
-  }
-}
 /** 专家团提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
- *  首轮之后的轮次默认不注入 formatExpertBlock;只有本轮真的做了会诊、拿到意见(summary 非空)才注入。 */
+ *  首轮之后的轮次默认不注入 formatExpertBlock;只有本轮真的做了会诊、拿到意见(summary 非空)才注入。
+ *  工坊专用短文本(3-4)只在拿到会诊意见时随块注入,不再注入主理人文档里的「团队总原则」。 */
 async function expertPrompt(panel, firstRound = false) {
   if (!config.expertMode) return ""
   const gotOpinions = !!(panel && panel.summary)
   if (!firstRound && !gotOpinions) return ""
   const pack = pickExpertPack(await getExperts())
   if (!pack) return ""
-  let block = formatExpertBlock(pack, readLeadConstitution(pack), 2200, config.expertDisabled || [])
+  let block = formatExpertBlock(pack, gotOpinions ? WORKSHOP_INJECTION_TEXT : "", 2200, config.expertDisabled || [])
   if (!block || !panel) return block
   const st = panel.status || ""
   const why = panel.reason ? "(" + panel.reason + ")" : ""
@@ -826,24 +813,30 @@ function activeExpertMembers(pack) {
       role: (x.profession && x.profession.zh) || "",
     }))
 }
-/** 每位成员的人设摘要:agent 文档去掉 frontmatter 后的前 260 字 */
-function memberBrief(pack, id) {
-  try {
-    let body = readFileSync(join(pack.dir, "agents", id + ".md"), "utf8").replace(/^\uFEFF/, "")
-    if (body.startsWith("---")) {
-      const end = body.indexOf("\n---", 3)
-      if (end > 0) body = body.slice(end + 4)
-    }
-    return body.replace(/\s+/g, " ").trim().slice(0, 260)
-  } catch {
-    return ""
-  }
+/** 每位成员的人设摘要:取 loadExperts() 解析好的「## 会诊卡」四字段;缺卡返回 null(由 panelPrompt 明确写「缺会诊卡」) */
+function memberCard(pack, id) {
+  const card = pack && pack.cards ? pack.cards[id] : null
+  if (!card) return null
+  return [card.duty, card.excluded, card.checkpoints, card.outputFormat].every((x) => String(x || "").trim()) ? card : null
 }
-function panelPrompt(text, m, brief) {
+/** 会诊输入统一取自 buildConsultInput(先脱敏再按上限截断;routerPrompt / panelPrompt 共用同一份) */
+function consultInputParts(input) {
+  if (input && typeof input === "object") return { text: String(input.text == null ? "" : input.text), recent: String(input.recent == null ? "" : input.recent) }
+  return { text: String(input == null ? "" : input), recent: "" }
+}
+function panelPrompt(input, m, card) {
+  const { text, recent } = consultInputParts(input)
   return [
-    `你是「${m.name}」${m.role ? "(" + m.role + ")" : ""}。${brief ? "你的工作要点:" + brief : ""}`,
-    `用户正在进行的工作(原话):${String(text).slice(0, 1500)}`,
-    "请只从你的专业角度,用中文大白话给出 3-5 条最关键的要点或风险提醒(每条一行,结论先行;不寒暄、不写代码、不复述愿望),总字数 200 以内。",
+    `你是「${m.name}」${m.role ? "(" + m.role + ")" : ""}。`,
+    formatConsultCard(card),
+    ...(recent ? [`此前的往来(最近上文,仅供衔接):\n${recent}`] : []),
+    `用户正在进行的工作(原话):${text}`,
+    "请只从你的专业角度,用中文大白话按「结论、依据、风险、建议」四段输出(每段一行,结论先行;不寒暄、不写代码、不复述愿望):",
+    "结论:…(60 字以内)",
+    "依据:…(100 字以内)",
+    "风险:…(70 字以内)",
+    "建议:…(70 字以内)",
+    "总字数控制在 300 字以内;没把握要写明:没把握或缺少依据时,在对应段落写明「没把握」并说明原因或待确认点。",
   ].join("\n")
 }
 /** 失败原因归类(短,给用户看) */
@@ -1023,12 +1016,14 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
   return finish(r.out, r.err)
 }
 /** 主脑路由:一次轻量判断,决定本轮召集哪几位专家(最多 5 位;谁都不需要就空数组) */
-function routerPrompt(text, members) {
+function routerPrompt(input, members) {
+  const { text, recent } = consultInputParts(input)
   const roster = members.map((m) => `${m.id}=${m.name}${m.role ? "(" + m.role + ")" : ""}`).join("、")
   return [
     "你是专家团的主脑调度器。根据用户要做的事判断需要召集哪几位专家会诊;不相关的不选,最多选 5 位;确实谁都不需要就选空。",
     `可选专家:${roster}`,
-    `用户要做的事:${String(text).slice(0, 800)}`,
+    ...(recent ? [`此前的往来(最近上文,供判断上下文):\n${recent}`] : []),
+    `用户要做的事:${text}`,
     '只输出一个 JSON 数组(元素为专家 id),例如 ["neko-tdd","neko-security"] 或 [];不要输出任何其他文字。',
   ].join("\n")
 }
@@ -1065,8 +1060,10 @@ function heuristicPick(text, members) {
   return members.some((m) => m.id === "neko-plugin-dev") ? ["neko-plugin-dev"] : []
 }
 const EXPERT_NO_DIRECT_API = "没有可用的直连 API,已跳过会诊"
-async function runExpertPanel(text, signal, taskId, ownerToken) {
+async function runExpertPanel(text, signal, taskId, ownerToken, recent = []) {
   const startedAll = Date.now()
+  // 3-2:本轮需求与最近上文先脱敏再截断;主脑路由与专家面板共用处理后的输入(本轮 user 消息在会诊后才写入 s.messages)
+  const consultInput = buildConsultInput({ text, recent })
   const budget = createPanelBudget(signal, panelDeadlineMs())
   // 局部 state:runOne 只写这里;发布到全局前校验 taskId + 归属令牌,旧任务结果绝不会写进新任务
   const state = {
@@ -1121,12 +1118,12 @@ async function runExpertPanel(text, signal, taskId, ownerToken) {
     // 主脑路由:先判断本轮召集哪几位(45s 单次超时,但不超过总截止剩余时间;路由失败退关键词兜底)
     let rr = null
     if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) {
-      rr = await runPanelAgent(routerPrompt(text, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket)
+      rr = await runPanelAgent(routerPrompt(consultInput, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket)
     }
     let pickedIds = parseRouterIds(rr && rr.out, members)
     const routedOk = pickedIds !== null
     const userAbortedEarly = budget.isUserStopped()
-    if (!pickedIds) pickedIds = userAbortedEarly ? [] : heuristicPick(text, members)
+    if (!pickedIds) pickedIds = userAbortedEarly ? [] : heuristicPick(consultInput.text, members)
     const selected = members.filter((m) => pickedIds.includes(m.id))
     for (const m of state.members) {
       if (!pickedIds.includes(m.id)) { m.status = "unselected"; m.err = routedOk || userAbortedEarly ? "本次未召集" : "本次未召集(关键词兜底)" }
@@ -1146,7 +1143,7 @@ async function runExpertPanel(text, signal, taskId, ownerToken) {
       if (budget.isDeadline() || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) { slot.status = "skipped"; slot.err = "已到总时限,已跳过"; deadlineHit = true; return }
       slot.status = "running"
       const t0 = Date.now()
-      const { out, err } = await runPanelAgent(panelPrompt(text, m, memberBrief(pack, m.id)), budget, EXPERT_PANEL_TIMEOUT_SEC, route, panelBucket)
+      const { out, err } = await runPanelAgent(panelPrompt(consultInput, m, memberCard(pack, m.id)), budget, EXPERT_PANEL_TIMEOUT_SEC, route, panelBucket)
       slot.ms = Date.now() - t0
       if (out) {
         slot.status = "done"
@@ -4240,7 +4237,7 @@ const srv = createServer(async (req, res) => {
         let panelInfo = null
         if (willConsult) {
           try {
-            panelInfo = await runExpertPanel(text, myAbort.signal, taskId, myToken)
+            panelInfo = await runExpertPanel(text, myAbort.signal, taskId, myToken, s.messages || [])
           } catch (e) {
             console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
           }

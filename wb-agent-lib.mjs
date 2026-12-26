@@ -1306,7 +1306,7 @@ async function runZcodeOnce(opts = {}) {
 /**
  * 把专家包格式化成注入 buildWishPrompt 的提示块。纯函数。
  * @param pack loadExperts() 返回的一个包 {id, dir, manifest, agentIds, problems}
- * @param leadText 主理人 agent 文档里提取的「团队总原则」段(可为空)
+ * @param leadText 附在专家块后的补充规则段(工坊会诊时传工坊专用短文本;可为空)
  * @param maxChars 整块预算(默认 2200,超出先截纪律段再截整块)
  * @param disabledIds 被用户单独关闭的成员 id 列表(设置页可逐个开关)
  */
@@ -1347,6 +1347,149 @@ export function formatExpertBlock(pack, leadText = "", maxChars = 2200, disabled
   }
   return s
 }
+
+// ---------- 专家会诊卡(3-1):会诊提示词片段 ----------
+/** 会诊卡进入专家提示词的长度上限(给字段标签留余量) */
+export const CONSULT_CARD_PROMPT_MAX = 440
+/**
+ * 把 loadExperts() 解析出的会诊卡格式化成会诊提示词片段。纯函数。
+ * 缺卡(null/undefined)时明确写「缺会诊卡」,不返回空串。
+ * @param card {duty, excluded, checkpoints, outputFormat}
+ * @param maxChars 片段长度上限(默认 440,超出截断并留痕)
+ */
+export function formatConsultCard(card, maxChars = CONSULT_CARD_PROMPT_MAX) {
+  const cap = Number(maxChars) > 0 ? Number(maxChars) : CONSULT_CARD_PROMPT_MAX
+  if (!card || typeof card !== "object") return "【会诊卡】缺会诊卡:按你的角色给出最关键的要点或风险提醒。"
+  const rows = [
+    ["职责", card.duty],
+    ["不管什么", card.excluded],
+    ["检查要点", card.checkpoints],
+    ["输出格式", card.outputFormat],
+  ]
+  const lines = ["【会诊卡】"]
+  let filled = 0
+  for (const [label, raw] of rows) {
+    const v = String(raw || "").trim()
+    if (v) filled += 1
+    lines.push(label + ":" + (v || "(缺)"))
+  }
+  if (!filled) return "【会诊卡】缺会诊卡:按你的角色给出最关键的要点或风险提醒。"
+  let s = lines.join("\n")
+  if (s.length > cap) s = s.slice(0, Math.max(0, cap - 10)) + "\n…(会诊卡已截断)"
+  return s
+}
+
+// ---------- 专家会诊输入脱敏、长度上限与工坊专用注入(3-2 / 3-4):纯函数,便于单测 ----------
+/** 会诊输入脱敏后的占位(与工坊其它脱敏口径一致) */
+export const CONSULT_SECRET_MASK = "<已隐去>"
+/** 本轮需求进入专家会诊前的上限(先脱敏,再截断) */
+export const CONSULT_INPUT_TEXT_MAX = 1500
+/** 最近上文最多带几条、每条最多多少字、整段最多多少字 */
+export const CONSULT_RECENT_MAX_MSGS = 10
+export const CONSULT_RECENT_MSG_MAX = 500
+export const CONSULT_RECENT_MAX_CHARS = 3000
+/**
+ * 会诊专用脱敏(独立规则,不依赖、不混用 sandbox-events 的部署脱敏)。非字符串原样返回,幂等。
+ * 覆盖:网址里的「用户名:密码@」、网址查询参数里的 token/key 等、Bearer、Authorization、
+ * api-key 类头、sk-/ghp_ 等密钥、PEM 私钥块、KEY=值 赋值(含引号值)。
+ * 顺序固定:先换整段凭据,再换单个令牌,最后处理赋值;换完的占位再跑一遍不变。
+ */
+export function maskConsultSecrets(text) {
+  if (typeof text !== "string") return text
+  const U = CONSULT_SECRET_MASK
+  return text
+    .replace(/([A-Za-z][A-Za-z0-9+.\-]*:\/\/)([^\s/]+)@/g, `$1${U}@`)
+    .replace(/([?&])((?:access_token|api_key|apikey|api[-_]?key|sig|signature|token|key|secret|password|passwd|pwd))=([^&\s"'#]*)/gi, `$1$2=${U}`)
+    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{8,}=*/gi, `Bearer ${U}`)
+    .replace(/\b(authorization)(\s*[:=]\s*)([^\r\n,;]+)/gi, `$1$2${U}`)
+    .replace(/(^|[^A-Za-z])(x-api-key|api-key|apikey)(\s*[:=]\s*)(["']?)([^\s"',;]+)\4/gi, `$1$2$3$4${U}$4`)
+    .replace(/\bsk-[A-Za-z0-9_\-]{6,}/g, U)
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,})/g, U)
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/gi, U)
+    .replace(
+      /(^|[^A-Za-z0-9_])((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASSPHRASE|APIKEY))([ \t]*=[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;&]+))/gi,
+      (m, lead, name, eq, dq, sq) => dq !== undefined ? `${lead}${name}${eq}"${U}"`
+        : sq !== undefined ? `${lead}${name}${eq}'${U}'`
+          : `${lead}${name}${eq}${U}`,
+    )
+    // 引号没合上的尾巴(常见于上游截断):从开引号后到行尾整段换掉;引号合上了或已换过的不动
+    .replace(
+      /(^|[^A-Za-z0-9_])((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASSPHRASE|APIKEY))([ \t]*=[ \t]*)(["'])([^\r\n]+)$/gim,
+      (m, lead, name, eq, q, rest) => (rest.includes(q) ? m : `${lead}${name}${eq}${q}${U}`),
+    )
+}
+function consultPositiveInt(v, fallback) {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
+}
+function consultClip(s, max) {
+  const cap = consultPositiveInt(max, 0)
+  if (cap <= 0) return ""
+  return s.length > cap ? s.slice(0, cap) : s
+}
+/**
+ * 会诊输入统一处理(3-2):先脱敏,再按上限截断;本轮需求与最近上文分别设上限。
+ * 支持 buildConsultInput({text, recent, limits}) 或 buildConsultInput(text, recent, limits)。
+ * @param input {text, recent, limits} 或本轮用户需求字符串
+ * @param recentArg 此前往来:s.messages 这样的消息数组(自动排除 notice 与空 content),或已拼好的字符串
+ * @param limitsArg 可覆盖 {text/maxText, maxMsgs/recentMsgs, msgChars/recentMsgChars, recentChars/maxRecentChars}
+ * @returns {{text:string, recent:string, recentText:string}} 处理后的本轮需求与最近上文
+ */
+export function buildConsultInput(input, recentArg, limitsArg) {
+  let text, recent, limits
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    text = input.text
+    recent = input.recent
+    limits = input.limits
+  } else {
+    text = input
+    recent = recentArg
+    limits = limitsArg
+  }
+  const lim = limits && typeof limits === "object" ? limits : {}
+  const maxText = consultPositiveInt(lim.text ?? lim.maxText ?? lim.textMax, CONSULT_INPUT_TEXT_MAX)
+  const maxMsgs = consultPositiveInt(lim.maxMsgs ?? lim.recentMsgs ?? lim.recentMaxMsgs, CONSULT_RECENT_MAX_MSGS)
+  const maxMsgChars = consultPositiveInt(lim.msgChars ?? lim.recentMsgChars ?? lim.recentMsgMax, CONSULT_RECENT_MSG_MAX)
+  const maxRecentChars = consultPositiveInt(lim.recentChars ?? lim.maxRecentChars ?? lim.recentMaxChars, CONSULT_RECENT_MAX_CHARS)
+  const maskedText = maskConsultSecrets(String(text == null ? "" : text))
+  const outText = consultClip(maskedText, maxText)
+  let outRecent = ""
+  if (typeof recent === "string") {
+    const masked = maskConsultSecrets(recent)
+    outRecent = masked.length > maxRecentChars ? masked.slice(-maxRecentChars) : masked
+  } else {
+    const arr = Array.isArray(recent) ? recent : (recent && typeof recent === "object" ? [recent] : [])
+    const usable = arr
+      .filter((m) => m && typeof m === "object" && !m.notice && typeof m.content === "string" && m.content.trim())
+      .slice(-maxMsgs)
+    const lines = usable.map((m) => {
+      const masked = maskConsultSecrets(m.content)
+      const flat = masked.replace(/\s+/g, " ").trim()
+      return (m.role === "user" ? "用户" : "助手") + ":" + consultClip(flat, maxMsgChars)
+    })
+    // 从最新一条往前拼:总长超上限时丢掉较早的整条,不把任何一条切出半截(脱敏已在前面做完)
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]
+      if (!outRecent) {
+        outRecent = consultClip(line, maxRecentChars)
+        if (outRecent.length >= maxRecentChars) break
+      } else {
+        if (outRecent.length + 1 + line.length > maxRecentChars) break
+        outRecent = line + "\n" + outRecent
+      }
+    }
+  }
+  return { text: outText, recent: outRecent, recentText: outRecent }
+}
+
+/** 专家会诊时注入主理人的工坊专用短文本(3-4):替代原先从主理人文档抽取的「团队总原则」 */
+export const WORKSHOP_INJECTION_TEXT = [
+  "【工坊专用规则(专家会诊时生效)】",
+  "- 意见仅供参考:专家意见只供你参考,是否采纳由你判断;有冲突时以工坊规则为准。",
+  "- 工坊规则优先:工坊规则(rules.json 的 R/W 与工坊页面硬规则)优先于专家团宪法和 forge 文档。",
+  "- 本轮不套用 forge 门禁(即不套用 forge 的编制和门禁:forge-roles、forge-contract-gate 等),只做专家会诊:各位专家已并行给完意见,由你汇总答复,不搞专家互相对话。",
+  "- 对用户说大白话:先说结论,短句列表,不念术语,不复述专家原文。",
+].join("\n")
 
 
 // ---------- 更新包完整性校验(纯逻辑,便于单测;调用方 wb-studio.mjs downloadFrom) ----------

@@ -392,16 +392,16 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 | `experts/neko-plugin-ops/references/neko-market-patterns.md` | 4548 | `3d894196387c8d073d24e3f5ad1c2a5c7754f09a4bd6157d658a5ead1fd97d4b` |
 | `experts/neko-plugin-ops/references/neko-sources.md` | 4757 | `a8a706e36ff829b33daafb92b45df538bdb682adca76a3540c057bfd5b18a16a` |
 | `experts/neko-plugin-ops/references/plugin-system-prompt-template.md` | 5912 | `fd989713804d3e4f3ea806cc5d7a57d4494c9dd1c3f4c1e2ba8f4ab86de71b7e` |
-| `experts/neko-plugin-ops/agents/neko-architect.md` | 2691 | `ca33e5cd621e2f1c7b44c09ceea49320e09ffa320aa4dff6e02079d344f4283a` |
-| `experts/neko-plugin-ops/agents/neko-planner.md` | 1941 | `efef58239d5b3d22d205f0c09756d03f726173fef2f87f174ed56c1ffbe8196e` |
-| `experts/neko-plugin-ops/agents/neko-plugin-dev.md` | 4144 | `a02138505065d43302eced33279420ae86e6682a3cdb6caa121e7942e371c427` |
-| `experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md` | 9348 | `2e53ef7cccb5751c7bdcbdb96aa4efa574cf892392aa0b4e37331830af0a75bd` |
-| `experts/neko-plugin-ops/agents/neko-reliability.md` | 2486 | `4c9419bbd781fa0e2c9316dd0571d1a929b00bfbae2ee21a9d2970492368941c` |
-| `experts/neko-plugin-ops/agents/neko-reviewer.md` | 2092 | `46f1d6f4cce566f276ade70baa26c5e38720ad838897a0dbc50807b10f420b97` |
-| `experts/neko-plugin-ops/agents/neko-security.md` | 2959 | `108f32dfbd8bbee75bde2cb3d327a3c8c11d2a600ff03ee88b9c8f02c7f746be` |
-| `experts/neko-plugin-ops/agents/neko-simplifier.md` | 2126 | `35234fff26866a10f8bf5e3c1038b1b37e5f13454736eb32d901680aa5bf919f` |
-| `experts/neko-plugin-ops/agents/neko-skill-ops.md` | 2111 | `1a44378f184f9c00a4b94a1ba480c51e3172611c81afdf1a281f56059de0f212` |
-| `experts/neko-plugin-ops/agents/neko-tdd.md` | 2001 | `f394b5ce165d13817b5f75acaa85f01a3f193b2d79d56ea803825a5bbc7353e0` |
+| `experts/neko-plugin-ops/agents/neko-architect.md` | 3499 | `68774899de1edc7638f55f813b7cf326b85ed00712995a94b6b342c75a3fa64c` |
+| `experts/neko-plugin-ops/agents/neko-planner.md` | 2725 | `411ca465c22782b7552cd6275bc4b264e33eb55a6a1af88d0a5149368f254e8e` |
+| `experts/neko-plugin-ops/agents/neko-plugin-dev.md` | 4997 | `22466332e57cf791bd17b0a4dda129e8984fc03be1f442bb8bfb176d08d5ef2b` |
+| `experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md` | 10617 | `c365f4fd20269f94d74b1314d58c2270f6ce0596f6e56720537cbcfcf3e5d082` |
+| `experts/neko-plugin-ops/agents/neko-reliability.md` | 3342 | `17cdea6500976b3e50dd8594478c7f7e91056b170fd9cd3fd6fd899e74240368` |
+| `experts/neko-plugin-ops/agents/neko-reviewer.md` | 2908 | `5ea292d8bb4fc4cfa04dce3f854751fd29af53d38d66dc0e7abfbc3d541e4483` |
+| `experts/neko-plugin-ops/agents/neko-security.md` | 3827 | `914afacb9dd8d71171d802e7c9ccb3603104975d521653e8d80bf92c515b1b3a` |
+| `experts/neko-plugin-ops/agents/neko-simplifier.md` | 2900 | `efdf51c0abfe155e758f99283d68d5147a0c068f5c9a52b4d60d6a7b5c89a911` |
+| `experts/neko-plugin-ops/agents/neko-skill-ops.md` | 2961 | `c9d63d8eb0bc4f7f242afa679318ae5c496b86db29bc239ecdbb0d11998f640b` |
+| `experts/neko-plugin-ops/agents/neko-tdd.md` | 2861 | `608423251c62858bcd987a31fff2e44c201ffe27cc190207789a8d2ed14acccd` |
 
 
 ## 5. 本仓库生成物

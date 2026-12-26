@@ -43,6 +43,9 @@ type Scenario = {
   usage?: UsageSpec | null
   /** 主脑路由那次的 usage(单独指定,验证选专家那次调用也计入) */
   routerUsage?: UsageSpec | null
+  /** 自定义专家面板回复(可整体覆盖或按专家 id 覆盖;不给就回「专家意见:<id>」) */
+  panelReply?: string
+  panelReplies?: Record<string, string>
 }
 type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string }
 
@@ -161,7 +164,8 @@ async function startFakeUpstream() {
     if (action === "429") { send(res, 429, { error: { message: "rate limit exceeded" } }); return }
     if (action === "401") { send(res, 401, { error: { message: "invalid api key" } }); return }
     if (action === "empty") { send(res, 200, chatOf(proto, "", sc.usage)); return }
-    send(res, 200, chatOf(proto, "专家意见:" + id, sc.usage))
+    const content = (sc.panelReplies && sc.panelReplies[id]) || sc.panelReply || ("专家意见:" + id)
+    send(res, 200, chatOf(proto, content, sc.usage))
   }
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject)
@@ -383,6 +387,14 @@ describe("专家团会诊结局状态(1-3)", () => {
     expect(prompt).toContain("专家意见:neko-tdd")
     expect(prompt).toContain("各专家已并行提交")
     expect(prompt).not.toContain("无需召集专家会诊")
+    // 3-1:专家收到的会诊提示词来自各自文档里的「## 会诊卡」(四字段齐全),而不是整篇人设截断
+    const panelReq = upstream.requests.find((r) => r.kind === "panel" && r.id === "neko-tdd")
+    expect(panelReq?.prompt).toContain("【会诊卡】")
+    for (const label of ["职责:", "不管什么:", "检查要点:", "输出格式:"]) {
+      expect(panelReq?.prompt).toContain(label)
+    }
+    expect(panelReq?.prompt).toContain("红-绿-重构")
+    expect(panelReq?.prompt).not.toContain("缺会诊卡")
   }, 30000)
 
   test("主脑路由输出无效走关键词兜底:照常会诊,但主脑没选到人 → routed=false,未召集原因标关键词兜底", async () => {
@@ -1104,4 +1116,176 @@ describe("流式兜底与取消(2-6)", () => {
       await up.close()
     }
   }, 40000)
+})
+
+// ---------------------------------------------------------------- 阶段3:3-2 会诊输入 / 3-3 输出 / 3-4 工坊注入
+
+describe("会诊输入带上最近上文并先脱敏(3-2)", () => {
+  test("路由与专家提示词共用处理后的输入:含此前往来、排除 notice/空 content、密钥一律脱敏", async () => {
+    const up = await startFakeUpstream()
+    const seed = {
+      current: "s_ctx",
+      items: [{
+        id: "s_ctx", title: "老会话", createdAt: Date.now() - 5000, updatedAt: Date.now() - 2000,
+        messages: [
+          { role: "user", content: "上一轮我说要做一个喝水提醒插件,旧密钥 sk-oldsecret1234567890", at: Date.now() - 4000 },
+          { role: "assistant", content: "notice 内部内容不应带上", notice: "compact", at: Date.now() - 3500 },
+          { role: "assistant", content: "   ", at: Date.now() - 3200 },
+          { role: "assistant", content: "上一轮我回复:镜像地址 https://bob:OLDPASS@mirror.invalid/simple,认证 Authorization: Bearer oldtoken1234567890", at: Date.now() - 3000 },
+        ],
+      }],
+    }
+    const s = await startStudio(up, { sessionsSeed: seed })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const current = "当前需求:用 OPENAI_API_KEY=super-plain-secret 继续,新密钥 sk-live-CURRENT1234567890,地址 https://carol:CURPASS@example.invalid/x"
+      const r = await task(s, current, { consult: true })
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel.status).toBe("ok")
+      const routerReq = up.requests.find((x) => x.kind === "router")
+      const panelReq = up.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")
+      expect(routerReq, "应发出主脑路由请求").toBeTruthy()
+      expect(panelReq, "应发出专家面板请求").toBeTruthy()
+      for (const req of [routerReq!, panelReq!]) {
+        expect(req.prompt).toContain("上一轮我说要做一个喝水提醒插件")
+        expect(req.prompt).toContain("上一轮我回复")
+        expect(req.prompt).toContain("用户:")
+        expect(req.prompt).toContain("助手:")
+        expect(req.prompt).toContain("https://<已隐去>@mirror.invalid/simple")
+        expect(req.prompt).toContain("Authorization: <已隐去>")
+        expect(req.prompt).toContain("OPENAI_API_KEY=<已隐去>")
+        expect(req.prompt).toContain("https://<已隐去>@example.invalid/x")
+        for (const secret of ["oldsecret1234567890", "OLDPASS", "oldtoken1234567890", "bob:", "super-plain-secret", "CURRENT1234567890", "CURPASS", "carol:"]) {
+          expect(req.prompt, req.kind + " 提示词泄露了密钥:" + secret).not.toContain(secret)
+        }
+        expect(req.prompt, "notice 消息不该进最近上文").not.toContain("notice 内部内容")
+        expect(req.prompt.split("当前需求:").length - 1, "本轮需求只出现一次(不在最近上文里重复)").toBe(1)
+      }
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+})
+
+describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
+  let upstream: FakeUpstream
+  let studio: Studio
+  beforeAll(async () => {
+    upstream = await startFakeUpstream()
+    studio = await startStudio(upstream)
+  })
+  afterAll(async () => {
+    if (studio) await studio.stop()
+    if (upstream) await upstream.close()
+  })
+  beforeEach(async () => {
+    upstream.reset({})
+    await newSession(studio)
+  })
+
+  test("3-3:专家提示词统一要求 结论/依据/风险/建议 四段与 60/100/70/70、总 300 字上限,没把握要写明", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const r = await task(studio, "帮我补测试用例", { consult: true })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const req = upstream.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")
+    expect(req).toBeTruthy()
+    const p = req!.prompt
+    for (const sec of ["结论", "依据", "风险", "建议"]) expect(p, "缺段落:" + sec).toContain(sec + ":")
+    expect(p).toContain("60 字以内")
+    expect(p).toContain("100 字以内")
+    expect(p).toContain("70 字以内")
+    expect(p).toContain("300 字以内")
+    expect(p).toContain("没把握")
+    expect(p).not.toContain("3-5 条")
+    expect(p).not.toContain("总字数 200 以内")
+  }, 30000)
+
+  test("3-3:输出超长沿用硬截断(单人 600 字、汇总 3000 字),不新增丢弃逻辑", async () => {
+    const five = ["neko-plugin-dev", "neko-tdd", "neko-architect", "neko-security", "neko-reviewer"]
+    studio.setRouter(JSON.stringify(five))
+    upstream.reset({ defaultPanel: "ok", panelReply: "意".repeat(1000) })
+    const r = await task(studio, "全面检查一下", { consult: true })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    expect(r.j.expertPanel.status).toBe("ok")
+    expect(r.j.expertPanel.done).toBe(5)
+    const prompt = studio.capturedPrompt()
+    expect(prompt, "单人意见硬截断 600 字").not.toContain("意".repeat(601))
+    expect(prompt).toContain("意".repeat(500))
+    expect(prompt).toContain("…(会诊意见过长已截断)")
+    const marker = "【专家团会诊结果(各专家已并行提交)】\n"
+    const start = prompt.indexOf(marker)
+    const end = prompt.indexOf("\n\n(以上是专家们的意见。", start)
+    expect(start).toBeGreaterThanOrEqual(0)
+    expect(end).toBeGreaterThan(start)
+    const summary = prompt.slice(start + marker.length, end)
+    expect(summary.length).toBeLessThanOrEqual(3000 + "\n…(会诊意见过长已截断)".length)
+    expect(summary.endsWith("…(会诊意见过长已截断)")).toBe(true)
+  }, 30000)
+
+  test("3-4:拿到会诊意见时注入工坊专用短文本,不再注入主理人文档的团队总原则;没拿到意见/非首轮默认不注入", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const r1 = await task(studio, "帮我补测试用例")
+    expect(r1.j.ok, String(r1.j.error)).toBe(true)
+    expect(r1.j.expertPanel.status).toBe("ok")
+    let prompt = studio.capturedPrompt()
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    expect(prompt).toContain("大白话")
+    expect(prompt, "不再注入 readLeadConstitution 抽出的团队总原则").not.toContain("团队总原则")
+    expect(prompt).not.toContain("调用宿主能力前先查证")
+    // 第二轮默认不触发、不注入
+    const r2 = await task(studio, "再补一个用例")
+    expect(r2.j.ok, String(r2.j.error)).toBe(true)
+    prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("意见仅供参考")
+    expect(prompt).not.toContain("工坊规则优先")
+    // 非首轮手动会诊但主脑没选到专家(没拿到意见):不注入短文本
+    studio.setRouter("[]")
+    upstream.reset({ defaultPanel: "ok" })
+    const r3 = await task(studio, "随便聊聊", { consult: true })
+    expect(r3.j.ok, String(r3.j.error)).toBe(true)
+    expect(r3.j.expertPanel.status).toBe("no_experts")
+    prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("工坊专用规则")
+    expect(prompt).not.toContain("意见仅供参考")
+    // 首轮自动会诊但没选到专家(没拿到意见):同样不注入短文本
+    await newSession(studio)
+    studio.setRouter("[]")
+    upstream.reset({ defaultPanel: "ok" })
+    const r4 = await task(studio, "今天随便聊聊天")
+    expect(r4.j.ok, String(r4.j.error)).toBe(true)
+    expect(r4.j.expertPanel.status).toBe("no_experts")
+    prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("工坊专用规则")
+    expect(prompt).not.toContain("意见仅供参考")
+    expect(prompt).not.toContain("不套用 forge 门禁")
+  }, 40000)
+})
+
+describe("专家模式关闭时不注入工坊专用文本(3-4)", () => {
+  test("expertMode=false:任务提示词不含工坊专用规则/意见仅供参考,也不发会诊请求", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { settings: { expertMode: false } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel).toBeUndefined()
+      expect(up.requests.length, "专家关闭不该发任何会诊请求").toBe(0)
+      const prompt = s.capturedPrompt()
+      expect(prompt).not.toContain("工坊专用规则")
+      expect(prompt).not.toContain("意见仅供参考")
+      expect(prompt).not.toContain("工坊规则优先")
+      expect(prompt).not.toContain("不套用 forge 门禁")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
 })

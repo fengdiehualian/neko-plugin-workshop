@@ -66,7 +66,7 @@
   依据与 `packs/neko-plugin` 同源的插件规范,另附主理人文档里的「团队总原则」执行纪律。
 
 安装:把 `experts/neko-plugin-ops` 打成 zip,在 WorkBuddy「专家中心 → 导入专家包」选择即可;
-细节见 `experts/README.md`。清单自洽性由 `test/experts.test.ts` 兜住
+细节见 `experts/README.md`。清单自洽性与会诊卡校验由 `test/experts.test.ts` 兜住
 (`bun test test/experts.test.ts`)。
 
 ## 快速开始(面向开发者)

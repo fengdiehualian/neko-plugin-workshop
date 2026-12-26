@@ -909,43 +909,43 @@
     },
     {
      "path": "agents/neko-architect.md",
-     "sha256": "ca33e5cd621e2f1c7b44c09ceea49320e09ffa320aa4dff6e02079d344f4283a"
+     "sha256": "68774899de1edc7638f55f813b7cf326b85ed00712995a94b6b342c75a3fa64c"
     },
     {
      "path": "agents/neko-planner.md",
-     "sha256": "efef58239d5b3d22d205f0c09756d03f726173fef2f87f174ed56c1ffbe8196e"
+     "sha256": "411ca465c22782b7552cd6275bc4b264e33eb55a6a1af88d0a5149368f254e8e"
     },
     {
      "path": "agents/neko-plugin-dev.md",
-     "sha256": "a02138505065d43302eced33279420ae86e6682a3cdb6caa121e7942e371c427"
+     "sha256": "22466332e57cf791bd17b0a4dda129e8984fc03be1f442bb8bfb176d08d5ef2b"
     },
     {
      "path": "agents/neko-plugin-ops-team-lead.md",
-     "sha256": "2e53ef7cccb5751c7bdcbdb96aa4efa574cf892392aa0b4e37331830af0a75bd"
+     "sha256": "c365f4fd20269f94d74b1314d58c2270f6ce0596f6e56720537cbcfcf3e5d082"
     },
     {
      "path": "agents/neko-reliability.md",
-     "sha256": "4c9419bbd781fa0e2c9316dd0571d1a929b00bfbae2ee21a9d2970492368941c"
+     "sha256": "17cdea6500976b3e50dd8594478c7f7e91056b170fd9cd3fd6fd899e74240368"
     },
     {
      "path": "agents/neko-reviewer.md",
-     "sha256": "46f1d6f4cce566f276ade70baa26c5e38720ad838897a0dbc50807b10f420b97"
+     "sha256": "5ea292d8bb4fc4cfa04dce3f854751fd29af53d38d66dc0e7abfbc3d541e4483"
     },
     {
      "path": "agents/neko-security.md",
-     "sha256": "108f32dfbd8bbee75bde2cb3d327a3c8c11d2a600ff03ee88b9c8f02c7f746be"
+     "sha256": "914afacb9dd8d71171d802e7c9ccb3603104975d521653e8d80bf92c515b1b3a"
     },
     {
      "path": "agents/neko-simplifier.md",
-     "sha256": "35234fff26866a10f8bf5e3c1038b1b37e5f13454736eb32d901680aa5bf919f"
+     "sha256": "efdf51c0abfe155e758f99283d68d5147a0c068f5c9a52b4d60d6a7b5c89a911"
     },
     {
      "path": "agents/neko-skill-ops.md",
-     "sha256": "1a44378f184f9c00a4b94a1ba480c51e3172611c81afdf1a281f56059de0f212"
+     "sha256": "c9d63d8eb0bc4f7f242afa679318ae5c496b86db29bc239ecdbb0d11998f640b"
     },
     {
      "path": "agents/neko-tdd.md",
-     "sha256": "f394b5ce165d13817b5f75acaa85f01a3f193b2d79d56ea803825a5bbc7353e0"
+     "sha256": "608423251c62858bcd987a31fff2e44c201ffe27cc190207789a8d2ed14acccd"
     }
    ]
   }

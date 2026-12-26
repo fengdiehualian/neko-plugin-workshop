@@ -80,8 +80,8 @@
 
   <section>
     <h2>适用场景 <span class="en">When to use</span></h2>
-    <p class="lead">从零做一个能跑的 N.E.K.O 插件、修一个启动失败的插件、给现有插件做极简重构、或沉淀/审计一个 skill——交给专家团按 SOP 协作交付。</p>
-    <p class="muted">专家团以独立 agent 形式协作：主理人（云朵）负责编排、路由与汇总，9 名专家各司其职，阶段产出经 SendMessage 回传后由主理人汇编。结论优先、没把握就明说、完整可运行。 </p>
+    <p class="lead">从零做一个能跑的 N.E.K.O 插件、修一个启动失败的插件、给现有插件做极简重构、或沉淀/审计一个 skill——交给专家团按专家会诊流程交付。</p>
+    <p class="muted">专家团采用「专家会诊」：主理人（云朵）负责统筹与汇总，9 名专家按各自文档里的「会诊卡」各给一次意见，专家之间不互相对话；底座支持多 Agent 时按 SOP 协作，由主理人汇总后交付。底座不支持多 Agent（探测不到 TeamCreate / SendMessage / 子 Agent 能力）时降级为单 Agent 专家视角会诊：主理人按「单 agent 直调路由表」逐视角自查并一次汇总，不伪造多角色发言，并告知用户已降级。结论优先、没把握就明说、完整可运行。 </p>
   </section>
 
   <section>
@@ -194,6 +194,7 @@
         <tr><td><b>D</b> 沉淀/审计 skill</td><td>技能运营</td><td>云技主导（创建 → 查重 → 审计 → 应用）</td></tr>
       </tbody>
     </table>
+    <p class="muted" style="margin:10px 0 0">多 Agent 底座上由主理人召集相关专家分阶段会诊；底座不支持多 Agent 时降级为单 Agent 专家视角会诊（按单 agent 直调路由表逐视角自查、一次汇总并告知用户已降级）。</p>
   </section>
 
   <section>
