@@ -55,7 +55,8 @@ import {
   SANDBOX_EVENT_SCHEMA, SANDBOX_HISTORY_MAX, SANDBOX_HISTORY_REASON_HELD, SANDBOX_MAX_LINES, SANDBOX_PREP_LABELS,
   SANDBOX_RUN_STAGE_LIMIT_MIN, SANDBOX_SERVICE_ACTIONS, SANDBOX_SETUP_DIAG_DETAIL_CHARS, SANDBOX_SETUP_LABELS, applySandboxLine,
   buildSandboxSetupDiagnostics, clipText, createSandboxLineSplitter, createSandboxState as createSandboxEventState,
-  extractSandboxRunSummary, judgeSandboxRun, judgeSandboxSetup, maskSandboxReasonLabel, pushSandboxHistory,
+  extractSandboxRunSummary, judgeSandboxRun, judgeSandboxSetup, maskSandboxReasonLabel, maskSandboxSecrets, maskSandboxSetupText,
+  pushSandboxHistory,
 } from "./sandbox-events.mjs"
 import { planSandboxSetup, publicSetupPlan, validateSetupInput } from "./sandbox-setup.mjs"
 import { resolveLinkedProject } from "./projects.mjs"
@@ -102,6 +103,8 @@ const MAX_CHARS = 2_000_000
 const STDERR_TAIL_CHARS = 4000
 /** 一键安装部署的 stderr 尾巴放大到 32K 字:pip / uv / git 的报错比一次试运行长得多。 */
 const SETUP_STDERR_TAIL_CHARS = 32768
+/** 部署的 stderr 先留这么多原始字(比尾巴长一倍):脱敏可能把短值换成更长的占位,要在完整缓冲上脱敏之后再截到尾巴长度。 */
+const SETUP_STDERR_RAW_KEEP_CHARS = SETUP_STDERR_TAIL_CHARS * 2
 /** 工坊更新正在进行的相位(update.mjs 的 updateState.phase):这些相位里一键部署要回 429(更新会退出本进程)。 */
 const UPDATE_ACTIVE_PHASES = ["checking", "testing", "downloading", "merging", "verifying", "extracting", "applying"]
 
@@ -1423,6 +1426,8 @@ export function startSandboxSetup(state, input, ctx) {
     stage: "", stageAborted: "", stages: [],
     overflow: false, droppedLines: 0, lines: [], stderrTail: "",
     // 以下都是内部字段,publicSandboxRun() 不会带出去
+    // _stderrRawChars 累计 stderr 原始字数(诊断的 stderrTruncated 按它算);_stderrRawTail 留原始尾巴,供 setup 整段脱敏后再截
+    _stderrRawChars: 0, _stderrRawTail: "",
     _state: state, _queue: plan.map((s) => s.name), _cur: null, _chars: 0, _chunks: 0, _specs: specs,
     _python: paths.python, _script: located.script, _root: paths.root, _workshopRoot: ctx.workshopRoot,
     _env: setupForgeEnv(env), _envPull: setupPullEnv(env), _checkEnv: setupPullEnv(env), _limits: limits,
@@ -1544,6 +1549,22 @@ function stderrTailLimit(run) {
   return run && run.kind === "setup" ? SETUP_STDERR_TAIL_CHARS : STDERR_TAIL_CHARS
 }
 
+/** 把一次解码出来的 stderr 文本追加到记录上(数据块和收尾冲解码器都走这里)。
+ *  试运行/启停:和以前一样只留最后 4000 字(裸截)。
+ *  一键安装部署:原始字数一直累计到 _stderrRawChars;原文留在 _stderrRawTail(够长,跨数据块的凭据能拼起来),
+ *  每次在完整缓冲上先 maskSandboxSetupText(密钥类 + 用户文件夹下的用户名)再截到最后 32768 字写进 run.stderrTail ——
+ *  页面的 stderr 折叠块、轮询快照和诊断拿到的都不是明文,小 stderr 也一样;不等超过上限才脱敏。 */
+function appendStderr(run, text) {
+  if (run.kind !== "setup") {
+    run.stderrTail = (run.stderrTail + text).slice(-stderrTailLimit(run))
+    return
+  }
+  run._stderrRawChars = (Number.isInteger(run._stderrRawChars) ? run._stderrRawChars : 0) + text.length
+  const raw = ((typeof run._stderrRawTail === "string" ? run._stderrRawTail : "") + text).slice(-SETUP_STDERR_RAW_KEEP_CHARS)
+  run._stderrRawTail = raw
+  run.stderrTail = maskSandboxSetupText(raw).slice(-SETUP_STDERR_TAIL_CHARS)
+}
+
 /** 一键部署一步的完整 spawn 参数。口径唯一:
  *   · exec === "python" → file 是解释器,argv = [脚本, ...spec.args](spec.args 不含脚本,从子命令开始);
  *   · exec === "self"   → file 是当前运行时(process.execPath),argv = spec.args(不含可执行文件)。
@@ -1647,7 +1668,7 @@ function startNextStageInner(run) {
   log(run, `阶段 ${name} 已起 pid=${run.pid}`)
   child.stdout.on("data", (chunk) => onStdout(run, cur, chunk))
   child.stderr.on("data", (chunk) => {
-    run.stderrTail = (run.stderrTail + cur.errDecoder.decode(chunk, { stream: true })).slice(-stderrTailLimit(run))
+    appendStderr(run, cur.errDecoder.decode(chunk, { stream: true }))
   })
   child.on("error", (e) => onChildError(run, cur, e))
   // 以 close 收尾,不以 exit:close 要等进程结束且 stdio 都关了,exit 时流里可能还有没读完的行。
@@ -1696,7 +1717,7 @@ function onChildError(run, cur, e) {
 
 function onStageClose(run, cur, code) {
   if (cur.done) return
-  run.stderrTail = (run.stderrTail + cur.errDecoder.decode()).slice(-stderrTailLimit(run))
+  appendStderr(run, cur.errDecoder.decode())
   // close 之后先把解码器里剩的字节冲出来,再取最后一行(没有结尾换行的那一行)
   for (const line of cur.splitter.push(cur.decoder.decode())) pushLine(run, cur.st.name, line)
   const last = cur.splitter.flush()
@@ -1886,6 +1907,8 @@ function finishRun(run) {
  *  做法和 recordHistory 一样:建一个新的事件状态,把这次存下的行逐行并进去,再下结论、交给共享模块的
  *  buildSandboxSetupDiagnostics 按白名单脱敏截断(密钥类内容换成 <已隐去>,用户文件夹下的用户名换成 <用户>,
  *  每步说明最多 500 字、stderr 只留最后 8192 字;沙箱根、源码目录保留真实路径)。
+ *  stderr 尾巴在追加时已经按「先脱敏再截到 32768 字」存过;这里再传 stderrRawLength = _stderrRawChars(原始字数),
+ *  诊断的 stderrTruncated 仍按原始长度与 8192 比较。
  *  只挂在 state.setupDiag 上,下一次安装部署一开始就清空(startSandboxSetup),工坊重启即无;不落盘、不进日志、不进运行历史。
  *  互斥保证旧 run 的收尾不会晚于新部署开始(startSandboxSetup 先看 state.setup.alive),所以不会写坏新诊断。
  *  整段包在 try / catch 里:finishRun() 跑在子进程 close 的事件处理器里,这里抛错会把整个工坊进程带下去。
@@ -1903,7 +1926,7 @@ function recordSetupDiagnostics(run) {
       stopped: run.stopped, timedOut: run.timedOut, spawnError: run.spawnError,
       stage: run.stage, stageAborted: run.stageAborted, verdict,
       stages: run.stages.map((s) => ({ name: s.name, startedAt: s.startedAt, endedAt: s.endedAt, exitCode: s.exitCode })),
-      stderrTail: run.stderrTail, overflow: run.overflow, droppedLines: run.droppedLines,
+      stderrTail: run.stderrTail, stderrRawLength: run._stderrRawChars, overflow: run.overflow, droppedLines: run.droppedLines,
       totalLines: run.lines.length, env: run._facts || {},
     })
     log(run, `已记下部署诊断 ${run.id}`)
@@ -2263,8 +2286,11 @@ export function killSandboxTreeSync(state) {
 }
 
 /** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。
- *  超过 500 字的用共享模块的 clipText 截:留前 500 字再加「…」(长度 501),不静默切掉尾巴 ——
- *  buildSandboxSetupDiagnostics 按「进诊断前的 detail.length > 500」认 detailCut,任务文本据此写「只带了前 500 字」那一句。 */
+ *  先脱敏(只用 maskSandboxSecrets:密钥类内容换成 <已隐去>;公开 run.plan[].detail 不换用户名,和以前一致,
+ *  诊断和任务文本那一侧还会过 maskSandboxSetupText),再用共享模块的 clipText 截:留前 500 字再加「…」(长度 501) ——
+ *  不能先截再脱敏,否则卡在第 500 字处的网址「用户名:密码@」会被切掉 @,脱敏就认不出来了。
+ *  buildSandboxSetupDiagnostics 按「进诊断前的 detail.length > 500」认 detailCut,任务文本据此写「只带了前 500 字」那一句。
+ *  (钉版 forge 自己还会先把事件 detail 截到 500 字再发:那样被上游切剩半截的凭据片段这里恢复不了,见 tests/docs 的说明。) */
 function setupStepDetail(run, name) {
   if (!run || !Array.isArray(run.lines) || !name) return null
   for (let i = run.lines.length - 1; i >= 0; i--) {
@@ -2274,7 +2300,7 @@ function setupStepDetail(run, name) {
     try { ev = JSON.parse(line.text) } catch { continue }
     if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue
     if (ev.step !== name) continue
-    if (typeof ev.detail === "string" && ev.detail) return clipText(ev.detail, SANDBOX_SETUP_DIAG_DETAIL_CHARS)
+    if (typeof ev.detail === "string" && ev.detail) return clipText(maskSandboxSecrets(ev.detail), SANDBOX_SETUP_DIAG_DETAIL_CHARS)
   }
   return null
 }

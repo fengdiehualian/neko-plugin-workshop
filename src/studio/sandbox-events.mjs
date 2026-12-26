@@ -1468,7 +1468,8 @@ export function sandboxReasonLine(raw, argsText, includeArgs) {
  *  export、事件原文、stderr 永远不进:包不碰原始行。
  *  事件流里混着面板没读的行(版本不认识、不是 JSON、不是事件对象)时,事件里那一组后面加一行注意,写明有几行、因为什么。
  *  永远不带 --yes:带了就等于把确认设成默认。
- *  最后整个包过一遍用户名替换。不改 v、proc、input。 */
+ *  说明、原因标签这些自由文本最后和其他行一起过一遍 maskSandboxSecrets(能认出来的密钥类内容,含大写 KEY=值 赋值,
+ *  换成 <已隐去>),再整个包过一遍用户名替换(只换这两类,路径别的不动)。不改 v、proc、input。 */
 export function buildSandboxReproPack(v, proc, input) {
   const judge = v && typeof v === "object" ? v : {}
   const p = proc && typeof proc === "object" ? proc : {}
@@ -1623,8 +1624,9 @@ export function buildSandboxReproPack(v, proc, input) {
   L.push(p.yesUsed === true
     ? "有没有带 --yes:带了(工坊记的,不是事件)。这条命令没带 --yes:照着跑会停在退出码 20,要你自己确认。"
     : p.yesUsed === false ? "有没有带 --yes:没带(工坊记的,不是事件)。" : `有没有带 --yes:${REPRO_NONE}`)
-  // 最后一步:整个包过一遍用户名替换(detail、复现命令、复现信息里的路径都可能带着)
-  return maskSandboxUserPaths(L.join("\n"))
+  // 最后两步:整个包过一遍密钥类脱敏(说明、原因标签、标题、复现信息里可能带出密钥和 KEY=值 赋值),再过一遍用户名替换
+  // (detail、复现命令、复现信息里的路径都可能带着)。两步都幂等;只换密钥类内容与用户文件夹下的用户名,别的路径不动。
+  return maskSandboxUserPaths(maskSandboxSecrets(L.join("\n")))
 }
 
 // ---------------------------------------------------------------- 让 AI 帮我修(二期,方案 9.5)
@@ -1794,6 +1796,8 @@ export function sandboxFixDetail(v) {
  *  meta.json 有入口参数值、export.json 是完整的导出,把路径交给哈基米等于让它自己去开);参数的键名也不另写 —— 说明原文里可能带着
  *  (上一段说的那一种情形)。
  *  路径不替换用户名(哈基米要照着真路径去读日志),所以这段话不是复现包,不能往公开的地方贴。
+ *  说明原文、原因标签等自由文本最后整段过一遍 maskSandboxSecrets(能认出来的密钥类内容,含大写 KEY=值 赋值,换成 <已隐去>);
+ *  参数值的规矩在前,两者都幂等;用户名照旧不换。
  *  部署失败后的任务文本是另一份(buildSandboxSetupFixTask,下面「一键安装部署失败后的脱敏与任务文本」一节):末句故意不同 ——
  *  部署重跑由用户在面板上点「重试」,不能让哈基米自己跑安装脚本;两版不要当成不一致去修。
  *  不改 v、proc、argsText。 */
@@ -1876,7 +1880,9 @@ export function buildSandboxFixTask(v, proc, argsText, pluginDir) {
   } else {
     L.push(version ? FIX_ASK_NO_LOG_VERSION : FIX_ASK_NO_LOG)
   }
-  return L.join("\n")
+  // 最后整段过一遍密钥类脱敏(只换密钥类内容;用户名照旧不换,哈基米要照真路径去读日志):
+  // 说明原文、原因标签、日志路径这些位置可能带出 sk- 之类的密钥、网址里的「用户名:密码@」、大写 KEY=值 赋值
+  return maskSandboxSecrets(L.join("\n"))
 }
 
 // ---------------------------------------------------------------- 一键安装部署失败后的脱敏与任务文本(二期)
@@ -1890,7 +1896,7 @@ export const SANDBOX_SETUP_FIX_TITLE = "【请帮我修沙箱部署】(来自「
 const SECRET_MASK = "<已隐去>"
 
 /** 把一段文字里能认出来的密钥类内容换成 <已隐去>(部署失败的说明、stderr 进诊断、进任务文本之前都过这一遍)。
- *  不是字符串原样返回;幂等(换过的再跑一遍不变)。八条规则按下面固定顺序跑,顺序不能换:
+ *  不是字符串原样返回;幂等(换过的再跑一遍不变)。九条规则按下面固定顺序跑,顺序不能换:
  *    R1 网址里的「用户名:密码@」:scheme://userinfo@ → scheme://<已隐去>@。必须先于 R2:
  *       PIP_INDEX_URL=https://u:p@mirror/simple 这种没有查询参数的写法只能靠这一条;带查询参数的
  *       https://u:p@host/?token=abc 两条都要跑到(先 R1 再 R2)。只在有 scheme(x://)时认,裸写的 user:pass@host 不认。
@@ -1906,8 +1912,15 @@ const SECRET_MASK = "<已隐去>"
  *    R6 OpenAI 形态的密钥:sk- 后面 12 个字以上 → <已隐去>(sk-x 这种不足 12 字的不认,照录)
  *    R7 GitHub 形态的令牌:ghp_ / gho_ / ghu_ / ghs_ / ghr_ 后面 16 个字以上、github_pat_ 后面 20 个字以上 → <已隐去>
  *    R8 PEM 私钥块:-----BEGIN ... PRIVATE KEY----- 到 -----END ... PRIVATE KEY-----(或者到结尾)→ <已隐去>(不分大小写)
+ *    R9 大写环境变量式的 KEY=值 赋值:名字整体是 (?:[A-Z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASSPHRASE),
+ *       前面是行首或者不是字母数字下划线的字(^|[^A-Za-z0-9_]),后面跟 [ \t]*=[ \t]*;值可以是用成对的双引号或单引号
+ *       括起来的(里面可以有空格),或者到空白、引号、逗号、分号、& 为止的一段;空值不认;引号原样保留。
+ *       所以 OPENAI_API_KEY=plain、PASSWORD=plain、TOKEN=plain、DB_PASSWORD="p@ss word"、GITHUB_TOKEN=…、
+ *       AWS_SECRET_ACCESS_KEY=… 整个值都换成 <已隐去>;只认大写 env 风格的名字,小写 token=abc、notapikey=1、
+ *       TOKENIZER=…、PASSWORD_HINT=…、MONKEY=…、KEYBOARD=…、PASSWORDS=… 这些不动(照录)。
  *  认不出来的照录(别家的云密钥、自定义头、base64 里嵌的凭据、裸写的 user:pass@host 都不认)。
- *  R4 可能把 Authorization 行里后面接的一句也一起换掉,R5 会把 MY_APIKEY=… 这种也换掉:都是宁多勿漏的取舍。 */
+ *  R4 可能把 Authorization 行里后面接的一句也一起换掉,R5 会把 MY_APIKEY=… 这种也换掉,R9 会把 PASSWORD=… 这类大写
+ *  KEY=值 也换掉:都是宁多勿漏的取舍。 */
 export function maskSandboxSecrets(text) {
   if (typeof text !== "string") return text
   return text
@@ -1919,6 +1932,12 @@ export function maskSandboxSecrets(text) {
     .replace(/\bsk-[A-Za-z0-9_\-]{12,}/g, SECRET_MASK)
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})/g, SECRET_MASK)
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/gi, SECRET_MASK)
+    .replace(
+      /(^|[^A-Za-z0-9_])((?:[A-Z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASSPHRASE))([ \t]*=[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;&]+))/g,
+      (m, lead, name, eq, dq, sq) => dq !== undefined ? `${lead}${name}${eq}"${SECRET_MASK}"`
+        : sq !== undefined ? `${lead}${name}${eq}'${SECRET_MASK}'`
+          : `${lead}${name}${eq}${SECRET_MASK}`,
+    )
 }
 
 /** 部署诊断与部署版任务文本的整段脱敏:先换密钥类内容(maskSandboxSecrets),再把用户文件夹下的用户名换成 <用户>
@@ -1946,15 +1965,16 @@ function setupDiagInt(x) {
 
 /** 一次已结束的一键安装部署的诊断(白名单、键序固定,给 GET /api/sandbox/setup/diagnostics 和部署版任务文本用)。
  *  input = { id, mode, root, repoDir, startedAt, endedAt, exitCode, stopped, timedOut, spawnError, stage, stageAborted,
- *            verdict: judgeSandboxSetup 的返回, stages: [{name,startedAt,endedAt,exitCode}], stderrTail, overflow, droppedLines,
+ *            verdict: judgeSandboxSetup 的返回, stages: [{name,startedAt,endedAt,exitCode}], stderrTail, stderrRawLength, overflow, droppedLines,
  *            totalLines, env: {python,pythonRuns,pythonHasVenv,uvOnPath,venvExists,gitOk,tarOk,forgeOk,forgeReason} }。
  *  脱敏逐个字段来,不把 verdict 原样带过:
  *    · verdict 里每个字符串字段(mode / status / detail 可以是 null,照旧 null)一律 maskSandboxSetupText 再 clipText 200;
  *      detail 按每步说明那一档 clipText 500(它和失败那一步的说明是同一段);
  *    · verdict.plan[].detail 先 maskSandboxSetupText 再 clipText 500,detailCut = 进诊断前的 detail.length > 500
- *      (runner 的 setupStepDetail 用同一个 clipText 截过:超过 500 字的留前 500 字再加「…」,长度 501,所以这里认得出
- *      「原说明超过 500 字」;脱敏膨胀后超过 500 字的也一并算截过。任务文本据此写「只带了前 500 字」那一句);
- *    · stderrTail = 脱敏后的最后 8192 字;stderrTruncated = 原 stderrTail.length > 8192;不另给原字数;
+ *      (runner 的 setupStepDetail 先用 maskSandboxSecrets 脱敏再用同一个 clipText 截过:超过 500 字的留前 500 字再加「…」,
+ *      长度 501,所以这里认得出「原说明超过 500 字」;脱敏膨胀后超过 500 字的也一并算截过。任务文本据此写「只带了前 500 字」那一句);
+ *    · stderrTail = 脱敏后的最后 8192 字;stderrTruncated = 原始字数 > 8192(显式给的 stderrRawLength 是非负整数时按它算,
+ *      否则退回 stderrTail.length —— runner 先脱敏再存尾巴,尾巴长度不再是原始字数);不另给原字数;
  *    · env.python 脱敏再 clipText 200;其余布尔与枚举照原值(布尔只认 === true,枚举脱敏截断);
  *    · 沙箱根、源码目录是结构性路径:root / repoDir 保留真实路径(不换用户名,哈基米要照它读文件);id 脱敏再截 200。
  *  严禁出现的字段:lines、spec、argv、_env、_envPull、warnings、任意带 _ 前缀的键。不写日志、不落盘、不抛错。 */
@@ -1965,6 +1985,7 @@ export function buildSandboxSetupDiagnostics(input) {
   const stagesIn = Array.isArray(inp.stages) ? inp.stages.filter((x) => x && typeof x === "object") : []
   const envIn = inp.env && typeof inp.env === "object" ? inp.env : {}
   const rawStderr = typeof inp.stderrTail === "string" ? inp.stderrTail : ""
+  const stderrRawLength = Number.isInteger(inp.stderrRawLength) && inp.stderrRawLength >= 0 ? inp.stderrRawLength : rawStderr.length
   return {
     schema: 1,
     id: setupDiagText(inp.id, 200),
@@ -2016,7 +2037,7 @@ export function buildSandboxSetupDiagnostics(input) {
       }),
     },
     stderrTail: maskSandboxSetupText(rawStderr).slice(-SANDBOX_SETUP_DIAG_STDERR_CHARS),
-    stderrTruncated: rawStderr.length > SANDBOX_SETUP_DIAG_STDERR_CHARS,
+    stderrTruncated: stderrRawLength > SANDBOX_SETUP_DIAG_STDERR_CHARS,
     env: {
       python: setupDiagText(envIn.python, 200),
       pythonRuns: envIn.pythonRuns === true,
@@ -2056,6 +2077,8 @@ function setupFixElapsed(startedAt, endedAt) {
  *  (工坊没留下诊断时:正文里只有结果卡上的模式、失败步骤、退出码和每步的状态行,没有沙箱文件夹、每步说明、stderr 和环境事实)。
  *  纯函数:不改 v 和 diag、任何输入不抛错、恒返回字符串。builder 自己再套一遍脱敏兜底:每个进文本的字符串过 maskSandboxSecrets;
  *  每步说明与 stderr 再过 maskSandboxUserPaths(所以就算喂进来的 diag 没脱敏,文本里的密钥和用户文件夹下的用户名也换掉了)。
+ *  说明和 stderr 正常取自诊断,诊断侧已先脱敏再截断(runner 的 setupStepDetail 先 maskSandboxSecrets 再 clipText 500;
+ *  stderr 追加时已 maskSandboxSetupText 并只留尾巴,诊断再过一遍),这里再兜一遍底。
  *  沙箱文件夹、源码目录两行是结构性路径:只过 maskSandboxSecrets,保留真实路径(哈基米要照它去读文件),不能往公开的地方贴;
  *  解释器那行照诊断给的(诊断里 env.python 已按整段脱敏换过用户名),这里也只过 maskSandboxSecrets。
  *  固定顺序,有值才写:标题、模式、沙箱文件夹、源码目录、停在哪一步、退出码、后端记下的原因、安装脚本没起来、环境事实、每一步
@@ -2112,8 +2135,9 @@ export function buildSandboxSetupFixTask(v, diag) {
       const skip = typeof s.skipReason === "string" ? s.skipReason : ""
       const exitCode = Number.isInteger(s.exitCode) ? String(s.exitCode) : "—"
       L.push(`- ${sec(label)} · ${sec(stateText)}${skip ? `(${free(skip)})` : ""} · 退出码 ${exitCode} · 用时 ${setupFixElapsed(s.startedAt, s.endedAt)}`)
-      // 每步说明只在有诊断时带(诊断里的已经脱敏截断过;没有诊断就整段不带,预览里照实说)。
-      // 这里再兜一遍底:脱敏、按 500 字截断(截过的再截一次不变),被截过就写那一句注意
+      // 每步说明只在有诊断时带(诊断里的已经先脱敏、再截断过,见 buildSandboxSetupDiagnostics;runner 的 setupStepDetail
+      // 也是按「先脱敏、后截到 500 字」存的,超过 500 字的第 500 字处不会把网址凭据切剩半截)。
+      // 没有诊断就整段不带,预览里照实说。这里再兜一遍底:脱敏、按 500 字截断(截过的再截一次不变),被截过就写那一句注意
       const dp = diagPlan.find((x) => x.name === name) || (name === "" ? diagPlan[i] || null : null)
       const rawDetail = dp && typeof dp.detail === "string" && dp.detail !== "" ? free(dp.detail).trim() : ""
       const detail = rawDetail !== "" ? clipText(rawDetail, SANDBOX_SETUP_DIAG_DETAIL_CHARS) : ""

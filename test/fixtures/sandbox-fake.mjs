@@ -285,6 +285,16 @@ const CASES = {
   },
   reasonecho: (o) => CASES.reason(o, false),
   reasonpart: (o) => CASES.reason(o, true),
+
+  // 说明原文里带假密钥(不带 sk- 的大写 KEY=值 赋值、网址 userinfo、用户目录):试运行版的求助文本(任务文本、复现包、失败摘要)都要脱敏
+  secret: (o) => {
+    emit("run", "fail", {
+      attribution: "plugin", exit_code: 10, http_status: 200,
+      detail: 'run 状态 failed：OPENAI_API_KEY=plain-openai PASSWORD="p@ss word" TOKEN=plain-token https://bob:SI_SECRET_PW@mirror.invalid/simple C:\\Users\\alice\\x',
+      data: seen(o),
+    })
+    return 10
+  },
 }
 
 function cmdStop(o) {
@@ -354,6 +364,10 @@ function cmdPluginAdd(o) {
 /** 一键安装部署(二期)的四个子命令。沙箱根里的标记:
  *    fail-<cmd>         发 fail、退 2   hang-<cmd>  先挂着不退(25 秒后返回 0)
  *    fail-<cmd>-long    发 fail、退 2,说明超过 500 字(前 500 字之后还有「TAIL_500_后面还有内容」;给「说明被截到 500 字」的注意句用)
+ *    fail-<cmd>-secret  发 fail、退 2,短说明里带假密钥(OPENAI_API_KEY/PASSWORD/TOKEN 的 KEY=值 赋值、网址 userinfo、sk-、用户目录)
+ *    fail-<cmd>-secret500 发 fail、退 2,说明超过 500 字,网址的「用户名:密码@」正好卡在第 500 字处(原样先截会剩半截密码)
+ *    fail-<cmd>-forgecut 发 fail、退 2,模拟钉版 forge 的 _EventLog.emit 先把说明截到 500 字再加「…」再发事件
+ *                       (上游预截断留下的半截凭据工坊这边认不出来,给已知限制的残余行为用例用)
  *    delay-<cmd>        内容是毫秒数:先睡这么久再发 ok(给「进行中」轮询用)
  *    prepare-bad-config prepare 写一份 mode/repo 不对的 config.json 再退 0(给「退 0 但复核失败」用) */
 async function cmdSetup(o, cmd) {
@@ -378,6 +392,26 @@ async function cmdSetup(o, cmd) {
   if (root && marker(root, `hang-${cmd}`)) {
     await sleep(LIFE_MS)
     return 0
+  }
+  const forgeCut = root && marker(root, `fail-${cmd}-forgecut`)
+  if (root && (marker(root, `fail-${cmd}-secret500`) || forgeCut)) {
+    // 网址的「用户名:密码@」正好卡在第 500 字处:网址从第 480 个字开始,@ 在第 504 个字(> 500)。
+    // 假 forge 默认不截(原样超长);forgecut 标记模拟真 forge 先在 500 字处切一刀再加「…」(_short 的样子)。
+    // 先脱敏后截断(工坊这一侧)能整段换掉 userinfo;被 forge 预截断过的半截密码工坊认不出来。
+    const head = `${cmd} 失败（沙箱根里有 fail-${cmd}-${forgeCut ? "forgecut" : "secret500"} 标记）；OPENAI_API_KEY=plain-openai PASSWORD="p@ss word" `
+    const pad = "长".repeat(Math.max(0, 480 - head.length))
+    const raw = `${head}${pad}https://bob:SI_SECRET_PW@mirror.invalid/simple ${"尾".repeat(200)}`
+    const detail = forgeCut ? raw.slice(0, 500) + "…" : raw
+    emit(cmd, "fail", { exit_code: 2, detail, data: seenSetup(o) })
+    return 2
+  }
+  if (root && marker(root, `fail-${cmd}-secret`)) {
+    emit(cmd, "fail", {
+      exit_code: 2,
+      detail: `${cmd} 失败（沙箱根里有 fail-${cmd}-secret 标记）；OPENAI_API_KEY=plain-openai PASSWORD="p@ss word" TOKEN=plain-token https://bob:SI_SECRET_PW@mirror.invalid/simple C:\\Users\\alice\\x`,
+      data: seenSetup(o),
+    })
+    return 2
   }
   if (root && marker(root, `fail-${cmd}-long`)) {
     // 说明超过 500 字:事件里的 detail 原样(不截,和真 forge 截在 500 字 +「…」是两种形态,工坊两边都要认成 detailCut);

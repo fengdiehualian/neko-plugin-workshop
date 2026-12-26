@@ -1194,6 +1194,10 @@ describe("一键安装部署:阶段链(假 forge)", () => {
         expect(tail.startsWith("甲")).toBe(true)
         expect(tail.includes("乙".repeat(100))).toBe(true)
         expect(tail.endsWith("[sandbox] 依赖安装完成（fake install，未联网）\n")).toBe(true)
+        // 诊断的 stderrTruncated 仍按原始字数(远大于 8192)算,不按脱敏截断后的尾巴长度算
+        const bdiag = sandboxSetupDiagnostics(state).diag as Rec
+        expect(bdiag.stderrTail.length).toBe(8192)
+        expect(bdiag.stderrTruncated).toBe(true)
       } finally { await settleSetup(state) }
     }
     // 2) 行数超过 2000:overflow/droppedLines
@@ -1371,6 +1375,17 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(diag.stderrTruncated).toBe(false)
       expect("stderrCut" in diag).toBe(false)
       for (const bad of SENTINELS) expect(diag.stderrTail, "stderrTail 不该有:" + bad).not.toContain(bad)
+      // 小 stderr(< 32768)在追加时就先脱敏再保存:state.setup.stderrTail、轮询快照和诊断拿到的都不是明文(不只在超过上限时才脱敏)
+      const snap = sandboxRunSnapshot(state, run.id, 0) as Rec
+      expect(snap.ok).toBe(true)
+      for (const [label, tail] of [["state.setup.stderrTail", state.setup.stderrTail], ["sandboxRunSnapshot.stderrTail", snap.stderrTail], ["diag.stderrTail", diag.stderrTail]] as [string, string][]) {
+        expect(tail, label + " 已脱敏").toContain("<已隐去>")
+        expect(tail, label + " 已脱敏").toContain("<用户>")
+        expect(tail, label + " 不含明文 Authorization").not.toContain("Authorization: Bearer")
+        for (const bad of SENTINELS) expect(tail, label + " 不该有:" + bad).not.toContain(bad)
+      }
+      expect(snap.stderrTail).toBe(state.setup.stderrTail)
+      expect(diag.stderrTail).toBe(state.setup.stderrTail)
       // 环境事实:部署开始时预检的(布尔 + 解释器路径,路径里的用户名已换)
       expect(diag.env).toEqual({
         python: maskSandboxSetupText(shop.config.pythonPath), pythonRuns: true, pythonHasVenv: true, uvOnPath: false, venvExists: false,
@@ -1453,6 +1468,104 @@ describe("一键安装部署:阶段链(假 forge)", () => {
       expect(doc2.detail).toBe("doctor 失败（沙箱根里有 fail-doctor 标记，是测试让它失败的）")
       const text2 = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run2), diag2)
       expect(text2).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+    } finally { await settleSetup(state) }
+  }, 60000)
+
+  test("部署诊断与公开 run、任务文本:说明先脱敏再截断(假 forge 的 fail-doctor-secret / secret500 标记);卡在第 500 字处的网址 userinfo 整段换掉、detailCut=true;公开 run 保留真实用户名、诊断与任务文本换成 <用户>", async () => {
+    const shop = makeShop()
+    const state = createSandboxState()
+    try {
+      // 1) 短说明:OPENAI_API_KEY / PASSWORD / TOKEN 的 KEY=值 赋值、网址 userinfo、用户目录都换掉
+      touch(join(shop.root, "fail-doctor-secret"))
+      expect(setup(shop, state, { mode: "cloned" }).ok).toBe(true)
+      const run = await waitSetup(state)
+      expect(run.alive).toBe(false)
+      const ev = evOf(state, "doctor")
+      // 前提:假 forge 发出来的事件里原样带着这些假密钥(脱敏是工坊这一侧做的)
+      for (const raw of ["plain-openai", "p@ss word", "plain-token", "bob:SI_SECRET_PW", "C:\\Users\\alice\\x"]) expect(ev.detail, "事件原文里要有:" + raw).toContain(raw)
+      const MASKED_PUBLIC = 'doctor 失败（沙箱根里有 fail-doctor-secret 标记）；OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>" TOKEN=<已隐去> https://<已隐去>@mirror.invalid/simple C:\\Users\\alice\\x'
+      const MASKED_DIAG = 'doctor 失败（沙箱根里有 fail-doctor-secret 标记）；OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>" TOKEN=<已隐去> https://<已隐去>@mirror.invalid/simple C:\\Users\\<用户>\\x'
+      const docRun = run.plan.find((s: Rec) => s.name === "doctor")
+      // 公开 run 的 plan detail:只过密钥类脱敏,用户名照旧不换(工具契约不变)
+      expect(docRun.detail).toBe(MASKED_PUBLIC)
+      expect(docRun.detail).toContain("alice")
+      for (const bad of ["plain-openai", "p@ss word", "plain-token", "SI_SECRET_PW", "bob:"]) expect(docRun.detail, "公开 run 不该有:" + bad).not.toContain(bad)
+      const res = sandboxSetupDiagnostics(state)
+      expect(res.ok).toBe(true)
+      const diag = res.diag as Rec
+      const doc = diag.verdict.plan.find((s: Rec) => s.name === "doctor")
+      expect(doc.detail).toBe(MASKED_DIAG)
+      expect(doc.detailCut).toBe(false)
+      expect(diag.verdict.detail).toBe(MASKED_DIAG)
+      expect(JSON.stringify(diag)).not.toContain("bob:")
+      const text = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run), diag)
+      expect(text).toContain(MASKED_DIAG)
+      expect(text).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      for (const bad of ["plain-openai", "p@ss word", "plain-token", "SI_SECRET_PW", "bob:", "alice"]) expect(text, "任务文本不该有:" + bad).not.toContain(bad)
+      rmSync(join(shop.root, "fail-doctor-secret"))
+
+      // 2) 长说明:网址的「用户名:密码@」卡在第 500 字处 —— 先 maskSandboxSecrets 再 clipText,整段 userinfo 在截断之前换成 <已隐去>
+      touch(join(shop.root, "fail-doctor-secret500"))
+      expect(setup(shop, state, { mode: "cloned" }).ok).toBe(true)
+      const run500 = await waitSetup(state)
+      expect(run500.alive).toBe(false)
+      const ev500 = evOf(state, "doctor")
+      expect(ev500.detail.length).toBeGreaterThan(500)
+      // 网址的 userinfo 末尾的 @(mirror 前的那个)在第 500 字之后(p@ss word 里还有个 @,所以认 @mirror)
+      expect(ev500.detail.indexOf("@mirror")).toBeGreaterThan(500)
+      // 对照:原样先切 500 字,只剩半截密码(URL 的 @ 在 500 之后)
+      expect(ev500.detail.slice(0, 500)).toContain("bob:SI_SECRE")
+      expect(ev500.detail.slice(0, 500)).not.toContain("@mirror")
+      const docRun500 = run500.plan.find((s: Rec) => s.name === "doctor")
+      expect(docRun500.detail.length).toBe(501)
+      expect(docRun500.detail.endsWith("…")).toBe(true)
+      expect(docRun500.detail).toContain('OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>"')
+      expect(docRun500.detail).toContain("https://<已隐去>@mirror")
+      for (const bad of ["plain-openai", "p@ss word", "SI_SECRET", "bob:", "SI_SECRE"]) expect(docRun500.detail, "公开 run 不该有:" + bad).not.toContain(bad)
+      const res500 = sandboxSetupDiagnostics(state)
+      expect(res500.ok).toBe(true)
+      const diag500 = res500.diag as Rec
+      const doc500 = diag500.verdict.plan.find((s: Rec) => s.name === "doctor")
+      expect(doc500.detail).toBe(docRun500.detail)
+      expect(doc500.detailCut).toBe(true)
+      expect(diag500.verdict.detail).toBe(doc500.detail)
+      const text500 = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run500), diag500)
+      expect(text500).toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
+      expect(text500).toContain(doc500.detail)
+      for (const bad of ["plain-openai", "p@ss word", "SI_SECRET", "bob:", "SI_SECRE"]) expect(text500, "任务文本不该有:" + bad).not.toContain(bad)
+    } finally { await settleSetup(state) }
+  }, 60000)
+
+  test("已知限制:钉版 forge 先把事件说明截到 500 字再加「…」时(假 forge 的 fail-doctor-forgecut 标记),被上游切剩的半截网址凭据工坊侧恢复不了 —— 钉住残余行为", async () => {
+    const shop = makeShop()
+    touch(join(shop.root, "fail-doctor-forgecut"))
+    const state = createSandboxState()
+    try {
+      expect(setup(shop, state, { mode: "cloned" }).ok).toBe(true)
+      const run = await waitSetup(state)
+      expect(run.alive).toBe(false)
+      const ev = evOf(state, "doctor")
+      // 事件到手时就已经是 forge _short(500) 之后的形态:长度 501,以「…」结尾,网址的 userinfo 被切在半截(没有 @)
+      expect(ev.detail.length).toBe(501)
+      expect(ev.detail.endsWith("…")).toBe(true)
+      expect(ev.detail).toContain("https://bob:SI_SECRE…")
+      expect(ev.detail).not.toContain("@mirror")
+      // 工坊仍会换掉它认得出的 KEY=值 赋值;认不出的半截 userinfo 原样留着(先截后脱敏/预截断都恢复不了)
+      const docRun = run.plan.find((s: Rec) => s.name === "doctor")
+      expect(docRun.detail).toContain('OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>"')
+      expect(docRun.detail).toContain("https://bob:SI_SECRE…")
+      expect(docRun.detail).not.toContain("SI_SECRET_PW")
+      const res = sandboxSetupDiagnostics(state)
+      expect(res.ok).toBe(true)
+      const diag = res.diag as Rec
+      const doc = diag.verdict.plan.find((s: Rec) => s.name === "doctor")
+      expect(doc.detail).toBe(docRun.detail)
+      // 脱敏变短之后长度不再超过 500:detailCut 变成 false,任务文本不写「只带了前 500 字」那句(尾部仍有 forge 的「…」)
+      expect(doc.detail.length).toBeLessThanOrEqual(500)
+      expect(doc.detailCut).toBe(false)
+      const text = buildSandboxSetupFixTask(judgeSandboxSetup(createEventState(), run), diag)
+      expect(text).toContain("https://bob:SI_SECRE…")
+      expect(text).not.toContain("注意:这段说明工坊只带了前 500 字,后面没有了。")
     } finally { await settleSetup(state) }
   }, 60000)
 })

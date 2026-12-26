@@ -2684,6 +2684,23 @@ describe("复现包 buildSandboxReproPack(二期,方案 9.2)", () => {
     expect(pack.split("\n")[0]).toBe("【试运行复现包】(工坊 · 试运行沙箱)")
     expect(pack.split("\n").slice(1).every((l) => l.includes(":") && l.trim() === l && l !== "")).toBe(true)
   })
+
+  test("说明原文和原因标签里的密钥类内容也换成 <已隐去>(R1-R9,含不带 sk- 的大写 KEY=值 赋值);用户名照旧换,参数值规矩不变", () => {
+    const base = reproOf("s10-plugin-error.ndjson", { input: { argsText: "" } })
+    const detail = '失败: OPENAI_API_KEY=plain-openai PASSWORD="p@ss word" https://bob:SI_PW@mirror.invalid/simple?a=1&token=SI_T sk-live-ABCdef1234567890 C:\\Users\\alice\\x'
+    const withReason = (raw: string) => buildSandboxReproPack(
+      { ...base.v, detail, facts: base.v.facts.map((f) => (f.field === "data.reason" ? { ...f, value: raw, text: `${raw} (没见过的原因标签)` } : f)) },
+      base.run, base.input,
+    )
+    const pack = withReason("TOKEN=plain-token")
+    expect(row(pack, "说明")).toBe(`说明(事件原文):失败: OPENAI_API_KEY=<已隐去> PASSWORD="<已隐去>" https://<已隐去>@mirror.invalid/simple?a=1&token=<已隐去> <已隐去> C:\\Users\\<用户>\\x`)
+    expect(row(pack, "原因标签")).toBe("原因标签:TOKEN=<已隐去> (没见过的原因标签)")
+    for (const bad of ["plain-openai", "p@ss word", "bob:", "SI_PW", "SI_T", "sk-live-ABCdef1234567890", "plain-token", "alice"]) {
+      expect(pack, "复现包里不该有:" + bad).not.toContain(bad)
+    }
+    // 密钥脱敏与用户名替换都幂等
+    expect(maskSandboxUserPaths(maskSandboxSecrets(pack))).toBe(pack)
+  })
 })
 
 // ---------------------------------------------------------------- 让 AI 帮我修(二期,方案 9.5)
@@ -3314,6 +3331,23 @@ describe("让 AI 帮我修 buildSandboxFixTask(二期,方案 9.5)", () => {
     expect(outside[0]).toBe(TITLE)
     expect(outside[outside.length - 1]).toBe(ASK_LOG)
     expect(outside.slice(1, -1).every((l) => l.includes(":") && l.trim() === l && l !== "")).toBe(true)
+  })
+
+  test("说明原文和原因标签里的密钥类内容也换成 <已隐去>(R1-R9,含不带 sk- 的大写 KEY=值 赋值);路径里的用户名照旧不换;参数值规矩不变", () => {
+    const base = fixOf("s10-plugin-error.ndjson")
+    const detail = '失败: OPENAI_API_KEY=plain-openai PASSWORD=\'p@ss word\' https://bob:SI_PW@mirror.invalid/simple?token=SI_T sk-live-ABCdef1234567890 C:\\Users\\alice\\x'
+    const v = { ...base.v, detail, detailCut: null, reason: { raw: "TOKEN=plain-token", zh: null, known: false } }
+    const text = buildSandboxFixTask(v, base.run, "")
+    // R9 的裸值到空白、引号、逗号、分号、& 为止:紧跟在标签后面的括号也一起被当成值的一部分(宁多勿漏)
+    expect(row(text, "原因标签")).toBe("原因标签:TOKEN=<已隐去>")
+    expect(row(text, "说明")).toBe(DETAIL_HEAD)
+    expect(lines(text)).toContain(`失败: OPENAI_API_KEY=<已隐去> PASSWORD='<已隐去>' https://<已隐去>@mirror.invalid/simple?token=<已隐去> <已隐去> C:\\Users\\alice\\x`)
+    for (const bad of ["plain-openai", "p@ss word", "bob:", "SI_PW", "SI_T", "sk-live-ABCdef1234567890", "plain-token"]) {
+      expect(text, "任务文本里不该有:" + bad).not.toContain(bad)
+    }
+    // 任务文本不换用户名(哈基米要照真路径去读日志),只换密钥类内容
+    expect(text).toContain("C:\\Users\\alice\\x")
+    expect(maskSandboxSecrets(text)).toBe(text)
   })
 })
 
@@ -4737,6 +4771,32 @@ describe("部署诊断的脱敏 maskSandboxSecrets / maskSandboxSetupText(二期
     ["github_pat_11ABCDEFG0abcdefghijklmnop", U],
     ["-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----", U],
     ["-----begin private key-----\nMIIabc\n-----end private key-----", U],
+    // R9:大写环境变量式的 KEY=值 赋值(不带 sk- 之类的值也换),成对引号原样保留
+    ["OPENAI_API_KEY=plain", `OPENAI_API_KEY=${U}`],
+    ["PASSWORD=plain", `PASSWORD=${U}`],
+    ["TOKEN=plain", `TOKEN=${U}`],
+    ["SECRET=plain", `SECRET=${U}`],
+    ["PASSWD=plain", `PASSWD=${U}`],
+    ["PWD=plain", `PWD=${U}`],
+    ["PASSPHRASE=plain", `PASSPHRASE=${U}`],
+    ["GITHUB_TOKEN=plain", `GITHUB_TOKEN=${U}`],
+    ["AWS_SECRET_ACCESS_KEY=plain", `AWS_SECRET_ACCESS_KEY=${U}`],
+    ["export PREFIX_TOKEN=plain", `export PREFIX_TOKEN=${U}`],
+    ["PASSWORD=abc def", `PASSWORD=${U} def`],
+    ['DB_PASSWORD="p@ss word"', `DB_PASSWORD="${U}"`],
+    ["DB_PASSWORD='p@ss word'", `DB_PASSWORD='${U}'`],
+    // R9:空值不认;只认大写 env 风格的名字,普通文本与相近的名字照录
+    ["PASSWORD=", "PASSWORD="],
+    ['PASSWORD=""', 'PASSWORD=""'],
+    ["PASSWORD=''", "PASSWORD=''"],
+    ["TOKEN=   ", "TOKEN=   "],
+    ["token=abc", "token=abc"],
+    ["TOKENIZER=1", "TOKENIZER=1"],
+    ["PASSWORD_HINT=1", "PASSWORD_HINT=1"],
+    ["PASSWORDS=1", "PASSWORDS=1"],
+    ["MONKEY=1", "MONKEY=1"],
+    ["KEYBOARD=1", "KEYBOARD=1"],
+    ["MY_KEY_FILE=1", "MY_KEY_FILE=1"],
     // 不动的:git@ 没有 scheme、普通网址没有 userinfo 或敏感参数、本地路径、太短的 sk-
     ["git@github.com:x/y.git", "git@github.com:x/y.git"],
     ["https://github.com/a/b", "https://github.com/a/b"],
@@ -4749,7 +4809,7 @@ describe("部署诊断的脱敏 maskSandboxSecrets / maskSandboxSetupText(二期
     ["sk-x", "sk-x"],
   ]
 
-  test("八条规则逐条:userinfo、查询参数、Bearer、Authorization、api-key 类头、sk-、gh-、PEM;不认的照录;每条都幂等", () => {
+  test("九条规则逐条:userinfo、查询参数、Bearer、Authorization、api-key 类头、sk-、gh-、PEM、大写 KEY=值;不认的照录;每条都幂等", () => {
     for (const [inp, want] of CASES) {
       expect(maskSandboxSecrets(inp), inp).toBe(want)
       expect(maskSandboxSecrets(want), "幂等:" + inp).toBe(want)
@@ -4789,6 +4849,53 @@ describe("部署诊断的脱敏 maskSandboxSecrets / maskSandboxSetupText(二期
     expect(maskSandboxSecrets("sk-123456789012")).toBe(U)
     // 非字符串原样返回
     for (const v of [null, undefined, 42, {}, ["x"]]) expect(maskSandboxSecrets(v as any)).toBe(v as any)
+  })
+
+  test("R9 大写 KEY=值:覆盖 OPENAI_API_KEY/PASSWORD/TOKEN 等不带 sk- 的值;空值、小写和相近名字不误伤;先脱敏后截断时卡在 500 字处的网址凭据不漏半截", () => {
+    // 整串混在一起,每条敏感值都没了,幂等
+    const raw = [
+      "OPENAI_API_KEY=plain-openai",
+      "PASSWORD=plain-pw",
+      "TOKEN=plain-token",
+      "GITHUB_TOKEN=plain-gh",
+      "AWS_SECRET_ACCESS_KEY=plain-aws",
+      'DB_PASSWORD="p@ss word"',
+      "DB_PASSWORD='p@ss word'",
+      "PASSPHRASE=fake-passphrase",
+      "PREFIX_PWD=fake-pwd",
+      "SECRET=fake-secret",
+      "SECRET_KEY=fake-secret-key",
+      "ACCESS_KEY=fake-access-key",
+    ].join("\n")
+    const masked = maskSandboxSecrets(raw)
+    expect(maskSandboxSecrets(masked)).toBe(masked)
+    for (const bad of ["plain-openai", "plain-pw", "plain-token", "plain-gh", "plain-aws", "p@ss word", "fake-passphrase", "fake-pwd", "fake-secret", "fake-access-key"]) {
+      expect(masked, "脱敏后不该有:" + bad).not.toContain(bad)
+    }
+    expect(masked).toContain("OPENAI_API_KEY=<已隐去>")
+    expect(masked).toContain('DB_PASSWORD="<已隐去>"')
+    expect(masked).toContain("DB_PASSWORD='<已隐去>'")
+    // 空值不匹配(等于号、空引号、只有空白都照录);小写和相近的名字照录
+    for (const keep of [
+      "PASSWORD=", 'PASSWORD=""', "PASSWORD=''", "TOKEN=   ", "SECRET=\t",
+      "token=abc", "password=abc", "notapikey=1", "notoken=1", "TOKENIZER=abc", "PASSWORD_HINT=abc",
+      "PASSWORDS=abc", "MONKEY=abc", "KEYBOARD=abc", "xTOKEN=abc", "MY_KEY_FILE=abc",
+    ]) {
+      expect(maskSandboxSecrets(keep), "不该动:" + keep).toBe(keep)
+    }
+    // 500 字跨界:原样先切 500 字会把网址的「用户名:密码@」切在 @ 前面,只剩半截;
+    // 先脱敏(整个 userinfo 换成 <已隐去>)再截 500 字,不出现用户名和密码片段
+    const urlRaw = "失败的说明：" + "长".repeat(478) + "https://bob:SI_SECRET_PW@mirror.invalid/simple " + "尾".repeat(100)
+    expect(urlRaw.indexOf("@")).toBeGreaterThan(500)
+    const clippedFirst = clipText(urlRaw, 500)
+    expect(clippedFirst).toContain("bob:")
+    expect(clippedFirst).not.toContain("@mirror")
+    const maskFirst = clipText(maskSandboxSecrets(urlRaw), 500)
+    expect(maskFirst).toContain(`https://${U}@`)
+    expect(maskFirst).not.toContain("SI_SECRET")
+    expect(maskFirst).not.toContain("bob:")
+    expect(maskFirst.endsWith("…")).toBe(true)
+    expect(maskSandboxSecrets(maskFirst)).toBe(maskFirst)
   })
 
   test("maskSandboxSetupText:密钥类 + 用户文件夹下的用户名;非字符串原样返回;幂等", () => {
@@ -4958,6 +5065,22 @@ describe("部署诊断与部署版任务文本 buildSandboxSetupDiagnostics / bu
     }
     expect(SANDBOX_SETUP_DIAG_DETAIL_CHARS).toBe(500)
     expect(SANDBOX_SETUP_DIAG_STDERR_CHARS).toBe(8192)
+  })
+
+  test("buildSandboxSetupDiagnostics:stderrRawLength 是非负整数时 stderrTruncated 按原始字数算(尾巴已先脱敏再截);负数、非整数、非数字退回按 stderrTail.length;键序不变", () => {
+    const v = verdictOf()
+    const base = diagInputOf(v, { stderrTail: "甲".repeat(100) })
+    expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 9000 }).stderrTruncated).toBe(true)
+    expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 9000 }).stderrTail).toBe("甲".repeat(100))
+    expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 8192 }).stderrTruncated).toBe(false)
+    expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 8193 }).stderrTruncated).toBe(true)
+    expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 0 }).stderrTruncated).toBe(false)
+    for (const bad of [-1, 1.5, NaN, Infinity, "9000", null, {}]) {
+      expect(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: bad as any }).stderrTruncated, "按 stderrTail.length 算:" + String(bad)).toBe(false)
+      expect(buildSandboxSetupDiagnostics({ ...base, stderrTail: "甲".repeat(9000), stderrRawLength: bad as any }).stderrTruncated, "按 stderrTail.length 算:" + String(bad)).toBe(true)
+    }
+    expect(keys(buildSandboxSetupDiagnostics({ ...base, stderrRawLength: 9000 }))).toEqual(["schema", "id", "kind", "mode", "root", "repoDir", "stage", "stageAborted", "spawnError", "stopped", "timedOut",
+      "startedAt", "endedAt", "stages", "verdict", "stderrTail", "stderrTruncated", "env", "overflow", "droppedLines", "totalLines"])
   })
 
   test("buildSandboxSetupFixTask:整段逐行钉住(模式、沙箱根真实路径、失败步骤、退出码、环境 8 项、每步一行 + 围栏、stderr 围栏、固定末句)", () => {
