@@ -186,7 +186,7 @@ export const PAGE = `<!doctype html>
   /* 快捷切换模型 chip(行尾,紧凑 ghost 风):平时显示当前模型 id,过长省略号截断(title 放全名) */
   #modelChip{flex:0 1 auto;min-width:42px;max-width:110px;margin-left:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:3px 11px;border:1px solid var(--border);background:var(--card);color:var(--muted-2);border-radius:999px;font-size:12px;font-weight:700;font-family:inherit;line-height:1.4;cursor:pointer}
   #modelChip:hover:not(:disabled){border-color:var(--pink);color:var(--pink-d);background:var(--tint)}
-  /* 手动会诊 chip(仅专家团开启时显示;首轮自动会诊,之后点它让下一条消息先让专家给意见) */
+  /* 手动会诊 chip(仅专家会诊开启时显示;首轮自动会诊,之后点它让下一条消息先让专家给意见) */
   #consultChip{flex:0 0 auto;padding:3px 10px;border:1px solid var(--border);background:var(--card);color:var(--muted-2);border-radius:999px;font-size:12px;font-weight:700;font-family:inherit;line-height:1.4;cursor:pointer}
   #consultChip:hover:not(:disabled){border-color:var(--pink);color:var(--pink-d);background:var(--tint)}
   #consultChip.on{color:var(--pink-d);background:var(--tint);border-color:var(--pink)}
@@ -473,7 +473,7 @@ export const PAGE = `<!doctype html>
     <button type="button" class="sptab" data-tab="base">🧩 底座</button>
     <button type="button" class="sptab" data-tab="run">🔁 重试</button>
     <button type="button" class="sptab" data-tab="mem">🧠 记忆</button>
-    <button type="button" class="sptab" data-tab="expert">👥 专家团</button>
+    <button type="button" class="sptab" data-tab="expert">👥 专家会诊</button>
     <button type="button" class="sptab" data-tab="update">⬆️ 更新</button>
     <button type="button" class="sptab" data-tab="sandbox">🐾 试运行沙箱</button>
     <button type="button" id="setclose" class="sp-close">收起 ▴</button>
@@ -619,7 +619,7 @@ export const PAGE = `<!doctype html>
     </div>
   </div>
   <div class="sp-body" id="tab-expert" style="display:none">
-    <div class="sp-head">专家团 <span class="sp-tip">开启后首轮任务自动让每位专家并行会诊(聊天区实时显示谁在干活),之后可在输入区点「🧠 手动会诊」按需触发;主理人汇总后交付;成员卡片可逐个开关</span></div>
+    <div class="sp-head">专家会诊 <span class="sp-tip">开启后首轮任务自动让每位专家并行会诊(聊天区实时显示谁在干活),之后可在输入区点「🧠 手动会诊」按需触发;意见由主 Agent 汇总后交付;成员卡片可逐个开关</span></div>
     <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <button type="button" id="expertToggle" style="border:1px solid var(--border);background:var(--tint);color:var(--ink);border-radius:8px;padding:6px 14px;font-size:12.5px;font-weight:700;cursor:pointer">加载中…</button>
       <span id="expertMsg" style="font-size:12px;color:var(--muted)"></span>
@@ -765,7 +765,7 @@ export const PAGE = `<!doctype html>
     <button type="button" id="projChip" title="管理已关联的已有插件目录">📂 已有插件</button>
     <button type="button" id="modelChip" title="点击切换模型" aria-haspopup="menu" aria-expanded="false"></button>
     <div id="modelPop" role="menu" aria-label="切换模型"></div>
-    <button type="button" id="consultChip" title="让专家团为本条消息会诊一次(首轮自动会诊,之后点这里手动触发)" aria-pressed="false" style="display:none">🧠 手动会诊</button>
+    <button type="button" id="consultChip" title="让专家为本条消息会诊一次(首轮自动会诊,之后点这里手动触发)" aria-pressed="false" style="display:none">🧠 手动会诊</button>
   </div>
   <div class="hint"><span id="tokbar"></span><span id="ctxbar"></span><span> · 回车发送,Shift+回车换行;完成后可下载 .neko-plugin 导入 N.E.K.O.</span></div>
   </main>
@@ -804,7 +804,7 @@ const chat=document.getElementById('chat'),form=document.getElementById('f'),t=d
 const slist=document.getElementById('slist'),newbtn=document.getElementById('newbtn');
 const sessSearch=document.getElementById('sessSearch');
 let curSession=null;
-// 专家团手动会诊:首轮自动会诊,之后默认不自动;consultNext=下一次发送是否手动会诊;curFirstRound=当前会话是否还是首轮
+// 专家会诊的手动会诊:首轮自动会诊,之后默认不自动;consultNext=下一次发送是否手动会诊;curFirstRound=当前会话是否还是首轮
 let consultNext=false,curFirstRound=true,expertOn=false;
 // 当前启用 API 的协议与密钥申请入口:errHtml 渲染 401/403 类错误时挂「去申请/管理密钥」链接。
 // 声明在 errHtml 之前(errHtml 会在初始 loadCurrent 渲染历史错误时被调用,晚声明的 let 会撞 TDZ);
@@ -903,7 +903,7 @@ function add(cls,html){const d=document.createElement('div');d.className='msg '+
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 function fmtTok(n){n=n||0;if(n>=10000)return (n/10000).toFixed(1)+'万';if(n>=1000)return (n/1000).toFixed(1)+'k';return ''+n}
 function usageLine(u){if(!u)return'';const out=(u.output||0)+(u.reasoning||0);let s='Token ↑'+fmtTok(u.input)+' ↓'+fmtTok(out);if(u.reasoning)s+=' (含思考 '+fmtTok(u.reasoning)+')';return '<div class="tusage">'+s+'</div>'}
-// 专家团会诊摘要行(历史消息/最终回复渲染用):按会诊结局 status 区分 没选专家/全部失败/限流/部分成功/用户停止
+// 专家会诊摘要行(历史消息/最终回复渲染用):按会诊结局 status 区分 没选专家/全部失败/限流/部分成功/用户停止
 function panelSelMembers(p){return ((p&&p.members)||[]).filter(function(m){return m.status!=='unselected'})}
 function panelWhy(p){
   if(p&&p.reason)return String(p.reason);
@@ -928,18 +928,18 @@ function panelStatusText(p){
   const why=panelWhy(p);
   const names=done.map(function(m){return m.name}).slice(0,4).join('、');
   const who=done.length?('('+names+(done.length>4?'…':'')+')'):'';
-  if(st==='ok')return '专家团会诊: '+done.length+' 位参与'+who;
+  if(st==='ok')return '专家会诊: '+done.length+' 位参与'+who;
   if(st==='partial'){
-    if(why==='已到总时限')return '专家团会诊已到总时限,用已有 '+done.length+' 位意见继续'+(who?' '+who:'');
-    return '专家团会诊: '+done.length+' 位参与'+who+', '+failN+' 位失败'+(why?'('+why+')':'');
+    if(why==='已到总时限')return '专家会诊已到总时限,用已有 '+done.length+' 位意见继续'+(who?' '+who:'');
+    return '专家会诊: '+done.length+' 位参与'+who+', '+failN+' 位失败'+(why?'('+why+')':'');
   }
-  if(st==='no_experts')return '专家团:'+(why&&why!=='主脑判断本轮无需会诊'?why:'主脑判断本轮无需会诊');
-  if(st==='stopped')return '专家团会诊:用户已停止';
-  if(st==='rate_limited')return '专家团会诊未完成('+(why||'上游限流')+'),主理人直接回答';
-  if(st==='deadline')return '专家团会诊未完成(已到总时限),主理人直接回答';
-  if(st==='no_api')return '专家团会诊未完成('+(why||'未配置可用的模型服务')+'),主理人直接回答';
-  if(st==='all_failed')return '专家团会诊未完成(全部失败'+(why?':'+why:'')+'),主理人直接回答';
-  return '专家团会诊未完成'+(why?'('+why+')':'')+',主理人直接回答';
+  if(st==='no_experts')return '专家会诊:'+(why&&why!=='主脑判断本轮无需会诊'?why:'主脑判断本轮无需会诊');
+  if(st==='stopped')return '专家会诊:用户已停止';
+  if(st==='rate_limited')return '专家会诊未完成('+(why||'上游限流')+'),主理人直接回答';
+  if(st==='deadline')return '专家会诊未完成(已到总时限),主理人直接回答';
+  if(st==='no_api')return '专家会诊未完成('+(why||'未配置可用的模型服务')+'),主理人直接回答';
+  if(st==='all_failed')return '专家会诊未完成(全部失败'+(why?':'+why:'')+'),主理人直接回答';
+  return '专家会诊未完成'+(why?'('+why+')':'')+',主理人直接回答';
 }
 // 会诊 Token 单列:usage 为 null 表示拿不到用量 → 写「未统计」,合计时按 0 加而不是显示成真的用了 0
 function panelUsageText(u){
@@ -962,7 +962,7 @@ function panelLine(p){
 }
 // 实时会诊卡:标题与成员列表按进度状态渲染(与 panelLine 共用同一套 status 文案)
 function epHeadText(p){
-  if(!p||p.phase!=='done')return '🧠 专家团会诊中…';
+  if(!p||p.phase!=='done')return '🧠 专家会诊中…';
   const sec=Math.round(((p.finishedAt||0)-(p.startedAt||0))/1000);
   return '🧠 '+panelStatusText(p)+' · '+sec+'s';
 }
@@ -1212,7 +1212,7 @@ form.addEventListener('drop',function(e){e.preventDefault();dragDepth=0;attachWr
 // ---------- 发送 ----------
 let workMode = 'build';
 const stopbtn=document.getElementById('stopbtn');
-// 手动会诊入口:仅专家团开启时显示;点一下=下一次发送带 consult:true(首轮由后端自动会诊)
+// 手动会诊入口:仅专家会诊开启时显示;点一下=下一次发送带 consult:true(首轮由后端自动会诊)
 const consultChip=document.getElementById('consultChip');
 function paintConsultChip(){
   if(!consultChip)return;
@@ -1287,16 +1287,16 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     const sec=Math.floor((Date.now()-tyStart)/1000);
     ty.innerHTML='正在'+(workMode==='plan'?'思考方案':'写插件')+' · 已进行 '+Math.floor(sec/60)+' 分 '+(sec%60)+' 秒(大任务通常要几分钟,可以放心等)<span>🐱…</span>';
   },30000);
-  // 专家团模式:实时展示哪些子 Agent 在干活(轮询会诊进度)
-  // 注意:专家团状态检查必须与任务提交并行,不能 await 前置——否则冷启动时
+  // 专家会诊模式:实时展示哪些子 Agent 在干活(轮询会诊进度)
+  // 注意:专家会诊状态检查必须与任务提交并行,不能 await 前置——否则冷启动时
   // 读专家包会拖慢每次发送(400ms 内提交测试会误判成没发请求)
   let epCard=null,epTimer=null,taskFinished=false;
   const epTaskStart=Date.now();
-  // 只在本次确实会诊(首轮自动 / 手动触发)且专家团开启时建实时卡
+  // 只在本次确实会诊(首轮自动 / 手动触发)且专家会诊开启时建实时卡
   if(wantConsult) fetch('/api/experts').then(function(r){return r.json()}).then(function(ex){
     if(!ex||!ex.enabled||taskFinished||!wantConsult)return;
     epCard=document.createElement('div');epCard.className='msg bot';epCard.style.maxWidth='100%';
-    epCard.innerHTML='<div class="ephead" style="font-weight:700">🧠 专家团会诊中…</div><div class="eplist" style="margin-top:6px;font-size:12.5px;color:var(--muted)">正在召集专家…</div>';
+    epCard.innerHTML='<div class="ephead" style="font-weight:700">🧠 专家会诊中…</div><div class="eplist" style="margin-top:6px;font-size:12.5px;color:var(--muted)">正在召集专家…</div>';
     chat.appendChild(epCard);chat.scrollTop=chat.scrollHeight;
     epTimer=setInterval(async function(){
       try{
@@ -2033,7 +2033,7 @@ document.querySelectorAll('.sptab').forEach(tb=>{tb.onclick=()=>{
   document.getElementById('tab-sandbox').style.display=tb.dataset.tab==='sandbox'?'':'none';
   if(tb.dataset.tab==='sandbox')sbOpen();
 };});
-// 专家团:读快照 → 画开关与成员名单;开关走 POST /api/experts(开启前服务端会校验确有可用包)
+// 专家会诊:读快照 → 画开关与成员名单;开关走 POST /api/experts(开启前服务端会校验确有可用包)
 async function loadExpertsUi(){
   const msg=document.getElementById('expertMsg'),list=document.getElementById('expertList'),btn=document.getElementById('expertToggle');
   if(!btn)return;
@@ -2047,7 +2047,7 @@ async function loadExpertsUi(){
     btn.textContent=j.enabled?'🟢 已开启,点此关闭':'⚪ 未开启,点此开启';
     btn.disabled=false;
     msg.style.color='';
-    msg.textContent=!pack?'没有可用的专家包(experts/ 为空)':(pack.problems&&pack.problems.length?('⚠️ 清单有问题:'+pack.problems[0]):('专家团:'+pack.name+' · '+((pack.members||[]).length)+' 名成员'+(j.enabled?' · 已接管任务':'')));
+    msg.textContent=!pack?'没有可用的专家包(experts/ 为空)':(pack.problems&&pack.problems.length?('⚠️ 清单有问题:'+pack.problems[0]):('专家会诊:'+((pack.members||[]).length)+' 名专家'+(j.enabled?' · 已接管任务':'')));
     if(pack&&list){
       const opts=j.apiOptions||[];
       // 每位专家一行:名字/职责 + 开关卡片 + 调用来源选单(数据来自 API 设置)
@@ -2069,7 +2069,8 @@ async function loadExpertsUi(){
         return '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">'+
           '<span class="chip memb" data-mem="'+esca(x.id)+'" data-on="'+(on?'1':'0')+'" title="点一下'+(on?'关闭':'开启')+'这位专家" style="cursor:pointer'+(on?'':';opacity:.45;text-decoration:line-through')+'">'+esc(x.name)+(x.role?' · '+esc(x.role):'')+'</span>'+sel+'</div>';
       }).join('');
-      list.innerHTML='<div style="font-size:12.5px;color:var(--ink);font-weight:700;margin-bottom:8px">'+esc(pack.desc||pack.name)+'</div>'+rows+
+      list.innerHTML='<div style="font-size:12.5px;color:var(--ink);font-weight:700;margin-bottom:8px">'+esc(pack.desc||'')+'</div>'+rows+
+        '<div style="margin-top:8px;color:var(--muted-2);font-size:11.5px">意见由主 Agent 汇总</div>'+
         '<div style="margin-top:6px;color:var(--muted-2);font-size:11.5px">点成员卡片可单独开启/关闭(划掉的=已关闭);下拉可给每位专家指定用哪套 API 的哪个模型出意见(选项来自 API 设置),不选就跟随当前启用的 API</div>';
     }
   }catch(e){btn.disabled=false;btn.textContent='加载失败,点此重试';msg.textContent=''+e;}

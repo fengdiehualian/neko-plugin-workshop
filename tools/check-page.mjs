@@ -18,7 +18,7 @@
 //   · 不加 --mutate:只跑不改写持久化数据的只读页面用例(另有几项校验类 POST 会发出去:
 //     空 /api/task、无令牌 /api/task、/api/stop、非法值 /api/experts、非法地址 PUT /api/apis、/api/probe_models 探测)。
 //   · 加 --mutate 后,页面侧会真实改写目标隔离实例:长期记忆增删、底座切到 ZCode 并持久化 userPicked 后再切回、
-//     运行参数保存/恢复默认、手动压缩当前会话、专家团开关与成员绑定、字体/字号与上下文容量写库、
+//     运行参数保存/恢复默认、手动压缩当前会话、专家会诊开关与成员绑定、字体/字号与上下文容量写库、
 //     新建/编辑/删除测试 API、新建/归档/重命名/删除侧栏会话、思考强度档位落库等;
 //     服务端 5b 段还会临时增删 API/记忆/会话。只允许对隔离实例使用。
 //
@@ -1015,20 +1015,29 @@ ${AP_PROBE_SRC}
     fail('外发写确认卡探针', String((e && e.message) || e))
   }
 
-  // 11.9) 专家团页签:面板可见、成员名单渲染、开关往返(隔离实例上真实 POST)
+  // 11.9) 专家会诊页签:面板可见、成员名单渲染(主理人隐藏,只列真实专家)、开关往返(隔离实例上真实 POST)
   const exTab = tabs.find((x) => x.dataset && x.dataset.tab === 'expert');
   if (exTab) {
     exTab.click();
     await wbWait(() => { const l = document.getElementById('expertList'); return !!l && l.textContent.trim().length > 4; }, 4000);
     const exShown = getComputedStyle($('#tab-expert')).display !== 'none' && $('#tab-expert').getBoundingClientRect().height > 40;
-    const chips = $$('#expertList .chip');
+    const snapEx = await (await fetch('/api/experts')).json();
+    const hasApiOpts = ((snapEx && snapEx.apiOptions) || []).length > 0;
+    const chips = $$('#expertList .chip.memb');
+    const memSel = $$('#expertList .memapi');
+    // 主理人从专家列表里完全隐藏:既没有开关卡片,也没有模型下拉(其余专家照常保留)
+    const leadCtl = $$('#expertList [data-mem="neko-plugin-ops-team-lead"]');
+    const exListText = ($('#expertList') && $('#expertList').textContent) || '';
+    const noLeadTxt = exListText.indexOf('主理人') < 0 && exListText.indexOf('云朵') < 0;
+    const hasSummaryNote = exListText.indexOf('意见由主 Agent 汇总') >= 0;
+    const memOk = hasApiOpts ? (memSel.length >= 5 && memSel.length === chips.length) : memSel.length === 0;
     const exBtn = !!$('#expertToggle') && ($('#expertToggle').textContent || '').length > 1;
-    exShown && chips.length >= 5 && exBtn
-      ? pass('专家团页签 面板/成员名单/开关', '成员 ' + chips.length + ' 人')
-      : fail('专家团页签 面板/成员名单/开关', 'shown=' + exShown + ' chips=' + chips.length + ' btn=' + exBtn);
+    exShown && chips.length >= 5 && memOk && leadCtl.length === 0 && noLeadTxt && hasSummaryNote && exBtn
+      ? pass('专家会诊页签 面板/成员名单/开关(主理人隐藏)', '成员 ' + chips.length + ' 人 · 模型下拉 ' + memSel.length + ' 个')
+      : fail('专家会诊页签 面板/成员名单/开关(主理人隐藏)', 'shown=' + exShown + ' chips=' + chips.length + ' memapi=' + memSel.length + ' apiOpts=' + hasApiOpts + ' leadCtl=' + leadCtl.length + ' noLeadTxt=' + noLeadTxt + ' summaryNote=' + hasSummaryNote + ' btn=' + exBtn);
     // 写实例:POST /api/experts 开关往返、专家调用来源绑定、成员开关 → 只在 --mutate 跑
     if (!ALLOW_WRITE) {
-      skipWrite('专家团开关/调用来源/成员开关(写实例)');
+      skipWrite('专家会诊开关/调用来源/成员开关(写实例)');
     } else {
     // 开关往返:先读当前态,点一下应翻到另一态,再点回原态(别留下污染)
     const j0 = await (await fetch('/api/experts')).json();
@@ -1039,8 +1048,8 @@ ${AP_PROBE_SRC}
     $('#expertToggle').click();
     const offOk = await wbWait(() => ($('#expertToggle').textContent || '').indexOf(secondWant) >= 0, 5000);
     onOk && offOk
-      ? pass('专家团开关 开/关往返还原')
-      : fail('专家团开关 开/关往返还原', 'on=' + onOk + ' off=' + offOk + ' from=' + (j0 && j0.enabled));
+      ? pass('专家会诊开关 开/关往返还原')
+      : fail('专家会诊开关 开/关往返还原', 'on=' + onOk + ' off=' + offOk + ' from=' + (j0 && j0.enabled));
     // 每位专家的调用来源选单:存在、可绑定到某 API 的某模型、可恢复跟随默认
     {
       const sels = $$('#expertList .memapi');
@@ -1098,12 +1107,12 @@ ${AP_PROBE_SRC}
         return !!c && (c.dataset.on === '1') === wasOn;
       }, 5000);
       flipped && dimmed && restored
-        ? pass('专家团 单个成员开关往返', memId)
-        : fail('专家团 单个成员开关往返', 'flipped=' + flipped + ' restored=' + restored + ' id=' + memId);
-    } else fail('专家团 单个成员开关往返', '没有成员卡片');
+        ? pass('专家会诊 单个成员开关往返', memId)
+        : fail('专家会诊 单个成员开关往返', 'flipped=' + flipped + ' restored=' + restored + ' id=' + memId);
+    } else fail('专家会诊 单个成员开关往返', '没有成员卡片');
     }
     tabs[0].click(); await sleep(50);
-  } else fail('专家团页签', '找不到 data-tab=expert');
+  } else fail('专家会诊页签', '找不到 data-tab=expert');
 
   // 12) 主题切换:逐个点,校验 body 类名与 localStorage
   const themes = $$('.themeopt');
@@ -1743,9 +1752,14 @@ await probe("POST /api/task 空内容拦截", "/api/task", { method: "POST", bod
 await probe("POST /api/task 无令牌拦截", "/api/task", { method: "POST", body: "{}", headers: {} }, (s) => s === 403)
 await probe("POST /api/stop", "/api/stop", { method: "POST", body: "{}" }, (s, j) => s === 200 && j && j.ok !== false)
 await probe("GET /api/download 缺参拦截", "/api/download", {}, (s) => s >= 400)
-await probe("GET /api/experts 快照", "/api/experts", {}, (s, j) => s === 200 && j && j.ok && typeof j.enabled === "boolean" && Array.isArray(j.packs))
+await probe("GET /api/experts 快照(主理人不在可切换列表)", "/api/experts", {}, (s, j) => {
+  const m = ((j && j.packs && j.packs[0] && j.packs[0].members) || [])
+  return s === 200 && j && j.ok && typeof j.enabled === "boolean" && Array.isArray(j.packs) && m.length >= 5 && !m.some((x) => x && (x.id === "neko-plugin-ops-team-lead" || x.role === "lead" || /主理人/.test(String(x.name || ""))))
+})
 await probe("POST /api/experts 非法值拦截", "/api/experts", { method: "POST", body: '{"enabled":"yes"}' }, (s, j) => s === 400 && j && j.error)
 await probe("POST /api/experts 未知成员拦截", "/api/experts", { method: "POST", body: '{"member":"no-such-expert","on":false}' }, (s, j) => s === 400 && j && j.error)
+await probe("POST /api/experts 主理人成员拦截", "/api/experts", { method: "POST", body: '{"member":"neko-plugin-ops-team-lead","on":false}' }, (s, j) => s === 400 && j && j.error)
+await probe("POST /api/experts/model 主理人拦截", "/api/experts/model", { method: "POST", body: '{"member":"neko-plugin-ops-team-lead","apiId":"","model":""}' }, (s, j) => s === 400 && j && j.error)
 await probe("GET /api/expert-progress", "/api/expert-progress", {}, (s, j) => s === 200 && j && j.ok && typeof j.phase === "string" && Array.isArray(j.members))
 {
   const apisNow = await localReq("/api/apis", { headers: H })
@@ -1785,7 +1799,7 @@ await probe("GET /api/expert-progress", "/api/expert-progress", {}, (s, j) => s 
 // ---------- 5b. 单 API 上下文(加 --mutate 才跑:会临时增删目标隔离实例里的 API/记忆/会话) ----------
 // --mutate 同时是页面侧写实例用例的总开关(见头部「写副作用」);5b 段服务端直连也归它管。
 if (MUTATE) {
-  // 专家团开关往返(真实 POST,结束还原为关)
+  // 专家会诊开关往返(真实 POST,结束还原为关)
   {
     const on = await localReq("/api/experts", { method: "POST", body: JSON.stringify({ enabled: true }), timeout: 20000, headers: H })
     const okOn = on.status === 200 && on.json && on.json.enabled === true && on.json.active

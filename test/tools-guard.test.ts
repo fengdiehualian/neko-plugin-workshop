@@ -170,7 +170,7 @@ describe("tools/check-page.mjs:拒绝 5099 + 写实例用例收进 --mutate (K10
       "长期记忆 页签/添加/删除(写实例)",
       "底座切换/切回/竞态回归(写实例)",
       "重试页签 保存/恢复默认 + 手动压缩(写实例)",
-      "专家团开关/调用来源/成员开关(写实例)",
+      "专家会诊开关/调用来源/成员开关(写实例)",
       "字体与字号 切换/缩放/还原(写实例)",
       "新对话按钮 → 新建会话(写实例)",
       "上下文快捷/API 增删改(写实例)",
@@ -182,6 +182,15 @@ describe("tools/check-page.mjs:拒绝 5099 + 写实例用例收进 --mutate (K10
     }
     // 5b 服务端段也归同一个开关
     expect(checkPageSrc).toContain("if (MUTATE) {")
+  })
+
+  test("专家会诊页签探针:取真实专家的 .chip.memb/.memapi 并断言主理人无控件、统称专家会诊", () => {
+    expect(checkPageSrc).toContain("$$('#expertList .chip.memb')")
+    expect(checkPageSrc).toContain("$$('#expertList .memapi')")
+    expect(checkPageSrc).toContain('[data-mem="neko-plugin-ops-team-lead"]')
+    expect(checkPageSrc).toContain("意见由主 Agent 汇总")
+    expect(checkPageSrc).toContain('POST /api/experts 主理人成员拦截')
+    expect(checkPageSrc).not.toContain("专家团")
   })
 
   test("对 5099 真跑(带/不带 --mutate、--url 或位置参数)都直接退出 2,连不上都不试", () => {

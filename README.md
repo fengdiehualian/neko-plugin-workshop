@@ -38,7 +38,7 @@
 ├── src/index.ts          # 生成→check→build 闭环内核 + 错误解析器
 ├── src/studio/           # 网页服务拆出来的运行期模块(配置、工具、页面模板、内置更新、试运行沙箱的事件解析与进程管理、一键安装部署、已有插件目录关联)
 ├── packs/                # 模板 + 插件规范 skill(官方文档快照 + 市场写法分析;页数由脚本运行时数,不写死)
-├── experts/              # 配套专家团(WorkBuddy/CodeBuddy 专家包,可导入自己的 Agent 底座)
+├── experts/              # 配套专家会诊(WorkBuddy/CodeBuddy 专家包,可导入自己的 Agent 底座)
 ├── market-corpus/        # 官方市场插件源码 + 本机补采(Agent 的学习语料;数量运行 `node workbench/corpus_stats.cjs`)
 ├── test/                 # 单元测试(bun test)
 ├── workbench/            # 打包与清点工具(build_payload.py 出载荷、build_win_runtimes.py 出首装的运行时包、make-setup-iexpress.py 打 IExpress 安装器)
@@ -55,12 +55,12 @@
 3. **全量插件卡片**:`references/market-catalog.md`——全部在架插件的功能/接口/能力/源码索引
 4. **语料库**:`market-corpus/` 全部源码,按功能找同类直接读
 
-## 配套专家团(可选)
+## 配套专家会诊(可选)
 
 `experts/` 下是可直接导入 Agent 底座的专家包,和 `packs/`(工坊自动挂载的生成规范)分工不同:
 一个决定「怎么写出合规插件」,一个决定「谁来带你写」。
 
-- **neko-plugin-ops**——NEKO 插件设计与自动运维专家团:1 名主理人 + 9 名专家
+- **neko-plugin-ops**——工坊里的「专家会诊」:1 名主理人 + 9 名专家
   (插件开发 / TDD / 架构 / 极简 / 审查 / 技能运营 / 规划 / 可靠性 / 安全),
   覆盖「从零做插件 → 修跑不起来 → 极简重构 → skill 沉淀审计」四条链路。
   依据与 `packs/neko-plugin` 同源的插件规范,另附主理人文档里的「团队总原则」执行纪律。
@@ -89,7 +89,7 @@ bun wb-studio.mjs              # 启动网页工坊(127.0.0.1:5099)
 | 静态交叉检查 | `python tools/static_check.py` | 页面元素 id、前端 fetch 有没有对应路由、HTML 标签/面板嵌套(更新页签隐形那类 bug) |
 | 语法门禁 | `python tools/syntax_check.py` | py/json/toml/mjs/sh/yml 语法 + TSX 批量转译 |
 | 插件规范符合性 | `python tools/plugin_conformance.py test/fixtures/conformance_plugin`(CI 另渲染三个模板后一起检查) | C1–C14:清单必填/入口类/SDK 范围/tests/发布工作流/i18n/UI/卫生等 |
-| 页面体检 | `node tools/check-page.mjs --mutate` | 真 Chrome 真点击(用例数以命令输出为准;未配置时的首配页另有一组):更新弹窗进度与 SHA256 校验标记、外发写确认卡能否点拒绝、专家团会诊卡片、引导页「探测可用模型」按钮、403 token 失效自愈 reload… |
+| 页面体检 | `node tools/check-page.mjs --mutate` | 真 Chrome 真点击(用例数以命令输出为准;未配置时的首配页另有一组):更新弹窗进度与 SHA256 校验标记、外发写确认卡能否点拒绝、专家会诊卡片、引导页「探测可用模型」按钮、403 token 失效自愈 reload… |
 
 单元测试、静态交叉检查、语法门禁与插件规范符合性在 GitHub Actions 里跑(`.github/workflows/ci.yml`,issue #9 要求给门禁一个落点;
 issue #29 起 ubuntu 与 Windows 两个 runner 各跑一遍,Windows 那份在检出前先关掉 git 的换行转换);

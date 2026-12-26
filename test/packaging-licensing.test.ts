@@ -64,7 +64,7 @@ describe("第三方副本的打包口径(issue #16/#18)", () => {
 describe("第三方文本的许可声明(issue #17/#18)", () => {
   const doc = read("THIRD_PARTY_NOTICES.md")
   const notices = JSON.parse(read("workbench/notices.json"))
-  test("第 4 节列出副本与专家团,并写明处理方式", () => {
+  test("第 4 节列出副本与专家包,并写明处理方式", () => {
     expect(doc).toMatch(/## 4\. 仓库里的第三方文本与副本/)
     for (const slug of EXAMPLES) expect(doc, "缺 " + slug).toContain(`market-examples/${slug}`)
     expect(doc).toMatch(/msitarzewski\/agency-agents/)

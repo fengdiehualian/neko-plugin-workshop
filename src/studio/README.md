@@ -22,7 +22,7 @@ CLI 入口  →  发布  →  校验  →  生成  →  契约  →  外部依�
 | 块 | 管什么 | 现状 |
 |---|---|---|
 | **契约** | `defaultConfig`、`loadUserSettings`、后端选择、API token、权限升级 | **部分**：`config.mjs` 已搬默认值/读取/路径解析；settings、backend、token 未搬 |
-| **生成** | 会话、提示词拼装、专家团注入、上下文压缩 | 未拆 |
+| **生成** | 会话、提示词拼装、专家会诊注入、上下文压缩 | 未拆 |
 | **校验** | `/api/test`、`neko_plugin_cli check` 调用、结构化 issues | 未拆 |
 | **发布** | `update` 检查、`build_payload`、`verifyUpdateManifest` | **部分**：`update.mjs` 已搬内置更新（检查 → 下载 → 安装、断点续装），用 `createUpdater({ rootDir, appVersion, stopEngine, closeServer })` 工厂，状态封在闭包里、由主文件建的一个实例持有；`build_payload` 与发版脚本不在这个文件里 |
 | **外部依赖** | 引擎（zcode / opencode / cli）、Chromium 探测、venv | 未拆 |

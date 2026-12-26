@@ -351,13 +351,13 @@ describe("form.onsubmit 收尾(K03)", () => {
   })
 })
 
-// ---------------------------------------------------------------- 专家团会诊状态渲染(1-3)
+// ---------------------------------------------------------------- 专家会诊状态渲染(1-3)
 
 /** 从主页脚本里原样抠出 panelLine/panelStatusText/epHeadText/epListHtml 这几个纯渲染函数 */
 function panelRuntime() {
   const a = MAIN_SCRIPT.indexOf("function panelSelMembers(")
   const b = MAIN_SCRIPT.indexOf("// Build 模式任务收尾", a)
-  if (a < 0 || b < a) throw new Error("找不到专家团会诊摘要/实时卡渲染函数")
+  if (a < 0 || b < a) throw new Error("找不到专家会诊摘要/实时卡渲染函数")
   const src = MAIN_SCRIPT.slice(a, b)
   // panelLine/panelUsageText 会用到 fmtTok:从页面脚本里原样抠出来一起求值
   const fa = MAIN_SCRIPT.indexOf("function fmtTok(")
@@ -395,7 +395,7 @@ const pBase = (extra: Rec): Rec => ({
   status: "ok", reason: "", selected: 0, done: 0, failed: 0, ms: 2500, skipped: false, routed: false, members: [], ...extra,
 })
 
-describe("专家团会诊状态渲染(1-3)", () => {
+describe("专家会诊状态渲染(1-3)", () => {
   const { panelLine, panelStatusText, panelWhy, epHeadText, epListHtml } = panelRuntime()
   const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
 
@@ -405,7 +405,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
       members: [pMem("neko-tdd", "云测", "done", { ms: 1200 }), pMem("neko-security", "云安", "done", { ms: 1500 })],
     })
     const h = panelLine(p)
-    expect(h).toContain("专家团会诊: 2 位参与(云测、云安)")
+    expect(h).toContain("专家会诊: 2 位参与(云测、云安)")
     expect(h).toContain("用时 3s")
     expect(h).not.toContain("无需会诊")
     expect(h).not.toContain("未完成")
@@ -447,7 +447,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
       ],
     })
     const h = panelLine(p)
-    expect(h).toContain("专家团会诊未完成(全部失败:响应超时、连接失败),主理人直接回答")
+    expect(h).toContain("专家会诊未完成(全部失败:响应超时、连接失败),主理人直接回答")
     expect(h).not.toContain("无需会诊")
     expect(h).not.toContain("主脑判断")
     expect(h).not.toContain("本次未召集")
@@ -462,7 +462,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
       ],
     })
     const h = panelLine(p)
-    expect(h).toContain("专家团会诊未完成(上游限流),主理人直接回答")
+    expect(h).toContain("专家会诊未完成(上游限流),主理人直接回答")
     expect(h).not.toContain("无需会诊")
   })
 
@@ -472,7 +472,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
       members: [pMem("neko-tdd", "云测", "skipped", { err: "已到总时限,已跳过" }), pMem("neko-security", "云安", "skipped", { err: "已到总时限,已跳过" })],
     })
     const h = panelLine(p)
-    expect(h).toContain("专家团会诊未完成(已到总时限),主理人直接回答")
+    expect(h).toContain("专家会诊未完成(已到总时限),主理人直接回答")
     expect(h).not.toContain("时间预算用尽")
     expect(h).not.toContain("无需会诊")
   })
@@ -487,7 +487,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
       ],
     })
     const h = panelLine(p)
-    expect(h).toContain("专家团会诊:用户已停止")
+    expect(h).toContain("专家会诊:用户已停止")
     expect(h).not.toContain("时间预算用尽")
     expect(h).not.toContain("主理人直接回答")
     expect(h).not.toContain("无需会诊")
@@ -505,7 +505,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
 
   test("没有可用专家成员(空成员表,status=no_experts):仍显示说明行", () => {
     const h = panelLine(pBase({ status: "no_experts", reason: "没有可用的专家成员", members: [] }))
-    expect(h).toContain("专家团:没有可用的专家成员")
+    expect(h).toContain("专家会诊:没有可用的专家成员")
     expect(h).not.toContain("主脑判断本轮无需会诊")
   })
 
@@ -526,7 +526,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
   })
 
   test("实时卡:标题按状态渲染,0 位成功时不再硬编码上游限流", () => {
-    expect(epHeadText({ phase: "running", members: [] })).toBe("🧠 专家团会诊中…")
+    expect(epHeadText({ phase: "running", members: [] })).toBe("🧠 专家会诊中…")
     const failed = pBase({
       phase: "done", status: "all_failed", reason: "响应超时", selected: 2, done: 0, failed: 2,
       startedAt: 1000, finishedAt: 3500,
@@ -567,12 +567,12 @@ describe("专家团会诊状态渲染(1-3)", () => {
   })
 
   test("panelStatusText 不依赖成员列表也能按 status 给出正确文案", () => {
-    expect(panelStatusText(pBase({ status: "stopped", members: [] }))).toBe("专家团会诊:用户已停止")
-    expect(panelStatusText(pBase({ status: "rate_limited", members: [] }))).toBe("专家团会诊未完成(上游限流),主理人直接回答")
-    expect(panelStatusText(pBase({ status: "all_failed", members: [] }))).toBe("专家团会诊未完成(全部失败),主理人直接回答")
+    expect(panelStatusText(pBase({ status: "stopped", members: [] }))).toBe("专家会诊:用户已停止")
+    expect(panelStatusText(pBase({ status: "rate_limited", members: [] }))).toBe("专家会诊未完成(上游限流),主理人直接回答")
+    expect(panelStatusText(pBase({ status: "all_failed", members: [] }))).toBe("专家会诊未完成(全部失败),主理人直接回答")
   })
 
-  test("任务被用户停止:错误气泡除「⏹ 已停止」外还显示专家团用户已停止(不是时间预算用尽)", async () => {
+  test("任务被用户停止:错误气泡除「⏹ 已停止」外还显示专家会诊用户已停止(不是时间预算用尽)", async () => {
     const mt = panelRuntime()
     const rt = submitRuntime(async (url: string) => {
       if (url === "/api/task") return jsonResponse({
@@ -618,7 +618,7 @@ describe("专家团会诊状态渲染(1-3)", () => {
     expect(rt.messages[1].html).not.toContain("无需会诊")
   })
 
-  test("专家团实时卡:任务结束后收起不残留,也不再轮询会诊进度", async () => {
+  test("专家会诊实时卡:任务结束后收起不残留,也不再轮询会诊进度", async () => {
     const taskD = deferred<any>()
     const calls: string[] = []
     const rt = submitRuntime(async (url: string) => {
@@ -634,17 +634,17 @@ describe("专家团会诊状态渲染(1-3)", () => {
     const p = run(rt)
     await flush()
     // 任务进行中:实时会诊卡挂在聊天区
-    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(true)
     taskD.resolve(jsonResponse({ ok: true, reply: "完成!", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
     await p
     // 任务结束:实时卡被收起,不留「会诊中」残留
-    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(false)
     const epCalls = calls.filter((u) => u === "/api/expert-progress").length
     await sleep(850)
     expect(calls.filter((u) => u === "/api/expert-progress").length, "任务结束后不该继续轮询会诊进度").toBe(epCalls)
   })
 
-  test("专家团实时卡:任务出错(断网)时同样收起,不残留", async () => {
+  test("专家会诊实时卡:任务出错(断网)时同样收起,不残留", async () => {
     const taskD = deferred<any>()
     const rt = submitRuntime(async (url: string) => {
       if (url === "/api/task") return taskD.promise
@@ -657,17 +657,17 @@ describe("专家团会诊状态渲染(1-3)", () => {
     rt.scope.t.value = "做个插件"
     const p = run(rt)
     await flush()
-    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(true)
     taskD.reject(new TypeError("Failed to fetch"))
     await p
-    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(false)
     expect(rt.messages.map((m) => m.cls)).toEqual(["user", "err"])
   })
 })
 
 // ---------------------------------------------------------------- 阶段2:触发方式/任务 id/用量展示(2-1/2-4/2-5)
 
-describe("专家团阶段2:触发/任务id/用量展示", () => {
+describe("专家会诊阶段2:触发/任务id/用量展示", () => {
   const { panelLine, panelStatusText, panelUsageText, epHeadText } = panelRuntime()
   const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
 
@@ -732,6 +732,16 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
     expect(MAIN_SCRIPT).toContain("consultChip.onclick=")
   })
 
+  test("界面文案统一用「专家会诊」并隐藏主理人,列表下写明意见由主 Agent 汇总", () => {
+    expect(HTML).toContain('<button type="button" class="sptab" data-tab="expert">👥 专家会诊</button>')
+    expect(HTML).toContain('<div class="sp-head">专家会诊')
+    expect(HTML).not.toContain("专家团")
+    expect(MAIN_SCRIPT).not.toContain("专家团")
+    expect(MAIN_SCRIPT).toContain("意见由主 Agent 汇总")
+    // 列表不再把专家包显示名(可能仍带旧称)当界面文案
+    expect(MAIN_SCRIPT).not.toContain("pack.name")
+  })
+
   test("首轮自动/非首轮默认不触发/手动触发:payload 带 taskId 与 consult,只作用于一条,停止未写入仍算首轮", async () => {
     const mk = (overrides: Rec) => {
       const calls: Array<{ url: string; init?: Rec }> = []
@@ -762,7 +772,7 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
       expect(typeof body.taskId).toBe("string")
       expect(body.taskId.length).toBeGreaterThan(4)
       expect(body.consult).toBe(false)
-      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(true)
       f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
       await p
       expect(f.rt.scope.curFirstRound).toBe(false)
@@ -776,7 +786,7 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
       const body = taskBodyOf(f.calls)
       expect(typeof body.taskId).toBe("string")
       expect(body.consult).toBe(false)
-      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(false)
       expect(f.calls.some((c) => c.url.startsWith("/api/expert-progress"))).toBe(false)
       f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
       await p
@@ -791,7 +801,7 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
       expect(body.consult).toBe(true)
       expect(typeof body.taskId).toBe("string")
       expect(f.rt.scope.consultNext).toBe(false)
-      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(true)
       f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
       await p
     }
@@ -805,7 +815,7 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
       await p
       expect(f.rt.scope.curFirstRound).toBe(true)
     }
-    // 专家团关闭:即使手动标记也不会建卡(只认 /api/experts enabled)
+    // 专家会诊关闭:即使手动标记也不会建卡(只认 /api/experts enabled)
     {
       const taskD = deferred<any>()
       const calls: string[] = []
@@ -820,7 +830,7 @@ describe("专家团阶段2:触发/任务id/用量展示", () => {
       rt.scope.t.value = "做个插件"
       const p = run(rt)
       await flush()
-      expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+      expect(rt.chat.children.some((c) => c.innerHTML.includes("专家会诊中"))).toBe(false)
       taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
       await p
     }

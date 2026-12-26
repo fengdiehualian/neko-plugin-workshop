@@ -43,7 +43,7 @@ const pack = (over: Record<string, unknown> = {}) => ({
   problems: [],
   manifest: {
     name: "neko-plugin-ops",
-    displayName: { zh: "NEKO 插件运维专家团" },
+    displayName: { zh: "NEKO 插件运维专家会诊" },
     displayDescription: { zh: "统筹插件开发与自动运维" },
     agentName: "lead",
     teamInfo: { leadAgent: "lead", memberAgents: ["a"] },
@@ -56,16 +56,17 @@ const pack = (over: Record<string, unknown> = {}) => ({
   },
 })
 
-describe("formatExpertBlock(专家团提示块)", () => {
+describe("formatExpertBlock(专家会诊提示块)", () => {
   test("正常包:标题/成员/主理人不进名单/纪律附后", () => {
     const s = formatExpertBlock(pack(), "## 团队总原则\n1. 先结论")
-    expect(s).toContain("【专家团模式(已启用)】")
-    expect(s).toContain("NEKO 插件运维专家团")
+    expect(s).toContain("【专家会诊模式(已启用)】")
+    expect(s).toContain("NEKO 插件运维专家会诊")
     expect(s).toContain("云测(测试工程师)")
     expect(s).toContain("云安") // 无 profession 也能列
     expect(s).not.toContain("云朵") // 主理人不重复出现在成员列表
     expect(s).toContain("团队总原则")
-    expect(s.indexOf("【专家团模式")).toBeLessThan(s.indexOf("团队总原则"))
+    expect(s.indexOf("【专家会诊模式")).toBeLessThan(s.indexOf("团队总原则"))
+    expect(s).not.toContain("专家团")
   })
 
   test("坏输入一律空串:无包/无清单/清单有问题", () => {
@@ -101,18 +102,19 @@ describe("formatExpertBlock(专家团提示块)", () => {
   })
 })
 
-describe("buildWishPrompt 的专家团注入位", () => {
+describe("buildWishPrompt 的专家会诊注入位", () => {
   test("第六参注入:顺序在长期偏好之后、愿望之前;两种模式都生效", () => {
-    const s = buildWishPrompt("做个插件", "build", 0, "", "【用户长期偏好(必须遵守)】\n1. 莫兰迪\n\n", "【专家团模式(已启用)】纪律正文")
-    expect(s.indexOf("莫兰迪")).toBeLessThan(s.indexOf("专家团模式"))
-    expect(s.indexOf("专家团模式")).toBeLessThan(s.indexOf("【用户的愿望】"))
-    const p = buildWishPrompt("做个插件", "plan", 0, "", "", "【专家团模式(已启用)】纪律正文")
-    expect(p).toContain("专家团模式")
-    expect(p.indexOf("专家团模式")).toBeLessThan(p.indexOf("【用户的愿望/当前消息】"))
+    const s = buildWishPrompt("做个插件", "build", 0, "", "【用户长期偏好(必须遵守)】\n1. 莫兰迪\n\n", "【专家会诊模式(已启用)】纪律正文")
+    expect(s.indexOf("莫兰迪")).toBeLessThan(s.indexOf("专家会诊模式"))
+    expect(s.indexOf("专家会诊模式")).toBeLessThan(s.indexOf("【用户的愿望】"))
+    const p = buildWishPrompt("做个插件", "plan", 0, "", "", "【专家会诊模式(已启用)】纪律正文")
+    expect(p).toContain("专家会诊模式")
+    expect(p.indexOf("专家会诊模式")).toBeLessThan(p.indexOf("【用户的愿望/当前消息】"))
   })
 
   test("不传第六参完全不影响旧输出(兼容既有调用)", () => {
     const a = buildWishPrompt("查天气", "build", 0)
+    expect(a).not.toContain("专家会诊")
     expect(a).not.toContain("专家团")
   })
 })
@@ -204,9 +206,11 @@ describe("WORKSHOP_INJECTION_TEXT(工坊专用注入 3-4)", () => {
     expect(WORKSHOP_INJECTION_TEXT).toContain("不套用 forge 的编制和门禁")
     expect(WORKSHOP_INJECTION_TEXT).toContain("大白话")
     expect(WORKSHOP_INJECTION_TEXT.length).toBeLessThan(400)
+    expect(WORKSHOP_INJECTION_TEXT).not.toContain("专家团")
     const s = formatExpertBlock(pack(), WORKSHOP_INJECTION_TEXT)
-    expect(s).toContain("【专家团模式(已启用)】")
+    expect(s).toContain("【专家会诊模式(已启用)】")
     expect(s).toContain("意见仅供参考")
-    expect(s.indexOf("【专家团模式(已启用)】")).toBeLessThan(s.indexOf("意见仅供参考"))
+    expect(s.indexOf("【专家会诊模式(已启用)】")).toBeLessThan(s.indexOf("意见仅供参考"))
+    expect(s).not.toContain("专家团")
   })
 })

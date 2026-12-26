@@ -48,7 +48,10 @@ FORBIDDEN = ["market-corpus/", "tools/probes/",
                "workbench/workspace/",
                "tools/approvals-probe.js", "tools/update-modal-probe.js", "tools/check-page.mjs",
                # 第三方市场插件副本(许可未声明),不随包分发;语料本身在安装包的 corpus.tar.xz 里
-               "packs/neko-plugin/skill/neko-plugin-dev/references/market-examples/"]
+               "packs/neko-plugin/skill/neko-plugin-dev/references/market-examples/",
+               # 已废弃的专家参考手册(来源/许可不明):v1.2.96 阶段1 已从仓库删除,旧安装里的副本由
+               # workbench/retired-files.json + cleanup-retired.ps1 按精确路径与旧哈希清理,绝不能再随包发出去
+               "experts/neko-plugin-ops/references/system.llm"]
 # 本机配置也不许进包(v1.2.65 实测):它被仓库跟踪,覆盖安装会把用户的端口/引擎口/模型/界面设定
 # 冲回开发机默认值(隔离实例被改成真实例的 5099/4096 就是当场证据)。工作室读不到该文件会走 defaultConfig,
 # 所以「包里不带」才是对的:首启默认值,用户改过的东西随升级保留。
@@ -110,6 +113,41 @@ REQUIRED = [
     # 安装器的解包助手(v1.2.89):install.cmd 靠它解 engine.tar.xz / corpus.tar.xz,缺了首装就没有引擎和语料。
     # 下限取实际体积的一半左右(2026-12-08 实际约 8.5 KB)
     ("workbench/unpack_xz.py", 4_000),
+    # 废弃文件清理(v1.2.96):完整安装器 install.cmd 与瘦身包解压脚本 extract-update.ps1 都按同一份精确名单
+    # (相对路径 + 旧 SHA256)删掉已废弃的程序文件,不碰用户数据。缺了它们,旧安装里的废弃文件就没人清。
+    ("workbench/cleanup-retired.ps1", 2_500),
+    ("workbench/retired-files.json", 200),
+    # 专家包(experts/):随程序本体一起进包,运行时从安装目录 experts/ 读取,缺件会导致专家会诊不可用。
+    # 这里逐个点名:少了任何一个都不该悄悄出包,下限按实际体积向下留出余量。
+    ("experts/README.md", 1_000),
+    ("experts/neko-plugin-ops/.codebuddy-plugin/plugin.json", 3_000),
+    ("experts/neko-plugin-ops/README.md", 4_000),
+    ("experts/neko-plugin-ops/intro.html", 6_000),
+    ("experts/neko-plugin-ops/settings.json", 20),
+    ("experts/neko-plugin-ops/agents/neko-architect.md", 1_500),
+    ("experts/neko-plugin-ops/agents/neko-planner.md", 1_200),
+    ("experts/neko-plugin-ops/agents/neko-plugin-dev.md", 2_500),
+    ("experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md", 6_000),
+    ("experts/neko-plugin-ops/agents/neko-reliability.md", 1_500),
+    ("experts/neko-plugin-ops/agents/neko-reviewer.md", 1_200),
+    ("experts/neko-plugin-ops/agents/neko-security.md", 1_500),
+    ("experts/neko-plugin-ops/agents/neko-simplifier.md", 1_200),
+    ("experts/neko-plugin-ops/agents/neko-skill-ops.md", 1_200),
+    ("experts/neko-plugin-ops/agents/neko-tdd.md", 1_200),
+    ("experts/neko-plugin-ops/avatars/neko-architect.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-planner.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-plugin-dev.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-plugin-ops-team-lead.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-reliability.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-reviewer.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-security.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-simplifier.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-skill-ops.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/neko-tdd.jpg", 100_000),
+    ("experts/neko-plugin-ops/avatars/team.jpg", 100_000),
+    ("experts/neko-plugin-ops/references/neko-market-patterns.md", 2_000),
+    ("experts/neko-plugin-ops/references/neko-sources.md", 2_000),
+    ("experts/neko-plugin-ops/references/plugin-system-prompt-template.md", 2_500),
 ]
 
 
@@ -317,6 +355,8 @@ def verify(zip_path):
         "workbench/pull_rbb.cjs", "workbench/corpus_stats.cjs",
         # 安装器的解包助手(v1.2.89):engine.tar.xz / corpus.tar.xz 由它用运行时里的 Python 解,随载荷进包
         "workbench/unpack_xz.py",
+        # 废弃文件清理(v1.2.96):install.cmd 与 extract-update.ps1 共用同一份精确名单与清理脚本
+        "workbench/cleanup-retired.ps1", "workbench/retired-files.json",
     )
     # 目录条目("packs/" 这类)是结构不是内容,只审文件
     outside = sorted({n for n in names if not n.endswith("/") and not n.startswith(allow_prefix)})

@@ -117,8 +117,17 @@ if not defined RT_OK exit /b 3
 call :engine
 call :corpus
 call :git
+if "%MODE%"=="update" call :retired_cleanup
 
 start "" "%DST%\start.cmd"
+exit /b 0
+
+:retired_cleanup
+rem Remove retired program files listed in workbench\retired-files.json (exact relative path + old sha256).
+rem Runs in update mode only, after the payload and runtime are in place; the script never removes directories
+rem and never touches user data. On mismatch or failure it keeps the file and writes retired-files.log.
+if not exist "%DST%\workbench\cleanup-retired.ps1" exit /b 0
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%DST%\workbench\cleanup-retired.ps1" -Root "%DST%"
 exit /b 0
 
 :stop_workshop

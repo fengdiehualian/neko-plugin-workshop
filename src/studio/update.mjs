@@ -54,6 +54,13 @@ export function extractUpdateScript() {
     "  if ($null -eq $pkg) { throw 'update package is missing package.json' }",
     "  Expand-ZipEntry $pkg $pkgPath",
     "} finally { $arc.Dispose() }",
+    // 全部条目(含最后落盘的 package.json)写完才算成功:此后才按随包附带的精确名单+旧哈希清理废弃程序文件
+    // (workbench/cleanup-retired.ps1 + retired-files.json;只删名单内且哈希对得上的单个文件,不碰用户数据)。
+    // 解压中途失败会在上一行就抛错退出,走不到这里;脚本缺失或清理出错都不影响已完成的更新(只记日志)。
+    "$cleanup = [IO.Path]::Combine($root, 'workbench\\cleanup-retired.ps1')",
+    "if ([IO.File]::Exists($cleanup)) {",
+    "  try { & $cleanup -Root $root } catch { Write-Output ('retired cleanup failed: ' + $_.Exception.Message) }",
+    "}",
     "exit 0",
   ].join("\r\n") + "\r\n"
 }

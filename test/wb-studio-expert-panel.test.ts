@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-// 专家团会诊结局状态(1-3)端到端:
+// 专家会诊结局状态(1-3)端到端:
 //   · 没选专家(router 选空)→ status=no_experts,routed=false,只有这种才在提示词里说「无需召集专家会诊」
 //   · 全部成功(ok) / 部分成功(partial,带参与/失败人数与原因)
 //   · 全部失败(all_failed:全超时)/ 限流(rate_limited:1 位 429 + 连续 3 位熔断跳过)
@@ -328,7 +328,7 @@ const newSession = async (s: Studio) => {
   return await r.json() as Record<string, any>
 }
 
-describe("专家团会诊结局状态(1-3)", () => {
+describe("专家会诊结局状态(1-3)", () => {
   let upstream: Awaited<ReturnType<typeof startFakeUpstream>>
   let studio: Studio
 
@@ -619,7 +619,7 @@ describe("专家团会诊结局状态(1-3)", () => {
 
 // ---------------------------------------------------------------- 阶段2:2-1 触发与注入
 
-describe("专家团触发与注入(2-1)", () => {
+describe("专家会诊触发与注入(2-1)", () => {
   let upstream: FakeUpstream
   let studio: Studio
   beforeAll(async () => {
@@ -636,14 +636,14 @@ describe("专家团触发与注入(2-1)", () => {
     await newSession(studio)
     studio.setRouter(JSON.stringify(["neko-tdd"]))
     upstream.reset({ defaultPanel: "ok" })
-    // 首轮:不传 consult 也自动会诊,提示词带专家团纪律块 + 会诊意见
+    // 首轮:不传 consult 也自动会诊,提示词带专家会诊纪律块 + 会诊意见
     const r1 = await task(studio, "帮我补测试用例")
     expect(r1.j.ok, String(r1.j.error)).toBe(true)
     expect(r1.j.expertPanel, "首轮应自动会诊").toBeTruthy()
     expect(r1.j.expertPanel.status).toBe("ok")
     expect(r1.j.expertRoundDone).toBe(true)
     let prompt = studio.capturedPrompt()
-    expect(prompt).toContain("专家团模式(已启用)")
+    expect(prompt).toContain("专家会诊模式(已启用)")
     expect(prompt).toContain("专家意见:neko-tdd")
     expect(prompt).toContain("各专家已并行提交")
     // 第二轮:不传 consult 默认不触发,也不注入 formatExpertBlock / 会诊结果
@@ -653,7 +653,7 @@ describe("专家团触发与注入(2-1)", () => {
     expect(r2.j.expertPanel, "非首轮默认不触发会诊").toBeUndefined()
     expect(upstream.requests.length, "非首轮默认不该发起任何会诊调用").toBe(before)
     prompt = studio.capturedPrompt()
-    expect(prompt).not.toContain("专家团模式(已启用)")
+    expect(prompt).not.toContain("专家会诊模式(已启用)")
     expect(prompt).not.toContain("专家会诊")
     // 第二轮手动 consult:true:触发并注入
     const r3 = await task(studio, "再检查一下", { consult: true })
@@ -662,7 +662,7 @@ describe("专家团触发与注入(2-1)", () => {
     expect(r3.j.expertPanel.status).toBe("ok")
     expect(upstream.requests.length).toBeGreaterThan(before)
     prompt = studio.capturedPrompt()
-    expect(prompt).toContain("专家团模式(已启用)")
+    expect(prompt).toContain("专家会诊模式(已启用)")
     expect(prompt).toContain("专家意见:neko-tdd")
     // 第二轮手动 consult:true 但本轮没选到专家(没拿到意见):不注入任何专家块
     studio.setRouter("[]")
@@ -671,7 +671,7 @@ describe("专家团触发与注入(2-1)", () => {
     expect(r4.j.ok, String(r4.j.error)).toBe(true)
     expect(r4.j.expertPanel.status).toBe("no_experts")
     prompt = studio.capturedPrompt()
-    expect(prompt).not.toContain("专家团模式(已启用)")
+    expect(prompt).not.toContain("专家会诊模式(已启用)")
     expect(prompt).not.toContain("本轮没有可用的专家成员")
     expect(prompt).not.toContain("主脑判断本轮无需召集专家会诊")
   }, 30000)
@@ -732,7 +732,7 @@ describe("专家团触发与注入(2-1)", () => {
       expect(r.j.ok, String(r.j.error)).toBe(true)
       expect(r.j.expertPanel, "有已过首轮标记就不该自动会诊").toBeUndefined()
       expect(up.requests.length, "不该发起任何会诊调用").toBe(0)
-      expect(s.capturedPrompt()).not.toContain("专家团模式(已启用)")
+      expect(s.capturedPrompt()).not.toContain("专家会诊模式(已启用)")
     } finally {
       await s.stop()
       await up.close()
@@ -1215,7 +1215,7 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     expect(prompt, "单人意见硬截断 600 字").not.toContain("意".repeat(601))
     expect(prompt).toContain("意".repeat(500))
     expect(prompt).toContain("…(会诊意见过长已截断)")
-    const marker = "【专家团会诊结果(各专家已并行提交)】\n"
+    const marker = "【专家会诊结果(各专家已并行提交)】\n"
     const start = prompt.indexOf(marker)
     const end = prompt.indexOf("\n\n(以上是专家们的意见。", start)
     expect(start).toBeGreaterThanOrEqual(0)
@@ -1283,6 +1283,90 @@ describe("专家模式关闭时不注入工坊专用文本(3-4)", () => {
       expect(prompt).not.toContain("意见仅供参考")
       expect(prompt).not.toContain("工坊规则优先")
       expect(prompt).not.toContain("不套用 forge 门禁")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+})
+
+// ---------------------------------------------------------------- 4-3: 主理人从专家列表里完全隐藏
+
+const LEAD_ID = "neko-plugin-ops-team-lead"
+const getJson = async (s: Studio, path: string) => {
+  const r = await fetch(s.base + path, { headers: { "x-wb-token": s.token } })
+  return { status: r.status, j: await r.json() as Record<string, any> }
+}
+
+describe("专家会诊列表隐藏主理人(4-3)", () => {
+  test("快照成员只列可切换的真实专家,不含主理人", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up)
+    try {
+      const { status, j } = await getJson(s, "/api/experts")
+      expect(status).toBe(200)
+      const members = ((((j.packs || [])[0] || {}).members) || []) as Array<Record<string, any>>
+      expect(members.length).toBe(9)
+      expect(members.some((m) => m.id === LEAD_ID || m.role === "lead" || /主理人/.test(String(m.name || "")))).toBe(false)
+      expect(members.map((m) => m.id)).toContain("neko-tdd")
+      expect(members.map((m) => m.id)).toContain("neko-security")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("POST /api/experts 与 /api/experts/model 拒绝主理人,不写入配置", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up)
+    try {
+      const r1 = await post(s, "/api/experts", { member: LEAD_ID, on: false })
+      expect(r1.status).toBe(400)
+      const j1 = await r1.json() as Record<string, any>
+      expect(j1.ok).toBe(false)
+      expect(String(j1.error || "")).toContain(LEAD_ID)
+      const r2 = await post(s, "/api/experts/model", { member: LEAD_ID, apiId: "api_a", model: "fake-model" })
+      expect(r2.status).toBe(400)
+      const j2 = await r2.json() as Record<string, any>
+      expect(j2.ok).toBe(false)
+      const r3 = await post(s, "/api/experts/model", { member: LEAD_ID, apiId: "", model: "" })
+      expect(r3.status).toBe(400)
+      const st = JSON.parse(readFileSync(join(s.dir, "runtime", "settings.json"), "utf8")) as Record<string, any>
+      expect(st.expertDisabled || []).not.toContain(LEAD_ID)
+      expect(Object.prototype.hasOwnProperty.call(st.expertModelMap || {}, LEAD_ID)).toBe(false)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("旧配置里主理人的开关/模型绑定被忽略并清理,真实专家的配置照常生效", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, {
+      settings: {
+        expertMode: true,
+        expertDisabled: [LEAD_ID, "neko-tdd"],
+        expertModelMap: {
+          [LEAD_ID]: { apiId: "api_a", model: "fake-model" },
+          "neko-tdd": { apiId: "api_a", model: "fake-model" },
+          "neko-security": { apiId: "api_a", model: "fake-model" },
+        },
+      },
+    })
+    try {
+      const { j } = await getJson(s, "/api/experts")
+      const members = ((((j.packs || [])[0] || {}).members) || []) as Array<Record<string, any>>
+      expect(members.length).toBe(9)
+      expect(members.some((m) => m.id === LEAD_ID)).toBe(false)
+      const tdd = members.find((m) => m.id === "neko-tdd")
+      const sec = members.find((m) => m.id === "neko-security")
+      expect(tdd && tdd.on).toBe(false)
+      expect(sec && sec.on).toBe(true)
+      expect(sec && sec.bind && sec.bind.model).toBe("fake-model")
+      const st = JSON.parse(readFileSync(join(s.dir, "runtime", "settings.json"), "utf8")) as Record<string, any>
+      expect(st.expertDisabled).toEqual(["neko-tdd"])
+      expect(Object.keys(st.expertModelMap || {}).sort()).toEqual(["neko-security", "neko-tdd"])
+      expect(st.expertModelMap[LEAD_ID]).toBeUndefined()
     } finally {
       await s.stop()
       await up.close()

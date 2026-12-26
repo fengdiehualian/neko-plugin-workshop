@@ -639,8 +639,8 @@ function saveUserSettings() {
 }
 loadUserSettings()
 
-// ---------- 专家团(experts/:PR #4 的专家包,设置里可开关) ----------
-// 开启后把「主理人 + 成员分工 + 执行纪律」注入任务提示词,让工坊回答带上专家团的工作方式。
+// ---------- 专家会诊(experts/:PR #4 的专家包,设置里可开关) ----------
+// 开启后把「主理人 + 成员分工 + 执行纪律」注入任务提示词,让工坊回答带上专家会诊的工作方式。
 // 动态导入 src/experts.ts(bun 原生吃 TS);文件缺失/损坏时按"没有可用专家包"处理,不影响任务。
 let _expertsCache = null // { packs, at }
 async function getExperts() {
@@ -652,6 +652,10 @@ async function getExperts() {
   } catch (e) {
     console.warn("[wb-studio] 专家包加载失败(按无专家包继续):", e?.message)
   }
+  // 旧配置里主理人的单独开关/模型绑定一律清掉:主理人只负责汇总,不在可切换列表里
+  if (dropLeadExpertSettings(packs)) {
+    try { saveUserSettings() } catch {}
+  }
   _expertsCache = { packs, at: Date.now() }
   return packs
 }
@@ -659,7 +663,44 @@ async function getExperts() {
 function pickExpertPack(packs) {
   return packs.find((p) => p.id === "neko-plugin-ops" && !p.problems.length) || packs.find((p) => !p.problems.length) || null
 }
-/** 专家团提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
+/** 包里的主理人 id:teamInfo.leadAgent 优先,没有就用 agentName */
+function expertLeadId(pack) {
+  const m = (pack && pack.manifest) || {}
+  return (m.teamInfo && m.teamInfo.leadAgent) || m.agentName || ""
+}
+/** 主理人相关的全部成员 id(id 命中 leadAgent/agentName,或成员自己标了 role:"lead") */
+function leadExpertIds(pack) {
+  const ids = new Set()
+  const lead = expertLeadId(pack)
+  if (lead) ids.add(lead)
+  for (const x of ((pack && pack.manifest && pack.manifest.members) || [])) {
+    if (x && x.id && x.role === "lead") ids.add(x.id)
+  }
+  return ids
+}
+/** 可切换的专家成员:主理人只负责汇总,不出现在列表里,也不能单独开关/绑定模型 */
+function switchableExpertMembers(pack) {
+  const leadIds = leadExpertIds(pack)
+  return (((pack && pack.manifest && pack.manifest.members) || [])).filter((x) => x && x.id && !leadIds.has(x.id))
+}
+/** 旧配置里主理人的设置直接清理(返回是否改过 config) */
+function dropLeadExpertSettings(packs) {
+  const leadIds = new Set()
+  for (const p of packs || []) for (const id of leadExpertIds(p)) leadIds.add(id)
+  if (!leadIds.size) return false
+  let changed = false
+  if (Array.isArray(config.expertDisabled)) {
+    const next = config.expertDisabled.filter((id) => !leadIds.has(id))
+    if (next.length !== config.expertDisabled.length) { config.expertDisabled = next; changed = true }
+  }
+  if (config.expertModelMap && typeof config.expertModelMap === "object") {
+    for (const id of Object.keys(config.expertModelMap)) {
+      if (leadIds.has(id)) { delete config.expertModelMap[id]; changed = true }
+    }
+  }
+  return changed
+}
+/** 专家会诊提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
  *  首轮之后的轮次默认不注入 formatExpertBlock;只有本轮真的做了会诊、拿到意见(summary 非空)才注入。
  *  工坊专用短文本(3-4)只在拿到会诊意见时随块注入,不再注入主理人文档里的「团队总原则」。 */
 async function expertPrompt(panel, firstRound = false) {
@@ -676,13 +717,13 @@ async function expertPrompt(panel, firstRound = false) {
     if (st === "partial" || st === "deadline") {
       const tag = st === "deadline" ? "已到总时限" : "部分完成"
       const whyShort = st === "deadline" ? (panel.reason || "已到总时限") : (panel.reason || "部分未完成")
-      block += "\n\n【专家团会诊结果(" + tag + ":已收到 " + (panel.done || 0) + " 位专家意见," + (panel.failed || 0) + " 位未完成:" + whyShort + ")】\n" + panel.summary +
+      block += "\n\n【专家会诊结果(" + tag + ":已收到 " + (panel.done || 0) + " 位专家意见," + (panel.failed || 0) + " 位未完成:" + whyShort + ")】\n" + panel.summary +
         "\n\n(以上是已收到的专家意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列;对未完成的专家领域不要假装有他们的意见。)"
     } else if (st === "stopped") {
-      block += "\n\n【专家团会诊结果(会诊中途被用户停止,仅收到 " + (panel.done || 0) + " 位专家意见)】\n" + panel.summary +
+      block += "\n\n【专家会诊结果(会诊中途被用户停止,仅收到 " + (panel.done || 0) + " 位专家意见)】\n" + panel.summary +
         "\n\n(以上是停止前已收到的专家意见。你是主理人:请结合它们给出清晰答复,不要假装有未完成专家的意见。)"
     } else {
-      block += "\n\n【专家团会诊结果(各专家已并行提交)】\n" + panel.summary +
+      block += "\n\n【专家会诊结果(各专家已并行提交)】\n" + panel.summary +
         "\n\n(以上是专家们的意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列。)"
     }
   } else if (st === "no_experts") {
@@ -731,7 +772,7 @@ async function expertsSnapshot() {
       id: p.id,
       name: (p.manifest && ((p.manifest.displayName && p.manifest.displayName.zh) || p.manifest.name)) || p.id,
       desc: (p.manifest && ((p.manifest.displayDescription && p.manifest.displayDescription.zh) || p.manifest.description)) || "",
-      members: ((p.manifest && p.manifest.members) || []).map((x) => ({
+      members: switchableExpertMembers(p).map((x) => ({
         id: x.id,
         name: (x.displayName && x.displayName.zh) || x.id,
         role: (x.profession && x.profession.zh) || x.role || "",
@@ -743,7 +784,7 @@ async function expertsSnapshot() {
   }
 }
 
-// ---------- 专家团并行会诊(真·多子Agent协作) ----------
+// ---------- 专家会诊(并行,真·多子Agent协作) ----------
 // 任务开始时先由「主脑路由」判断本轮需要哪几位专家(最多 5 位,不相关就不召集),
 // 被召集的专家作为独立子 Agent 并行出意见(2 路并发、单人 120s、失败短重试一次),
 // 主理人汇总后交付;前端轮询 /api/expert-progress 实时展示「谁在干活 / 谁没被召集」。
@@ -804,9 +845,8 @@ const EXPERT_RATE_BREAKER = 3 // 连续 3 位被限流 → 熔断,不再敲网�
 function activeExpertMembers(pack) {
   if (!pack || !pack.manifest) return []
   const off = new Set(Array.isArray(config.expertDisabled) ? config.expertDisabled : [])
-  const lead = (pack.manifest.teamInfo && pack.manifest.teamInfo.leadAgent) || pack.manifest.agentName
-  return (pack.manifest.members || [])
-    .filter((x) => x && x.id && x.id !== lead && !off.has(x.id))
+  return switchableExpertMembers(pack)
+    .filter((x) => !off.has(x.id))
     .map((x) => ({
       id: x.id,
       name: (x.displayName && x.displayName.zh) || x.id,
@@ -1020,7 +1060,7 @@ function routerPrompt(input, members) {
   const { text, recent } = consultInputParts(input)
   const roster = members.map((m) => `${m.id}=${m.name}${m.role ? "(" + m.role + ")" : ""}`).join("、")
   return [
-    "你是专家团的主脑调度器。根据用户要做的事判断需要召集哪几位专家会诊;不相关的不选,最多选 5 位;确实谁都不需要就选空。",
+    "你是专家会诊的主脑调度器。根据用户要做的事判断需要召集哪几位专家会诊;不相关的不选,最多选 5 位;确实谁都不需要就选空。",
     `可选专家:${roster}`,
     ...(recent ? [`此前的往来(最近上文,供判断上下文):\n${recent}`] : []),
     `用户要做的事:${text}`,
@@ -3720,7 +3760,7 @@ const srv = createServer(async (req, res) => {
         return json({ ok: true, found })
       }
     }
-    // ---------- 专家团(experts/ 专家包的只读快照与开关) ----------
+    // ---------- 专家会诊(experts/ 专家包的只读快照与开关) ----------
     if (url.pathname === "/api/expert-progress" && req.method === "GET") {
       const wantTask = String(url.searchParams.get("taskId") || "").trim()
       let payload
@@ -3749,14 +3789,14 @@ const srv = createServer(async (req, res) => {
             if (!pack) return json(400, { ok: false, error: "没有可用的专家包(experts/ 为空或清单校验未通过)" })
           }
           config.expertMode = b.enabled
-          console.log("[wb-studio] 专家团模式:" + (b.enabled ? "已开启" : "已关闭"))
+          console.log("[wb-studio] 专家会诊模式:" + (b.enabled ? "已开启" : "已关闭"))
           changed = true
         }
         if (b.member !== undefined) {
-          // 单个专家开关:member=成员 id,on=true/false
+          // 单个专家开关:member=成员 id,on=true/false(主理人不在可切换列表里,不接受)
           const pack = pickExpertPack(await getExperts())
           if (!pack) return json(400, { ok: false, error: "没有可用的专家包" })
-          const ids = new Set(((pack.manifest && pack.manifest.members) || []).map((x) => x.id))
+          const ids = new Set(switchableExpertMembers(pack).map((x) => x.id))
           if (typeof b.member !== "string" || !ids.has(b.member)) return json(400, { ok: false, error: "未知的专家成员:" + String(b.member) })
           if (typeof b.on !== "boolean") return json(400, { ok: false, error: "on 必须是 true/false" })
           const set = new Set(Array.isArray(config.expertDisabled) ? config.expertDisabled : [])
@@ -3779,7 +3819,7 @@ const srv = createServer(async (req, res) => {
       try { b = JSON.parse(body) } catch {}
       const pack = pickExpertPack(await getExperts())
       if (!pack) return json(400, { ok: false, error: "没有可用的专家包" })
-      const ids = new Set(((pack.manifest && pack.manifest.members) || []).map((x) => x.id))
+      const ids = new Set(switchableExpertMembers(pack).map((x) => x.id))
       if (typeof b.member !== "string" || !ids.has(b.member)) return json(400, { ok: false, error: "未知的专家成员:" + String(b.member) })
       const map = { ...(config.expertModelMap || {}) }
       const apiId = String(b.apiId || "").trim()
@@ -4138,7 +4178,7 @@ const srv = createServer(async (req, res) => {
       busy = true
       currentTaskToken = myToken
       currentAbort = myAbort
-      // 任务一开始(任何 await 前)就重置会诊进度并带任务 id;专家团关闭时不动进度,现有流程不变
+      // 任务一开始(任何 await 前)就重置会诊进度并带任务 id;专家会诊关闭时不动进度,现有流程不变
       if (config.expertMode) resetExpertProgress(autoTaskId, myToken)
       const releaseTask = () => {
         if (currentTaskToken !== myToken) return false
@@ -4232,8 +4272,8 @@ const srv = createServer(async (req, res) => {
         }
         const memory = s.summary || ""
         const userMem = userMemoryPrompt() // 用户长期偏好:每轮都带,跨会话生效
-        // 专家团并行会诊:首轮自动或用户手动(consult:true)才触发;每位启用的专家直连 API 出意见,
-        // 结果交给主理人汇总;会诊失败/跳过不影响主任务
+        // 专家会诊(并行):首轮自动或用户手动(consult:true)才触发;每位启用的专家直连 API 出意见,
+        // 结果交给主理人(主 Agent)汇总;会诊失败/跳过不影响主任务
         let panelInfo = null
         if (willConsult) {
           try {

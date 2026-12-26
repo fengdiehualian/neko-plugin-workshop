@@ -1,0 +1,9 @@
+{
+  "comment": "Retired program files. workbench/cleanup-retired.ps1 removes ONLY these exact relative paths, and only when the file on disk still has the old sha256 (otherwise it is kept and logged). Never add wildcards, directories, runtime/, workspace/, wb-studio.config.json or anything outside the program itself.",
+  "files": [
+    {
+      "path": "experts/neko-plugin-ops/references/system.llm",
+      "sha256": "82e012e0c7510af66e7b690370e1c8e79ff38b0bcd892f5e5adcb199d7a6d9d1"
+    }
+  ]
+}

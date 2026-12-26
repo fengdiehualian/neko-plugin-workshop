@@ -271,7 +271,7 @@ function wishProfileBlock(wish) {
  * @param {number} askCount 本会话已提问次数
  * @param {string} memory 压缩后的历史摘要
  * @param {string} userMemory 用户长期偏好块
- * @param {string} expertBlock 专家团模式块(空串=未启用)
+ * @param {string} expertBlock 专家会诊模式块(空串=未启用)
  */
 export function buildWishPrompt(wish, mode, askCount = 0, memory = "", userMemory = "", expertBlock = "") {
   const memBlock = memory
@@ -1302,7 +1302,7 @@ async function runZcodeOnce(opts = {}) {
   })
 }
 
-// ---------- 专家团模式(experts/:PR #4 引入的专家包) ----------
+// ---------- 专家会诊模式(experts/:PR #4 引入的专家包) ----------
 /**
  * 把专家包格式化成注入 buildWishPrompt 的提示块。纯函数。
  * @param pack loadExperts() 返回的一个包 {id, dir, manifest, agentIds, problems}
@@ -1331,11 +1331,11 @@ export function formatExpertBlock(pack, leadText = "", maxChars = 2200, disabled
       ? "(专家成员均已单独关闭,仅保留主理人视角)"
       : "(见包内清单)"
   const out = [
-    "【专家团模式(已启用)】",
-    `本轮任务由「${name}」接管:你扮演这个团的主理人,组织下面这些专家的视角来完成用户的事;`,
+    "【专家会诊模式(已启用)】",
+    `本轮任务由「${name}」接管:你扮演主理人,组织下面这些专家的视角来完成用户的事;`,
     `成员: ${roster}。`,
     "工作方式:结论先行、短句列表、大白话;遇到对应领域的判断(测试/架构/精简/审查/安全/运维)就按对应成员的视角自查一遍再交付;",
-    "注意:专家团只改变你的工作方式与严谨度,工坊原有的交付规则(验收标准、提问格式、全中文、verify 全绿)一条都不能少。",
+    "注意:专家会诊只改变你的工作方式与严谨度,工坊原有的交付规则(验收标准、提问格式、全中文、verify 全绿)一条都不能少。",
   ]
   const leadSec = String(leadText || "").trim()
   if (leadSec) out.push("", leadSec)
@@ -1343,7 +1343,7 @@ export function formatExpertBlock(pack, leadText = "", maxChars = 2200, disabled
   if (s.length > maxChars) {
     // 超预算:优先保住头部规则,从纪律段尾部往前截
     s = s.slice(0, Math.max(0, maxChars - 40))
-    s += "\n…(专家团纪律过长已截断)"
+    s += "\n…(专家会诊纪律过长已截断)"
   }
   return s
 }
@@ -1486,7 +1486,7 @@ export function buildConsultInput(input, recentArg, limitsArg) {
 export const WORKSHOP_INJECTION_TEXT = [
   "【工坊专用规则(专家会诊时生效)】",
   "- 意见仅供参考:专家意见只供你参考,是否采纳由你判断;有冲突时以工坊规则为准。",
-  "- 工坊规则优先:工坊规则(rules.json 的 R/W 与工坊页面硬规则)优先于专家团宪法和 forge 文档。",
+  "- 工坊规则优先:工坊规则(rules.json 的 R/W 与工坊页面硬规则)优先于专家会诊宪法和 forge 文档。",
   "- 本轮不套用 forge 门禁(即不套用 forge 的编制和门禁:forge-roles、forge-contract-gate 等),只做专家会诊:各位专家已并行给完意见,由你汇总答复,不搞专家互相对话。",
   "- 对用户说大白话:先说结论,短句列表,不念术语,不复述专家原文。",
 ].join("\n")

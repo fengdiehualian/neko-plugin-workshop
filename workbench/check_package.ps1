@@ -34,7 +34,36 @@ $must = @(
   "_zcode/node.exe", "_zcode/zcode.cjs", "_zcode/provider/zcode-builtin.json",
   "_zcode/LICENSE", "_zcode/LICENSE-APACHE-2.0.txt",
   "packs/neko-plugin/rules.json",
-  "experts/neko-plugin-ops/.codebuddy-plugin/plugin.json"
+  "workbench/cleanup-retired.ps1", "workbench/retired-files.json",
+  "experts/README.md",
+  "experts/neko-plugin-ops/.codebuddy-plugin/plugin.json",
+  "experts/neko-plugin-ops/README.md",
+  "experts/neko-plugin-ops/intro.html",
+  "experts/neko-plugin-ops/settings.json",
+  "experts/neko-plugin-ops/agents/neko-architect.md",
+  "experts/neko-plugin-ops/agents/neko-planner.md",
+  "experts/neko-plugin-ops/agents/neko-plugin-dev.md",
+  "experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md",
+  "experts/neko-plugin-ops/agents/neko-reliability.md",
+  "experts/neko-plugin-ops/agents/neko-reviewer.md",
+  "experts/neko-plugin-ops/agents/neko-security.md",
+  "experts/neko-plugin-ops/agents/neko-simplifier.md",
+  "experts/neko-plugin-ops/agents/neko-skill-ops.md",
+  "experts/neko-plugin-ops/agents/neko-tdd.md",
+  "experts/neko-plugin-ops/avatars/neko-architect.jpg",
+  "experts/neko-plugin-ops/avatars/neko-planner.jpg",
+  "experts/neko-plugin-ops/avatars/neko-plugin-dev.jpg",
+  "experts/neko-plugin-ops/avatars/neko-plugin-ops-team-lead.jpg",
+  "experts/neko-plugin-ops/avatars/neko-reliability.jpg",
+  "experts/neko-plugin-ops/avatars/neko-reviewer.jpg",
+  "experts/neko-plugin-ops/avatars/neko-security.jpg",
+  "experts/neko-plugin-ops/avatars/neko-simplifier.jpg",
+  "experts/neko-plugin-ops/avatars/neko-skill-ops.jpg",
+  "experts/neko-plugin-ops/avatars/neko-tdd.jpg",
+  "experts/neko-plugin-ops/avatars/team.jpg",
+  "experts/neko-plugin-ops/references/neko-market-patterns.md",
+  "experts/neko-plugin-ops/references/neko-sources.md",
+  "experts/neko-plugin-ops/references/plugin-system-prompt-template.md"
 )
 $miss = @()
 foreach ($m in $must) {
@@ -52,7 +81,8 @@ $forbidden = @("market-corpus/", "tools/probes/", "wb-studio.config.json",
                  "workbench/release_tls.py", "workbench/sfx-installer.cs",
                  "workbench/collect_zcode.cjs", "workbench/notices.json", "workbench/zcode_bundle.json",
                  "workbench/workspace/",
-                 "tools/approvals-probe.js", "tools/update-modal-probe.js", "tools/check-page.mjs")
+                 "tools/approvals-probe.js", "tools/update-modal-probe.js", "tools/check-page.mjs",
+                 "experts/neko-plugin-ops/references/system.llm")
 $bad = @()
 foreach ($f in $forbidden) {
   $hit = @($names | Where-Object { $_.StartsWith($f) })
