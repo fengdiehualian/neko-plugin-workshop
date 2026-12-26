@@ -24,6 +24,9 @@ export function stopChildrenScript() {
 
 // 瘦身包(zip)解压:用 .NET ZipFile 按 Unicode 逐项解出并覆盖已有文件,不依赖系统 ACP/tar 对中文名参数的转换
 // (英文版 Windows 的 ACP=1252 会把 tar 参数里的中文包内文件名写坏)。纯 ASCII 的独立 .ps1,带 zip-slip 前缀校验。
+// 根目录 package.json 要最后才写:它是「装好了」的判定依据(下次启动按 APP_VERSION 判断版本),排在别的条目前面时
+// 中途解压失败(磁盘满/文件被占用)会留下新版本号,导致旧代码把半截安装当成已装好并清掉待装包。
+// 先暂存起来、其余条目全部解完(且确认包里有它)之后才落盘;中途任何失败都会在它写出前抛错,进程返回非 0。
 export function extractUpdateScript() {
   return [
     "param([Parameter(Mandatory=$true)][string]$Zip, [Parameter(Mandatory=$true)][string]$Dest)",
@@ -31,17 +34,25 @@ export function extractUpdateScript() {
     "Add-Type -AssemblyName System.IO.Compression.FileSystem",
     "$root = [IO.Path]::GetFullPath($Dest)",
     "$rootPrefix = $root.TrimEnd('\\') + '\\'",
+    "$pkgPath = [IO.Path]::GetFullPath([IO.Path]::Combine($root, 'package.json'))",
+    "function Expand-ZipEntry($e, $target) {",
+    "  if (-not $target.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw ('unsafe zip entry: ' + $e.FullName) }",
+    "  $dir = [IO.Path]::GetDirectoryName($target)",
+    "  if ($dir -and -not [IO.Directory]::Exists($dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }",
+    "  [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)",
+    "}",
     "$arc = [IO.Compression.ZipFile]::OpenRead($Zip)",
     "try {",
+    "  $pkg = $null",
     "  foreach ($e in $arc.Entries) {",
     "    $rel = $e.FullName.Replace('/', '\\')",
     "    if ($rel.EndsWith('\\')) { continue }",
     "    $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $rel))",
-    "    if (-not $target.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw ('unsafe zip entry: ' + $e.FullName) }",
-    "    $dir = [IO.Path]::GetDirectoryName($target)",
-    "    if ($dir -and -not [IO.Directory]::Exists($dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }",
-    "    [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)",
+    "    if ([String]::Equals($target, $pkgPath, [StringComparison]::OrdinalIgnoreCase)) { $pkg = $e; continue }",
+    "    Expand-ZipEntry $e $target",
     "  }",
+    "  if ($null -eq $pkg) { throw 'update package is missing package.json' }",
+    "  Expand-ZipEntry $pkg $pkgPath",
     "} finally { $arc.Dispose() }",
     "exit 0",
   ].join("\r\n") + "\r\n"

@@ -249,6 +249,50 @@ def add_zcode(zip_path, zcode_dir):
     return n
 
 
+def _clone_zip_info(info):
+    """照原条目复制元数据(时间戳/压缩方式/权限/注释),不直接复用原 ZipInfo(避免带上陈旧偏移/标志位)。"""
+    zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+    zi.compress_type = info.compress_type
+    zi.comment = info.comment
+    zi.create_system = info.create_system
+    zi.create_version = info.create_version
+    zi.extract_version = info.extract_version
+    zi.internal_attr = info.internal_attr
+    zi.external_attr = info.external_attr
+    return zi
+
+
+def move_package_json_last(zip_path):
+    """把根目录 package.json 挪到 zip 的最后一个条目(排在所有源码、_zcode/* 与 BUILD_INFO.json 之后)。
+
+    v1.2.96 及以前的客户端解压脚本按 zip 条目顺序逐个写文件:package.json 排在源码中间,
+    中途失败(磁盘满/文件被占用)时新版本号已经落盘,下次启动会被误判成「已装好」并清掉待装包。
+    放到最后一个条目后,即使客户端还在用旧解压脚本,也要等其余条目全部写完才写 package.json,
+    中途失败时版本号仍是旧的,下次启动可凭 pending.json 续装。
+    其余条目的内容/顺序/压缩方式保持不变;已经是最后一个条目就什么都不做,返回是否真的重排过。"""
+    with zipfile.ZipFile(zip_path) as z:
+        infos = z.infolist()
+    if not infos or infos[-1].filename == "package.json":
+        return False
+    if not any(i.filename == "package.json" for i in infos):
+        return False
+    tmp = zip_path + ".pkg-last.zip"
+    try:
+        with zipfile.ZipFile(zip_path) as src, zipfile.ZipFile(tmp, "w") as dst:
+            pkg_info = pkg_data = None
+            for info in src.infolist():
+                if info.filename == "package.json":
+                    pkg_info, pkg_data = info, src.read(info)
+                    continue
+                dst.writestr(_clone_zip_info(info), src.read(info))
+            dst.writestr(_clone_zip_info(pkg_info), pkg_data)
+        os.replace(tmp, zip_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return True
+
+
 def verify(zip_path):
     with zipfile.ZipFile(zip_path) as z:
         names = set(z.namelist())
@@ -325,6 +369,9 @@ def main():
     }
     with zipfile.ZipFile(a.out, "a", zipfile.ZIP_DEFLATED) as z:
         z.writestr("BUILD_INFO.json", json.dumps(info, ensure_ascii=False, indent=1) + "\n")
+    # 根 package.json 挪到最后一个条目(在源码、_zcode/*、BUILD_INFO.json 之后):v1.2.96 及以前的客户端
+    # 按条目顺序解压,只有 package.json 最后落盘,解压中途失败才不会被误判成已装好(旧客户端升级当次也受保护)
+    move_package_json_last(a.out)
 
     def reject(message):
         # 拒出包时把这一轮打出来的包也删掉(和开头删旧包是同一个道理;2026-12-08 实测:被拒的包留在原地,
@@ -341,6 +388,17 @@ def main():
         except OSError as e:
             sys.exit("%s\n(被拒的包没能删掉,先手动删除再重跑:%s,%s)" % (message, a.out, e))
         sys.exit("%s\n(被拒的包已删除:%s)" % (message, a.out))
+
+    # 根 package.json 必须是 zip 的最后一个条目:旧客户端的解压脚本按条目顺序写文件,只有它最后落盘,
+    # 中途失败时版本号才仍是旧的(重排没生效就拒出包,别让保护悄悄失效)
+    with zipfile.ZipFile(a.out) as z:
+        tail = z.namelist()[-1:]
+    if tail != ["package.json"]:
+        reject(
+            "载荷的最后一个条目不是根 package.json(实际:%r),拒绝出包!\n"
+            "旧客户端按条目顺序解压,package.json 排不到最后的话,解压中途失败会被误判成已装好。"
+            % (tail[0] if tail else "")
+        )
 
     count, missing, small, leaked, clobber, outside = verify(a.out)
     if outside:
