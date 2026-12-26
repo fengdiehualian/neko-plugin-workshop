@@ -206,7 +206,7 @@ class Doc {
 
 /** 从主页脚本里原样抠出 form.onsubmit=async e=>{...}; 放在一个带 with(scope) 的幽灵作用域里求值:
  *  函数体里读写的页面级变量(t/b/stopbtn/curSession/pendingFiles...)都落在 scope 上,别的状态照常。 */
-function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, overrides: Rec = {}) {
+function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, overrides: Rec = {}, realTimers = false) {
   const a = MAIN_SCRIPT.indexOf("form.onsubmit=async e=>{")
   const b = MAIN_SCRIPT.indexOf("// 回车发送(", a)
   if (a < 0 || b < a) throw new Error("找不到 form.onsubmit")
@@ -224,6 +224,9 @@ function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, ove
     stopbtn: new El("button"),
     chat,
     curSession: "s1",
+    consultNext: false,
+    curFirstRound: true,
+    expertOn: false,
     pendingFiles: [] as Rec[],
     tyTimer: null,
     workMode: "build",
@@ -257,7 +260,7 @@ function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, ove
   )
   const onsubmit = fn(
     doc, fetchImpl, { onLine: true },
-    () => 1, () => {}, () => 0, () => {}, class {},
+    realTimers ? setInterval : (() => 1), realTimers ? clearInterval : (() => {}), () => 0, () => {}, class {},
     scope,
   ) as (e: any) => Promise<void>
   return { onsubmit, scope, messages, chat }
@@ -356,9 +359,33 @@ function panelRuntime() {
   const b = MAIN_SCRIPT.indexOf("// Build 模式任务收尾", a)
   if (a < 0 || b < a) throw new Error("找不到专家团会诊摘要/实时卡渲染函数")
   const src = MAIN_SCRIPT.slice(a, b)
+  // panelLine/panelUsageText 会用到 fmtTok:从页面脚本里原样抠出来一起求值
+  const fa = MAIN_SCRIPT.indexOf("function fmtTok(")
+  const fb = MAIN_SCRIPT.indexOf("\n", fa)
+  if (fa < 0 || fb < fa) throw new Error("找不到 fmtTok")
+  const fmtSrc = MAIN_SCRIPT.slice(fa, fb)
   const esc = (s: any) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-  const fn = new Function("esc", src + "\nreturn {panelStatusText,panelWhy,panelLine,epHeadText,epListHtml};")
+  const fn = new Function("esc", fmtSrc + "\n" + src + "\nreturn {panelStatusText,panelWhy,panelLine,panelUsageText,epHeadText,epListHtml};")
   return fn(esc) as Rec
+}
+/** 从主页脚本抠出 renderUsage,在最小替身里跑一次,返回渲染出的 HTML */
+function usageRuntime() {
+  const a = MAIN_SCRIPT.indexOf("function usageTabBtn(")
+  const b = MAIN_SCRIPT.indexOf("async function openUsage(){", a)
+  if (a < 0 || b < a) throw new Error("找不到 renderUsage")
+  const src = MAIN_SCRIPT.slice(a, b)
+  const fa = MAIN_SCRIPT.indexOf("function fmtTok(")
+  const fb = MAIN_SCRIPT.indexOf("\n", fa)
+  if (fa < 0 || fb < fa) throw new Error("找不到 fmtTok")
+  const fmtSrc = MAIN_SCRIPT.slice(fa, fb)
+  const esc2 = (s: any) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  return (data: Rec) => {
+    const body: Rec = { innerHTML: "", querySelectorAll: () => [], querySelector: () => null }
+    const fn = new Function("usageBody", "usageData", "usageTab", "usageWin", "fmtTok", "esc", "document",
+      fmtSrc + "\n" + src + "\nrenderUsage();")
+    fn(body, data, "date", 7, (n: any) => String(n ?? 0), esc2, { createElement: () => ({}) })
+    return String(body.innerHTML)
+  }
 }
 
 const pMem = (id: string, name: string, status: string, extra: Rec = {}): Rec => ({
@@ -635,6 +662,209 @@ describe("专家团会诊状态渲染(1-3)", () => {
     await p
     expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
     expect(rt.messages.map((m) => m.cls)).toEqual(["user", "err"])
+  })
+})
+
+// ---------------------------------------------------------------- 阶段2:触发方式/任务 id/用量展示(2-1/2-4/2-5)
+
+describe("专家团阶段2:触发/任务id/用量展示", () => {
+  const { panelLine, panelStatusText, panelUsageText, epHeadText } = panelRuntime()
+  const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
+
+  test("会诊 Token 单列:null 写「未统计」,有数字显示 ↑↓,部分未统计另注次数", () => {
+    expect(panelUsageText(null)).toBe("会诊 Token 未统计")
+    expect(panelUsageText({ input: 100, output: 40, reasoning: 10, unknown: 0 })).toBe("会诊 Token ↑100 ↓50 (含思考 10)")
+    expect(panelUsageText({ input: 10, output: 5, reasoning: 0, unknown: 2 })).toBe("会诊 Token ↑10 ↓5 · 另有 2 次未统计")
+    const pNo = pBase({
+      status: "ok", selected: 1, done: 1, routed: true, usage: null,
+      members: [pMem("neko-tdd", "云测", "done", { ms: 100 })],
+    })
+    const h0 = panelLine(pNo)
+    expect(h0).toContain("会诊 Token 未统计")
+    expect(h0).not.toContain("↑")
+    const pKnown = pBase({
+      status: "ok", selected: 1, done: 1, routed: true, usage: { input: 11, output: 7, reasoning: 3, tokens: 21, calls: 2, unknown: 0 },
+      members: [pMem("neko-tdd", "云测", "done", { ms: 100 })],
+    })
+    expect(panelLine(pKnown)).toContain("会诊 Token ↑11 ↓10 (含思考 3)")
+    // 旧格式(没有 usage 字段)不硬加会诊 Token 列
+    expect(panelLine(pBase({ status: "ok", selected: 1, done: 1, members: [pMem("neko-tdd", "云测", "done")] }))).not.toContain("会诊 Token")
+  })
+
+  test("no_api 显示直连 API 跳过原因;已到总时限但有意见时显示「用已有 N 位意见继续」", () => {
+    const h = panelStatusText(pBase({ status: "no_api", reason: "没有可用的直连 API,已跳过会诊", members: [pMem("a", "云测", "skipped", { err: "没有可用的直连 API,已跳过会诊" })] }))
+    expect(h).toContain("没有可用的直连 API,已跳过会诊")
+    expect(h).not.toContain("无需会诊")
+    const pd = panelStatusText(pBase({
+      status: "partial", reason: "已到总时限", selected: 2, done: 1, failed: 1,
+      members: [pMem("neko-tdd", "云测", "done", { ms: 100 }), pMem("neko-security", "云安", "skipped", { err: "已到总时限,已跳过" })],
+    }))
+    expect(pd).toContain("已到总时限")
+    expect(pd).toContain("用已有 1 位意见继续")
+    expect(pd).not.toContain("无需会诊")
+    // 实时卡标题复用同一套文案
+    expect(epHeadText(pBase({ phase: "done", status: "partial", reason: "已到总时限", startedAt: 1000, finishedAt: 2000, members: [pMem("a", "云测", "done"), pMem("b", "云安", "skipped", { err: "已到总时限,已跳过" })] }))).toContain("用已有 1 位意见继续")
+  })
+
+  test("用量弹窗:总量之外单列「会诊 Token」,拿不到用量时写「未统计」", () => {
+    const renderUsageHtml = usageRuntime()
+    const h = renderUsageHtml({
+      total: { messages: 2, input: 100, output: 50, reasoning: 0, tokens: 150, expert: { tokens: 0, calls: 0, unknown: 0 } },
+      byConversation: [], byDate: [], byModel: [],
+    })
+    expect(h).toContain("会诊 Token")
+    expect(h).toContain("<b>0</b>")
+    const hu = renderUsageHtml({
+      total: { messages: 1, input: 10, output: 5, reasoning: 0, tokens: 15, expert: { tokens: 0, calls: 0, unknown: 2 } },
+      byConversation: [], byDate: [], byModel: [],
+    })
+    expect(hu).toContain("会诊 Token<b>未统计</b>")
+    const hk = renderUsageHtml({
+      total: { messages: 1, input: 10, output: 5, reasoning: 0, tokens: 36, expert: { tokens: 21, calls: 2, unknown: 1 } },
+      byConversation: [], byDate: [{ day: "2026-12-27", tokens: 36, messages: 1, expertTokens: 21 }], byModel: [],
+    })
+    expect(hk).toContain("会诊 Token<b>21(另有 1 项未统计)</b>")
+  })
+
+  test("手动会诊入口在页面里存在且已接线", () => {
+    expect(HTML).toContain('id="consultChip"')
+    expect(HTML).toContain("首轮任务自动让每位专家并行会诊")
+    expect(MAIN_SCRIPT).toContain("consultChip.onclick=")
+  })
+
+  test("首轮自动/非首轮默认不触发/手动触发:payload 带 taskId 与 consult,只作用于一条,停止未写入仍算首轮", async () => {
+    const mk = (overrides: Rec) => {
+      const calls: Array<{ url: string; init?: Rec }> = []
+      const taskD = deferred<any>()
+      const rt = submitRuntime(async (url, init) => {
+        calls.push({ url: String(url), init })
+        if (url === "/api/task") return taskD.promise
+        if (url === "/api/experts") return jsonResponse({ enabled: true })
+        if (String(url).startsWith("/api/expert-progress")) return jsonResponse({ ok: true, taskId: "x", phase: "idle", status: "idle", members: [] })
+        if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+        if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+        return jsonResponse({ ok: true })
+      }, overrides)
+      return { calls, taskD, rt }
+    }
+    const taskBodyOf = (calls: Array<{ url: string; init?: Rec }>) => {
+      const c = calls.find((x) => x.url === "/api/task")
+      if (!c || !c.init || !c.init.body) throw new Error("没有发出 /api/task")
+      return JSON.parse(String(c.init.body)) as Rec
+    }
+    // 首轮自动会诊:即使没点手动也建卡,consult 仍是 false
+    {
+      const f = mk({ curFirstRound: true, consultNext: false })
+      f.rt.scope.t.value = "做个喝水提醒插件"
+      const p = run(f.rt)
+      await flush()
+      const body = taskBodyOf(f.calls)
+      expect(typeof body.taskId).toBe("string")
+      expect(body.taskId.length).toBeGreaterThan(4)
+      expect(body.consult).toBe(false)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+      f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+      expect(f.rt.scope.curFirstRound).toBe(false)
+    }
+    // 非首轮未手动:不建卡不轮询,consult:false,仍带 taskId
+    {
+      const f = mk({ curFirstRound: false, consultNext: false })
+      f.rt.scope.t.value = "再改一下"
+      const p = run(f.rt)
+      await flush()
+      const body = taskBodyOf(f.calls)
+      expect(typeof body.taskId).toBe("string")
+      expect(body.consult).toBe(false)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+      expect(f.calls.some((c) => c.url.startsWith("/api/expert-progress"))).toBe(false)
+      f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+    }
+    // 非首轮 + 手动会诊:consult:true,建卡,并把 consultNext 复位(只作用于这一条)
+    {
+      const f = mk({ curFirstRound: false, consultNext: true })
+      f.rt.scope.t.value = "帮我审一下安全"
+      const p = run(f.rt)
+      await flush()
+      const body = taskBodyOf(f.calls)
+      expect(body.consult).toBe(true)
+      expect(typeof body.taskId).toBe("string")
+      expect(f.rt.scope.consultNext).toBe(false)
+      expect(f.rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(true)
+      f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+    }
+    // 首轮会诊中途被停止(expertRoundDone:false,user 消息没写入):前端也恢复成仍算首轮
+    {
+      const f = mk({ curFirstRound: true, consultNext: false })
+      f.rt.scope.t.value = "做个插件"
+      const p = run(f.rt)
+      await flush()
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      await p
+      expect(f.rt.scope.curFirstRound).toBe(true)
+    }
+    // 专家团关闭:即使手动标记也不会建卡(只认 /api/experts enabled)
+    {
+      const taskD = deferred<any>()
+      const calls: string[] = []
+      const rt = submitRuntime(async (url: string) => {
+        calls.push(String(url))
+        if (url === "/api/task") return taskD.promise
+        if (url === "/api/experts") return jsonResponse({ enabled: false })
+        if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+        if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+        return jsonResponse({ ok: true })
+      }, { curFirstRound: true, consultNext: false })
+      rt.scope.t.value = "做个插件"
+      const p = run(rt)
+      await flush()
+      expect(rt.chat.children.some((c) => c.innerHTML.includes("专家团会诊中"))).toBe(false)
+      taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+    }
+  })
+
+  test("任务 id:进度轮询带 taskId,不匹配旧进度不展示,任务结束后收尾移除", async () => {
+    const taskD = deferred<any>()
+    const seenUrls: string[] = []
+    let taskBody: Rec = {}
+    let progressCall = 0
+    const rt = submitRuntime(async (url, init) => {
+      if (url === "/api/task") { taskBody = JSON.parse(String(init!.body)); return taskD.promise }
+      if (url === "/api/experts") return jsonResponse({ enabled: true })
+      if (String(url).startsWith("/api/expert-progress")) {
+        seenUrls.push(String(url))
+        progressCall++
+        if (progressCall === 1) {
+          // 第一次返回别的任务的旧进度:前端必须忽略(不报错、不把旧成员当本轮)
+          return jsonResponse({ ok: true, taskId: "old-task", phase: "done", status: "ok", startedAt: 1, finishedAt: Date.now(), members: [{ id: "neko-tdd", name: "旧任务专家", status: "done", ms: 1, err: "", via: "" }] })
+        }
+        return jsonResponse({ ok: true, taskId: taskBody.taskId, phase: "running", status: "running", startedAt: Date.now(), finishedAt: 0, selected: 1, done: 0, failed: 0, members: [{ id: "neko-tdd", name: "云测", status: "running", ms: 0, err: "", via: "" }] })
+      }
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, {}, true)
+    rt.scope.t.value = "做个插件"
+    const p = run(rt)
+    await flush()
+    expect(typeof taskBody.taskId).toBe("string")
+    await sleep(820)
+    expect(seenUrls.length).toBeGreaterThan(0)
+    expect(seenUrls[0]).toContain("/api/expert-progress?taskId=" + encodeURIComponent(String(taskBody.taskId)))
+    const card = rt.chat.children.find((c) => c.innerHTML.includes("ephead"))
+    expect(card, "本次确实会诊应有实时卡").toBeTruthy()
+    expect(card!.innerHTML).not.toContain("旧任务专家")
+    await sleep(720)
+    expect(seenUrls.length).toBeGreaterThan(1)
+    taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+    await p
+    expect(rt.chat.children.some((c) => c.innerHTML.includes("ephead"))).toBe(false)
+    const n = seenUrls.length
+    await sleep(750)
+    expect(seenUrls.length, "任务结束后不该再轮询").toBe(n)
   })
 })
 

@@ -174,6 +174,52 @@ describe("wb-studio /api/usage/stats", () => {
     }
   })
 
+  test("会诊用量:只从 messages[].expertPanel.usage 计一次(与主模型同消息不双算);null 记未统计、按 0 加", async () => {
+    const day = Date.now()
+    const seed = {
+      current: "s1",
+      items: [
+        {
+          id: "s1", title: "会话一", createdAt: day, updatedAt: day,
+          expertTokens: 42, totalTokens: 192,
+          messages: [
+            {
+              role: "assistant", content: "a1", at: day,
+              usage: { input: 100, output: 50 }, model: "main-model",
+              expertPanel: {
+                status: "ok",
+                usage: {
+                  input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2, unknown: 0,
+                  byModel: { "expert-model": { input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2 } },
+                },
+              },
+            },
+            { role: "assistant", content: "a2", at: day, expertPanel: { status: "all_failed", usage: null } },
+          ],
+        },
+      ],
+    }
+    const s = await startStudio(seed)
+    try {
+      const r = await stats(s)
+      expect(r.status).toBe(200)
+      const j = await r.json() as Record<string, any>
+      // 100+50(主) + 42(会诊) = 192;会话累计字段不参与统计,避免双算
+      expect(j.total.tokens).toBe(192)
+      expect(j.total.input).toBe(130)
+      expect(j.total.output).toBe(60)
+      expect(j.total.reasoning).toBe(2)
+      expect(j.total.messages).toBe(1)
+      expect(j.total.expert).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2, unknown: 1 })
+      expect(j.byConversation[0]).toMatchObject({ id: "s1", tokens: 192, expertTokens: 42 })
+      expect(j.byModel.find((x: any) => x.model === "main-model").tokens).toBe(150)
+      expect(j.byModel.find((x: any) => x.model === "expert-model").tokens).toBe(42)
+      expect(j.byDate[0]).toMatchObject({ tokens: 192, messages: 1, expertTokens: 42 })
+    } finally {
+      await s.stop()
+    }
+  }, 30000)
+
   test("空库:total 全零,各分组空数组,仍 ok:true", async () => {
     const s = await startStudio()
     try {

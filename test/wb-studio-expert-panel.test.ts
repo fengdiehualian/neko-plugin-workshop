@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { createServer as createHttpServer } from "node:http"
+import { createServer as createHttpServer, request as httpRequest } from "node:http"
 import { createServer as createTcpServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -33,13 +33,18 @@ function freePort(): Promise<number> {
   })
 }
 
-type PanelAction = "ok" | "429" | "401" | "hang"
+type PanelAction = "ok" | "429" | "401" | "hang" | "streamOnly" | "streamHang" | "emptyStreamHang" | "empty"
+type UsageSpec = { input: number; output: number; reasoning?: number }
 type Scenario = {
   /** 默认专家面板应答;按专家 id 覆盖用 panels */
   defaultPanel?: PanelAction
   panels?: Record<string, PanelAction>
+  /** 响应里带的 usage(OpenAI 兼容格式);不给就不带(拿不到用量) */
+  usage?: UsageSpec | null
+  /** 主脑路由那次的 usage(单独指定,验证选专家那次调用也计入) */
+  routerUsage?: UsageSpec | null
 }
-type Req = { kind: "panel"; id: string; prompt: string }
+type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string }
 
 const NAME_TO_ID: Record<string, string> = {
   "云雨": "neko-plugin-dev",
@@ -53,47 +58,110 @@ const NAME_TO_ID: Record<string, string> = {
   "云安": "neko-security",
 }
 const ALL_MEMBER_IDS = Object.values(NAME_TO_ID)
-const chatJson = (content: string) => ({ choices: [{ message: { role: "assistant", content } }] })
+const toOpenAiUsage = (u: UsageSpec) => ({
+  prompt_tokens: u.input || 0,
+  completion_tokens: (u.output || 0) + (u.reasoning || 0),
+  completion_tokens_details: { reasoning_tokens: u.reasoning || 0 },
+})
+const chatJson = (content: string, u?: UsageSpec | null) => ({
+  choices: [{ message: { role: "assistant", content } }],
+  ...(u ? { usage: toOpenAiUsage(u) } : {}),
+})
 
-/** 本地假上游(OpenAI 兼容):专家绑定到这套 API(providerChat 直连),按当前 scenario 应答专家面板请求 */
+/** 本地假上游(OpenAI 兼容):专家/主脑路由直连这套 API(providerChat),按当前 scenario 应答;
+ *  router 状态独立保存(setRouter),reset() 不清 router。 */
 async function startFakeUpstream() {
   let scenario: Scenario = {}
+  let router = { reply: "[]", delayMs: 0, hang: false }
   const requests: Req[] = []
   const srv = createHttpServer((req, res) => {
     const chunks: Buffer[] = []
     req.on("error", () => {})
     res.on("error", () => {})
     req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
-    req.on("end", () => { void handle(Buffer.concat(chunks).toString("utf8"), res) })
+    req.on("end", () => { void handle(Buffer.concat(chunks).toString("utf8"), res, req.url || "") })
   })
   const send = (res: any, status: number, obj: unknown) => {
     if (res.writableEnded || res.destroyed) return
     res.writeHead(status, { "content-type": "application/json; charset=utf-8" })
     res.end(JSON.stringify(obj))
   }
-  async function handle(raw: string, res: any) {
+  const sendSse = (res: any, content: string, u?: UsageSpec | null) => {
+    if (res.writableEnded || res.destroyed) return
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" })
+    const frames: string[] = []
+    const parts = content.match(/.{1,4}/g) || [content]
+    for (const ch of parts) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
+    if (u) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
+    res.end(frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n")
+  }
+  // 挂住不回,直到客户端超时/停止断开;15s 兜底避免处理函数泄漏
+  const hang = (res: any) => new Promise<void>((resolve) => {
+    if (res.destroyed || res.writableEnded) return resolve()
+    const done = () => { clearTimeout(t); resolve() }
+    const t = setTimeout(done, 15000)
+    res.on("close", done)
+  })
+  const waitOrClose = (res: any, ms: number) => new Promise<void>((resolve) => {
+    if (res.destroyed || res.writableEnded) return resolve()
+    const done = () => { clearTimeout(t); res.off?.("close", done); resolve() }
+    const t = setTimeout(done, ms)
+    res.on("close", done)
+  })
+  // 按请求 URL 识别协议:anthropic /v1/messages、google :generateContent、其余按 OpenAI 兼容
+  const protoOf = (url: string) => url.endsWith("/v1/messages") ? "anthropic" : (url.includes(":generateContent") ? "google" : "openai")
+  const chatOf = (proto: string, content: string, u?: UsageSpec | null) => {
+    if (proto === "anthropic") {
+      return {
+        content: [{ type: "text", text: content }],
+        ...(u ? { usage: { input_tokens: u.input || 0, output_tokens: u.output || 0 } } : {}),
+      }
+    }
+    if (proto === "google") {
+      return {
+        candidates: [{ content: { parts: [{ text: content }] } }],
+        ...(u ? { usageMetadata: { promptTokenCount: u.input || 0, candidatesTokenCount: u.output || 0, thoughtsTokenCount: u.reasoning || 0 } } : {}),
+      }
+    }
+    return chatJson(content, u)
+  }
+  async function handle(raw: string, res: any, url = "") {
     let body: any = {}
     try { body = JSON.parse(raw) } catch {}
-    const prompt = String(body?.messages?.[0]?.content || "")
+    const stream = body?.stream === true
+    const proto = protoOf(url)
+    const model = String(body?.model || "")
+    const prompt = String(body?.messages?.[0]?.content || body?.contents?.[0]?.parts?.[0]?.text || "")
     const sc = scenario
+    // 主脑路由也走直连 API:提示词含「主脑调度器」→ 按 router 配置应答
+    if (prompt.includes("主脑调度器")) {
+      requests.push({ kind: "router", id: "router", prompt, stream, model })
+      if (router.hang) { await hang(res); return }
+      if (router.delayMs > 0) await waitOrClose(res, router.delayMs)
+      if (res.destroyed || res.writableEnded) return
+      if (stream) { sendSse(res, router.reply, sc.routerUsage); return }
+      send(res, 200, chatOf(proto, router.reply, sc.routerUsage))
+      return
+    }
     const nameHit = prompt.match(/你是「([^」]+)」/)
     const name = nameHit ? nameHit[1] : ""
     const id = NAME_TO_ID[name] || name
-    requests.push({ kind: "panel", id, prompt })
+    requests.push({ kind: "panel", id, prompt, stream, model })
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
-    if (action === "hang") {
-      // 挂住不回,直到客户端超时/停止断开;15s 兜底避免处理函数泄漏
-      if (res.destroyed || res.writableEnded) return
-      await new Promise<void>((resolve) => {
-        const done = () => { clearTimeout(t); resolve() }
-        const t = setTimeout(done, 15000)
-        res.on("close", done)
-      })
+    if (action === "hang" || action === "streamHang") { await hang(res); return }
+    if (action === "streamOnly") {
+      if (!stream) { await hang(res); return }
+      sendSse(res, "专家意见:" + id, sc.usage)
       return
+    }
+    if (action === "emptyStreamHang") {
+      if (!stream) { send(res, 200, chatOf(proto, "", null)); return }
+      await hang(res); return
     }
     if (action === "429") { send(res, 429, { error: { message: "rate limit exceeded" } }); return }
     if (action === "401") { send(res, 401, { error: { message: "invalid api key" } }); return }
-    send(res, 200, chatJson("专家意见:" + id))
+    if (action === "empty") { send(res, 200, chatOf(proto, "", sc.usage)); return }
+    send(res, 200, chatOf(proto, "专家意见:" + id, sc.usage))
   }
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject)
@@ -106,13 +174,22 @@ async function startFakeUpstream() {
     requests,
     reset(sc: Scenario = {}) { scenario = sc; requests.length = 0 },
     setScenario(sc: Scenario) { scenario = sc },
+    setRouter(reply: string, delayMs = 0, hangIt = false) { router = { reply, delayMs, hang: hangIt } },
     close: () => new Promise<void>((resolve) => { try { srv.close(() => resolve()) } catch { resolve() } }),
   }
 }
+type FakeUpstream = Awaited<ReturnType<typeof startFakeUpstream>>
 
-type Studio = { base: string; dir: string; token: string; capturedPrompt: () => string; setRouter: (reply: string, delayMs?: number) => void; stop: () => Promise<void> }
+type Studio = { base: string; dir: string; token: string; capturedPrompt: () => string; setRouter: (reply: string, delayMs?: number, hangIt?: boolean) => void; stop: () => Promise<void> }
 
-async function startStudio(upstreamPort: number, opts: { env?: Record<string, string> } = {}): Promise<Studio> {
+type StudioOpts = {
+  env?: Record<string, string>
+  apis?: unknown
+  settings?: Record<string, unknown>
+  sessionsSeed?: unknown
+}
+
+async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promise<Studio> {
   const dir = mkdtempSync(join(tmpdir(), "wbstudio-panel-"))
   let child: ReturnType<typeof spawn> | null = null
   let buf = ""
@@ -132,46 +209,40 @@ async function startStudio(upstreamPort: number, opts: { env?: Record<string, st
     mkdirSync(join(dir, "workspace"), { recursive: true })
     mkdirSync(join(dir, "runtime"), { recursive: true })
     const capturePath = join(dir, "captured-prompt.txt")
-    const routerCfgPath = join(dir, "router-config.json")
-    // 主脑路由走默认底座(CLI),所以让假 CLI 按 router-config.json 应答路由请求
-    writeFileSync(routerCfgPath, JSON.stringify({ reply: "[]", delayMs: 0 }), "utf8")
-    // 假 CLI 底座:收到主脑路由请求时回 router-config.json 里的选项;普通任务:读 stdin 落盘、回一句汇总,退出码 0
+    // 假 CLI 底座:普通任务读 stdin 落盘、回一句汇总,退出码 0(会诊已改为直连 API,不再走 CLI)
     writeFileSync(join(dir, "fake-cli.mjs"), [
-      'import { readFileSync, writeFileSync } from "node:fs"',
+      'import { writeFileSync } from "node:fs"',
       "const out = process.argv[2]",
-      "const cfgPath = process.argv[3]",
       'let s = ""',
       'process.stdin.setEncoding("utf8")',
       'process.stdin.on("data", (c) => { s += c })',
       'process.stdin.on("end", () => {',
-      '  if (s.includes("主脑调度器")) {',
-      '    let cfg = { reply: "[]", delayMs: 0 }',
-      "    try { cfg = { ...cfg, ...JSON.parse(readFileSync(cfgPath, \"utf8\")) } } catch {}",
-      "    const go = () => process.stdout.write(String(cfg.reply ?? \"[]\"))",
-      "    if (Number(cfg.delayMs) > 0) setTimeout(go, Number(cfg.delayMs)); else go()",
-      "    return",
-      "  }",
-      "  try { writeFileSync(out, s, \"utf8\") } catch {}",
+      '  try { writeFileSync(out, s, "utf8") } catch {}',
       '  process.stdout.write("主理人已完成汇总")',
       "})",
     ].join("\n"), "utf8")
-    writeFileSync(join(dir, "runtime", "apis.json"), JSON.stringify({
+    if (opts.sessionsSeed !== undefined) {
+      writeFileSync(join(dir, "runtime", "sessions.json"), JSON.stringify(opts.sessionsSeed), "utf8")
+    }
+    const apisJson = opts.apis !== undefined ? opts.apis : {
       enabledId: "api_a",
       items: [{
-        id: "api_a", name: "假上游", baseURL: `http://127.0.0.1:${upstreamPort}/v1`, apiKey: "sk-fake1234",
+        id: "api_a", name: "假上游", baseURL: `http://127.0.0.1:${upstream.port}/v1`, apiKey: "sk-fake1234",
         modelID: "fake-model", models: ["fake-model"], protocol: "openai",
       }],
-    }, null, 2) + "\n", "utf8")
+    }
+    writeFileSync(join(dir, "runtime", "apis.json"), JSON.stringify(apisJson, null, 2) + "\n", "utf8")
     writeFileSync(join(dir, "runtime", "settings.json"), JSON.stringify({
       expertMode: true,
       expertModelMap: Object.fromEntries(ALL_MEMBER_IDS.map((id) => [id, { apiId: "api_a", model: "fake-model" }])),
       timeoutSec: 120,
+      ...(opts.settings || {}),
     }, null, 2) + "\n", "utf8")
     const port = await freePort()
     writeFileSync(join(dir, "wb-studio.config.json"), JSON.stringify({
       port,
       engineMode: "cli",
-      engineCmd: [process.execPath, join(dir, "fake-cli.mjs"), capturePath, routerCfgPath, "{stdin}"],
+      engineCmd: [process.execPath, join(dir, "fake-cli.mjs"), capturePath, "{stdin}"],
       openBrowser: false,
       openMode: "browser",
       workspace: "./workspace",
@@ -221,7 +292,7 @@ async function startStudio(upstreamPort: number, opts: { env?: Record<string, st
     return {
       base, dir, token,
       capturedPrompt: () => { try { return readFileSync(capturePath, "utf8") } catch { return "" } },
-      setRouter: (reply: string, delayMs = 0) => { writeFileSync(routerCfgPath, JSON.stringify({ reply, delayMs }), "utf8") },
+      setRouter: (reply: string, delayMs = 0, hangIt = false) => { upstream.setRouter(reply, delayMs, hangIt) },
       stop,
     }
   } catch (e) {
@@ -240,11 +311,18 @@ const post = (s: Studio, path: string, body: unknown) =>
     headers: { "content-type": "application/json", "x-wb-token": s.token },
     body: JSON.stringify(body),
   })
-const task = async (s: Studio, text: string) => {
-  const r = await post(s, "/api/task", { text, mode: "build" })
+const task = async (s: Studio, text: string, extra: Record<string, unknown> = {}) => {
+  const r = await post(s, "/api/task", { text, mode: "build", ...extra })
   return { status: r.status, j: await r.json() as Record<string, any> }
 }
-const progress = async (s: Studio) => (await (await fetch(s.base + "/api/expert-progress")).json()) as Record<string, any>
+const progress = async (s: Studio, taskId?: string) => {
+  const u = s.base + "/api/expert-progress" + (taskId ? "?taskId=" + encodeURIComponent(taskId) : "")
+  return (await (await fetch(u)).json()) as Record<string, any>
+}
+const newSession = async (s: Studio) => {
+  const r = await post(s, "/api/sessions", {})
+  return await r.json() as Record<string, any>
+}
 
 describe("专家团会诊结局状态(1-3)", () => {
   let upstream: Awaited<ReturnType<typeof startFakeUpstream>>
@@ -252,18 +330,22 @@ describe("专家团会诊结局状态(1-3)", () => {
 
   beforeAll(async () => {
     upstream = await startFakeUpstream()
-    studio = await startStudio(upstream.port)
+    studio = await startStudio(upstream)
   })
   afterAll(async () => {
     if (studio) await studio.stop()
     if (upstream) await upstream.close()
   })
-  beforeEach(() => { upstream.reset({}) })
+  beforeEach(async () => {
+    upstream.reset({})
+    // 每个用例都用全新会话(首轮):首轮才会注入会诊失败/限流等「未拿到意见」的说明;也顺带验证首轮自动触发
+    await newSession(studio)
+  })
 
   test("没选专家(router 选空):status=no_experts、routed=false,只有这种才在提示词里说无需召集会诊", async () => {
     studio.setRouter("[]")
     upstream.reset({ defaultPanel: "429" })
-    const { status, j } = await task(studio, "今天随便聊聊天")
+    const { status, j } = await task(studio, "今天随便聊聊天", { consult: true })
     expect(status).toBe(200)
     expect(j.ok, "主任务不受会诊影响:" + String(j.error)).toBe(true)
     const p = j.expertPanel
@@ -287,7 +369,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("全部成功:status=ok、routed=true,提示词带专家意见并说明各专家已并行提交", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd"]))
     upstream.reset({ defaultPanel: "ok" })
-    const { j } = await task(studio, "帮我补测试用例")
+    const { j } = await task(studio, "帮我补测试用例", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("ok")
@@ -306,7 +388,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("主脑路由输出无效走关键词兜底:照常会诊,但主脑没选到人 → routed=false,未召集原因标关键词兜底", async () => {
     studio.setRouter("抱歉,我这次不输出 JSON")
     upstream.reset({ defaultPanel: "ok" })
-    const { j } = await task(studio, "帮我做个插件")
+    const { j } = await task(studio, "帮我做个插件", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("ok")
@@ -319,7 +401,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("部分成功:status=partial,记录参与/失败人数与失败原因,提示词说明收到几位、失败几位", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
     upstream.reset({ panels: { "neko-tdd": "ok", "neko-security": "429" } })
-    const { j } = await task(studio, "检查安全和测试")
+    const { j } = await task(studio, "检查安全和测试", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("partial")
@@ -342,7 +424,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("全部失败(全超时):status=all_failed,失败原因来自 selected 成员,提示词不说无需会诊", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
     upstream.reset({ defaultPanel: "hang" })
-    const { j } = await task(studio, "检查安全和测试")
+    const { j } = await task(studio, "检查安全和测试", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("all_failed")
@@ -354,8 +436,11 @@ describe("专家团会诊结局状态(1-3)", () => {
     const sel = p.members.filter((m: any) => m.status !== "unselected")
     expect(sel.length).toBe(2)
     expect(sel.every((m: any) => m.status === "error" && m.err === "响应超时")).toBe(true)
-    // 每位失败成员短重试一次:2 位 × 2 次 = 4 次面板请求
-    expect(upstream.requests.filter((r) => r.kind === "panel").length).toBe(4)
+    // 每位失败成员短重试一次:2 位 × 2 次 = 4 次非流式面板请求;
+    // 每次非流式超时后(总截止还远,剩余足够)换新 AbortController 走流式兜底,再各发 1 次(全挂住 → 同样响应超时)
+    const panelReqs = upstream.requests.filter((r) => r.kind === "panel")
+    expect(panelReqs.filter((r) => !r.stream).length).toBe(4)
+    expect(panelReqs.filter((r) => r.stream).length, "非流式超时后应换新取消信号走流式兜底").toBe(4)
     const prompt = studio.capturedPrompt()
     expect(prompt).toContain("本轮专家会诊全部失败(响应超时)")
     expect(prompt).not.toContain("无需召集专家会诊")
@@ -373,7 +458,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("限流(1 位 429,未到熔断阈值):status=rate_limited,不显示成无需会诊", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd"]))
     upstream.reset({ defaultPanel: "429" })
-    const { j } = await task(studio, "帮我补测试用例")
+    const { j } = await task(studio, "帮我补测试用例", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("rate_limited")
@@ -392,7 +477,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("限流熔断(连续 3 位 429):status=rate_limited,剩余成员标「上游限流,已跳过」,skipped=true", async () => {
     studio.setRouter(JSON.stringify(["neko-plugin-dev", "neko-tdd", "neko-architect", "neko-security", "neko-reviewer"]))
     upstream.reset({ defaultPanel: "429" })
-    const { j } = await task(studio, "全面检查")
+    const { j } = await task(studio, "全面检查", { consult: true })
     expect(j.ok).toBe(true)
     const p = j.expertPanel
     expect(p.status).toBe("rate_limited")
@@ -413,7 +498,7 @@ describe("专家团会诊结局状态(1-3)", () => {
   test("用户停止:点 /api/stop 中断会诊 → 返回 stopped + expertPanel.status=stopped,成员写「用户已停止」而不是时间预算用尽", async () => {
     const up = await startFakeUpstream()
     // 超时放宽到 20s,确保是用户停止而不是成员超时
-    const s = await startStudio(up.port, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20" } })
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd", "neko-security", "neko-plugin-dev"]))
       up.reset({ defaultPanel: "hang" })
@@ -457,26 +542,58 @@ describe("专家团会诊结局状态(1-3)", () => {
     }
   }, 45000)
 
-  test("到总时限(deadline):router 慢到超过总预算 → status=deadline,未开始成员标「已到总时限,已跳过」,不说无需会诊", async () => {
+  test("到总时限(deadline):到点取消在途成员,已成功的意见继续主任务(partial/已到总时限)", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up.port, { env: { WB_EXPERT_PANEL_BUDGET_MS: "100" } })
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "900", WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
     try {
-      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]), 300)
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
+      up.reset({ panels: { "neko-tdd": "ok", "neko-security": "hang" } })
+      const t0 = Date.now()
+      const { j } = await task(s, "检查安全和测试", { consult: true })
+      const elapsed = Date.now() - t0
+      expect(j.ok, "主任务不受会诊影响:" + String(j.error)).toBe(true)
+      expect(elapsed, "总截止到点应取消在途调用,不能被 20s 单次超时拖住").toBeLessThan(5000)
+      const p = j.expertPanel
+      expect(p.status).toBe("partial")
+      expect(p.reason).toBe("已到总时限")
+      expect(p.routed).toBe(true)
+      expect(p.selected).toBe(2)
+      expect(p.done).toBe(1)
+      expect(p.failed).toBe(1)
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      expect(p.members.find((m: any) => m.id === "neko-security")).toMatchObject({ status: "skipped", err: "已到总时限,已跳过" })
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("部分完成:已收到 1 位专家意见,1 位未完成:已到总时限")
+      expect(prompt).toContain("专家意见:neko-tdd")
+      expect(prompt).not.toContain("各专家已并行提交")
+      expect(up.requests.filter((r) => r.kind === "panel" && r.stream).length, "在途调用被总截止取消后不再流式兜底").toBe(0)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("剩余预算不足:主脑路由与成员都不派发,直接 deadline,不说无需会诊", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "100" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
       up.reset({ defaultPanel: "ok" })
-      const { j } = await task(s, "检查安全和测试")
+      const t0 = Date.now()
+      const { j } = await task(s, "检查安全和测试", { consult: true })
+      expect(Date.now() - t0).toBeLessThan(5000)
       expect(j.ok, "主任务不受会诊影响:" + String(j.error)).toBe(true)
       const p = j.expertPanel
       expect(p.status).toBe("deadline")
       expect(p.reason).toBe("已到总时限")
-      expect(p.routed).toBe(true)
-      expect(p.selected).toBe(2)
       expect(p.done).toBe(0)
-      expect(p.failed).toBe(2)
+      expect(p.selected).toBeGreaterThan(0)
+      expect(p.failed).toBe(p.selected)
       const sel = p.members.filter((m: any) => m.status !== "unselected")
-      expect(sel.length).toBe(2)
+      expect(sel.length).toBeGreaterThan(0)
       expect(sel.every((m: any) => m.status === "skipped" && m.err === "已到总时限,已跳过"), JSON.stringify(sel)).toBe(true)
       expect(p.members.some((m: any) => String(m.err || "").includes("时间预算用尽")), "文案统一为已到总时限").toBe(false)
-      expect(up.requests.filter((r) => r.kind === "panel").length, "已到总时限就不该再调专家面板").toBe(0)
+      expect(up.requests.length, "剩余预算不足就不该派发主脑路由或成员调用").toBe(0)
       const prompt = s.capturedPrompt()
       expect(prompt).toContain("本轮专家会诊到达总时限未能完成")
       expect(prompt).not.toContain("无需召集专家会诊")
@@ -485,5 +602,506 @@ describe("专家团会诊结局状态(1-3)", () => {
       await s.stop()
       await up.close()
     }
+  }, 30000)
+})
+
+// ---------------------------------------------------------------- 阶段2:2-1 触发与注入
+
+describe("专家团触发与注入(2-1)", () => {
+  let upstream: FakeUpstream
+  let studio: Studio
+  beforeAll(async () => {
+    upstream = await startFakeUpstream()
+    studio = await startStudio(upstream)
+  })
+  afterAll(async () => {
+    if (studio) await studio.stop()
+    if (upstream) await upstream.close()
+  })
+  beforeEach(() => { upstream.reset({}) })
+
+  test("首轮自动触发并注入纪律块;第二轮默认不触发也不注入;手动 consult 触发且拿到意见才注入", async () => {
+    await newSession(studio)
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    // 首轮:不传 consult 也自动会诊,提示词带专家团纪律块 + 会诊意见
+    const r1 = await task(studio, "帮我补测试用例")
+    expect(r1.j.ok, String(r1.j.error)).toBe(true)
+    expect(r1.j.expertPanel, "首轮应自动会诊").toBeTruthy()
+    expect(r1.j.expertPanel.status).toBe("ok")
+    expect(r1.j.expertRoundDone).toBe(true)
+    let prompt = studio.capturedPrompt()
+    expect(prompt).toContain("专家团模式(已启用)")
+    expect(prompt).toContain("专家意见:neko-tdd")
+    expect(prompt).toContain("各专家已并行提交")
+    // 第二轮:不传 consult 默认不触发,也不注入 formatExpertBlock / 会诊结果
+    const before = upstream.requests.length
+    const r2 = await task(studio, "再补一个用例")
+    expect(r2.j.ok, String(r2.j.error)).toBe(true)
+    expect(r2.j.expertPanel, "非首轮默认不触发会诊").toBeUndefined()
+    expect(upstream.requests.length, "非首轮默认不该发起任何会诊调用").toBe(before)
+    prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("专家团模式(已启用)")
+    expect(prompt).not.toContain("专家会诊")
+    // 第二轮手动 consult:true:触发并注入
+    const r3 = await task(studio, "再检查一下", { consult: true })
+    expect(r3.j.ok, String(r3.j.error)).toBe(true)
+    expect(r3.j.expertPanel).toBeTruthy()
+    expect(r3.j.expertPanel.status).toBe("ok")
+    expect(upstream.requests.length).toBeGreaterThan(before)
+    prompt = studio.capturedPrompt()
+    expect(prompt).toContain("专家团模式(已启用)")
+    expect(prompt).toContain("专家意见:neko-tdd")
+    // 第二轮手动 consult:true 但本轮没选到专家(没拿到意见):不注入任何专家块
+    studio.setRouter("[]")
+    upstream.reset({ defaultPanel: "ok" })
+    const r4 = await task(studio, "随便聊聊", { consult: true })
+    expect(r4.j.ok, String(r4.j.error)).toBe(true)
+    expect(r4.j.expertPanel.status).toBe("no_experts")
+    prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("专家团模式(已启用)")
+    expect(prompt).not.toContain("本轮没有可用的专家成员")
+    expect(prompt).not.toContain("主脑判断本轮无需召集专家会诊")
+  }, 30000)
+
+  test("会诊中途被用户停止、user 消息没写入:会话仍算首轮,下次不传 consult 仍自动会诊", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
+      up.reset({ defaultPanel: "hang" })
+      const taskP = post(s, "/api/task", { text: "做一个喝水提醒插件", mode: "build" }).then(async (r) => await r.json() as Record<string, any>)
+      const t0 = Date.now()
+      let prog: Record<string, any> = {}
+      for (;;) {
+        prog = await progress(s)
+        if (prog.phase === "running" && (prog.members || []).some((m: any) => m.status === "running")) break
+        if (Date.now() - t0 > 10000) throw new Error("10 秒内没等到专家成员进入 running:" + JSON.stringify(prog).slice(0, 400))
+        await sleep(20)
+      }
+      await post(s, "/api/stop", {})
+      const j1 = await Promise.race([taskP, sleep(15000).then(() => null)])
+      expect(j1, "停止后任务应答应在 15s 内回来").not.toBeNull()
+      expect(j1!.stopped).toBe(true)
+      expect(j1!.expertRoundDone, "user 消息没写入 → 仍算首轮").toBe(false)
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const sd = await (await fetch(s.base + "/api/sessions/" + cur.current)).json() as Record<string, any>
+      expect(sd.session.expertRoundDone).toBe(false)
+      expect((sd.session.messages || []).filter((m: any) => m.role === "user").length).toBe(0)
+      // 下一次任务不传 consult:仍算首轮 → 自动会诊
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const r2 = await task(s, "再来一次")
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      expect(r2.j.expertPanel, "会诊被停止后下一轮仍算首轮").toBeTruthy()
+      expect(r2.j.expertPanel.status).toBe("ok")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
   }, 45000)
+
+  test("会话标记:压缩清掉旧 user 消息后仍算非首轮(默认不自动会诊、不注入)", async () => {
+    const up = await startFakeUpstream()
+    const seed = {
+      current: "s_mark",
+      items: [{
+        id: "s_mark", title: "老会话", createdAt: Date.now() - 2000, updatedAt: Date.now() - 1000,
+        expertRoundDone: true,
+        messages: [{ role: "assistant", content: "旧内容已被摘要压缩", at: Date.now() - 500 }],
+      }],
+    }
+    const s = await startStudio(up, { sessionsSeed: seed })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const r = await task(s, "继续做插件")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel, "有已过首轮标记就不该自动会诊").toBeUndefined()
+      expect(up.requests.length, "不该发起任何会诊调用").toBe(0)
+      expect(s.capturedPrompt()).not.toContain("专家团模式(已启用)")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+})
+
+// ---------------------------------------------------------------- 阶段2:2-3 直连 API
+
+describe("会诊直连 API(2-3)", () => {
+  test("没有可用直连 API:跳过并说明原因,主任务照常完成,不发任何会诊请求(不走 CLI)", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { apis: { enabledId: null, items: [] } })
+    try {
+      const r = await task(s, "帮我做个提醒插件")
+      expect(r.j.ok, "主任务照常继续:" + String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p).toBeTruthy()
+      expect(p.status).toBe("no_api")
+      expect(p.reason).toContain("没有可用的直连 API")
+      expect(p.reason).toContain("已跳过")
+      expect(p.members.length).toBeGreaterThan(0)
+      expect(p.members.every((m: any) => m.status === "skipped" && String(m.err).includes("没有可用的直连 API"))).toBe(true)
+      expect(up.requests.length, "没有可用直连 API 时不该发任何会诊请求").toBe(0)
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("本轮专家会诊未进行——没有可用的直连 API,已跳过会诊")
+      expect(prompt).not.toContain("专家意见:")
+      const prog = await progress(s)
+      expect(prog.phase).toBe("done")
+      expect(prog.status).toBe("no_api")
+      expect(prog.reason).toContain("没有可用的直连 API")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("启用 API 字段不完整(baseURL/apiKey/protocol 校验不过)同样按没有可用直连 API 跳过", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, {
+      apis: { enabledId: "api_bad", items: [{ id: "api_bad", name: "坏配置", baseURL: "not-a-url", apiKey: "YOUR_API_KEY", modelID: "m", protocol: "weird" }] },
+      settings: { expertModelMap: {} },
+    })
+    try {
+      const r = await task(s, "帮我做个提醒插件")
+      expect(r.j.ok, "主任务照常继续:" + String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel.status).toBe("no_api")
+      expect(r.j.expertPanel.reason).toContain("没有可用的直连 API")
+      expect(up.requests.length).toBe(0)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("默认路由来自启用的 API,用户绑定优先;via 标明来源", async () => {
+    const up = await startFakeUpstream()
+    const base = `http://127.0.0.1:${up.port}/v1`
+    const s = await startStudio(up, {
+      apis: {
+        enabledId: "api_default",
+        items: [
+          { id: "api_default", name: "默认接口", baseURL: base, apiKey: "sk-fake-default", modelID: "default-model", models: ["default-model"], protocol: "openai" },
+          { id: "api_bound", name: "绑定接口", baseURL: base, apiKey: "sk-fake-bound", modelID: "bound-model", models: ["bound-model"], protocol: "openai" },
+        ],
+      },
+      settings: { expertModelMap: { "neko-tdd": { apiId: "api_bound", model: "bound-model" } } },
+    })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
+      up.reset({ defaultPanel: "ok" })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done", via: "绑定接口 · bound-model" })
+      expect(p.members.find((m: any) => m.id === "neko-security")).toMatchObject({ status: "done", via: "默认 · 默认接口 · default-model" })
+      const routerReq = up.requests.find((x) => x.kind === "router")
+      expect(routerReq && routerReq.model, "主脑路由用默认启用的 API").toBe("default-model")
+      expect(up.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")?.model, "用户绑定优先").toBe("bound-model")
+      expect(up.requests.find((x) => x.kind === "panel" && x.id === "neko-security")?.model, "未绑定跟随当前启用的 API").toBe("default-model")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+})
+
+// ---------------------------------------------------------------- 阶段2:2-4 任务 id
+
+describe("任务 id 与进度隔离(2-4)", () => {
+  let upstream: FakeUpstream
+  let studio: Studio
+  beforeAll(async () => {
+    upstream = await startFakeUpstream()
+    studio = await startStudio(upstream)
+  })
+  afterAll(async () => {
+    if (studio) await studio.stop()
+    if (upstream) await upstream.close()
+  })
+  beforeEach(() => { upstream.reset({}) })
+
+  test("taskId 随任务下发并回显;不匹配的 taskId 查询只回空进度;新任务重置进度不串旧结果", async () => {
+    await newSession(studio)
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const r1 = await task(studio, "帮我补测试用例", { taskId: "task-A-1" })
+    expect(r1.j.ok, String(r1.j.error)).toBe(true)
+    const pA = await progress(studio, "task-A-1")
+    expect(pA.taskId).toBe("task-A-1")
+    expect(pA.phase).toBe("done")
+    expect(pA.status).toBe("ok")
+    expect(pA.members.some((m: any) => m.id === "neko-tdd" && m.status === "done")).toBe(true)
+    // 用别的 taskId 查:不回旧任务的成员/结局
+    const pStale = await progress(studio, "task-not-this-one")
+    expect(pStale.taskId).toBe("task-A-1")
+    expect(pStale.stale).toBe(true)
+    expect(pStale.phase).toBe("idle")
+    expect(pStale.status).toBe("idle")
+    expect((pStale.members || []).length).toBe(0)
+    expect(JSON.stringify(pStale)).not.toContain("neko-tdd")
+    // 新任务:进度重置并挂到新的 taskId 上,旧 taskId 查询不再拿到任何东西
+    await newSession(studio)
+    upstream.reset({ defaultPanel: "ok" })
+    const r2 = await task(studio, "再检查一次", { taskId: "task-B-2" })
+    expect(r2.j.ok, String(r2.j.error)).toBe(true)
+    const pB = await progress(studio, "task-B-2")
+    expect(pB.taskId).toBe("task-B-2")
+    expect(pB.phase).toBe("done")
+    expect(pB.status).toBe("ok")
+    const pOld = await progress(studio, "task-A-1")
+    expect(pOld.taskId).toBe("task-B-2")
+    expect(pOld.stale).toBe(true)
+    expect(pOld.phase).toBe("idle")
+    expect((pOld.members || []).length).toBe(0)
+  }, 30000)
+
+  test("任务一开始(读 body 之前的任何 await 前)就重置进度并带新 taskId", async () => {
+    await newSession(studio)
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const old = await task(studio, "先跑一轮", { taskId: "task-old-1" })
+    expect(old.j.ok, String(old.j.error)).toBe(true)
+    expect((await progress(studio)).taskId).toBe("task-old-1")
+    // 发一个只写了半截 body、不结束的 /api/task:服务端进入路由即占位重置,不能等 readBody 结束
+    const port = Number(new URL(studio.base).port)
+    const req = httpRequest({
+      host: "127.0.0.1", port, path: "/api/task", method: "POST",
+      headers: { "content-type": "application/json", "x-wb-token": studio.token, "content-length": "9999" },
+    })
+    req.on("error", () => {})
+    req.write('{"text":"半截 body')
+    try {
+      let p: Record<string, any> = {}
+      const t0 = Date.now()
+      for (;;) {
+        p = await progress(studio)
+        if (p.taskId !== "task-old-1") break
+        if (Date.now() - t0 > 3000) throw new Error("3 秒内没等到任务开始重置进度:" + JSON.stringify(p))
+        await sleep(20)
+      }
+      expect(p.taskId).toBeTruthy()
+      expect(p.taskId).not.toBe("task-old-1")
+      expect(p.phase).toBe("idle")
+      expect(p.status).toBe("idle")
+      expect((p.members || []).length, "重置后不应残留上一任务的成员").toBe(0)
+    } finally {
+      req.destroy()
+    }
+    // 半截请求断开后占位释放,实例可继续用
+    const t1 = Date.now()
+    for (;;) {
+      const h = await (await fetch(studio.base + "/api/health")).json() as Record<string, any>
+      if (!h.busy) break
+      if (Date.now() - t1 > 3000) throw new Error("半截请求断开后 busy 未释放")
+      await sleep(30)
+    }
+  }, 30000)
+})
+
+// ---------------------------------------------------------------- 阶段2:2-5 会诊用量
+
+describe("会诊用量(2-5)", () => {
+  test("OpenAI 协议:主脑路由+成员调用都计入 expertPanel.usage,明细只存 expertPanel.usage,会话累计/统计不双算", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up)
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", routerUsage: { input: 10, output: 4 }, usage: { input: 20, output: 6, reasoning: 2 } })
+      const r = await task(s, "帮我补测试用例", { taskId: "usage-1" })
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.usage).toBeTruthy()
+      expect(p.usage).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2, unknown: 0 })
+      expect(p.usage.byModel["fake-model"]).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2 })
+      // 会话消息:明细只在 expertPanel.usage;不写主消息 usage、不新建 notice
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const curId = cur.current
+      const conv = cur.items.find((x: any) => x.id === curId)
+      expect(conv.expertTokens, "会话另记专家累计").toBe(42)
+      expect(conv.tokens, "并入 s.totalTokens 一次").toBe(42)
+      const sd = await (await fetch(s.base + "/api/sessions/" + curId)).json() as Record<string, any>
+      const msgs = sd.session.messages as any[]
+      expect(msgs.filter((m) => m.notice === "expert-usage").length, "不新建 notice").toBe(0)
+      const am = msgs.filter((m) => m.role === "assistant" && m.expertPanel)
+      expect(am.length).toBe(1)
+      expect(am[0].expertPanel.usage.tokens).toBe(42)
+      expect(am[0].usage).toBeUndefined()
+      // 统计:只从 messages[].expertPanel.usage 计一次
+      const st = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st.total.tokens, "总用量含会诊一次").toBe(42)
+      expect(st.total.expert).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2, unknown: 0 })
+      expect(st.total.messages).toBe(1)
+      expect(st.byConversation[0]).toMatchObject({ id: curId, tokens: 42, expertTokens: 42 })
+      expect(st.byDate[0]).toMatchObject({ tokens: 42, expertTokens: 42, messages: 1 })
+      expect(st.byModel.find((x: any) => x.model === "fake-model").tokens).toBe(42)
+      // 新会话不拿旧会话累计重复加:空会话上再跑一次只统计新增
+      const stBefore = st.total.tokens
+      const r2 = await task(s, "再检查一次", { consult: true, taskId: "usage-2" })
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      const st2 = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st2.total.tokens).toBe(stBefore + 42)
+      expect(st2.total.expert.tokens).toBe(84)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 40000)
+
+  test("拿不到用量:expertPanel.usage=null,界面按「未统计」,统计按 0 加且记未统计数", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up)
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(Object.prototype.hasOwnProperty.call(p, "usage")).toBe(true)
+      expect(p.usage).toBeNull()
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const curId = cur.current
+      const conv = cur.items.find((x: any) => x.id === curId)
+      expect(conv.expertTokens || 0).toBe(0)
+      const sd = await (await fetch(s.base + "/api/sessions/" + curId)).json() as Record<string, any>
+      const am = (sd.session.messages as any[]).filter((m) => m.role === "assistant" && m.expertPanel)
+      expect(am.length).toBe(1)
+      expect(Object.prototype.hasOwnProperty.call(am[0].expertPanel, "usage")).toBe(true)
+      expect(am[0].expertPanel.usage).toBeNull()
+      const st = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st.total.expert.tokens).toBe(0)
+      expect(st.total.expert.unknown).toBeGreaterThan(0)
+      expect(st.total.tokens).toBe(0)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("Anthropic / Google 协议响应里的 usage 也能解析并汇总", async () => {
+    const up = await startFakeUpstream()
+    const sA = await startStudio(up, {
+      apis: { enabledId: "api_a", items: [{ id: "api_a", name: "假上游", baseURL: `http://127.0.0.1:${up.port}`, apiKey: "sk-fake1234", modelID: "fake-model", models: ["fake-model"], protocol: "anthropic" }] },
+      settings: { expertModelMap: {} },
+    })
+    try {
+      sA.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", usage: { input: 7, output: 5 }, routerUsage: { input: 7, output: 5 } })
+      const r = await task(sA, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel.status).toBe("ok")
+      expect(r.j.expertPanel.usage).toMatchObject({ input: 14, output: 10, reasoning: 0, tokens: 24, calls: 2, unknown: 0 })
+    } finally {
+      await sA.stop()
+    }
+    const sG = await startStudio(up, {
+      apis: { enabledId: "api_g", items: [{ id: "api_g", name: "假上游", baseURL: `http://127.0.0.1:${up.port}`, apiKey: "sk-fake1234", modelID: "fake-model", models: ["fake-model"], protocol: "google" }] },
+      settings: { expertModelMap: {} },
+    })
+    try {
+      sG.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", usage: { input: 7, output: 5, reasoning: 2 }, routerUsage: { input: 7, output: 5, reasoning: 2 } })
+      const r = await task(sG, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel.status).toBe("ok")
+      expect(r.j.expertPanel.usage).toMatchObject({ input: 14, output: 10, reasoning: 4, tokens: 28, calls: 2, unknown: 0 })
+    } finally {
+      await sG.stop()
+      await up.close()
+    }
+  }, 45000)
+})
+
+// ---------------------------------------------------------------- 阶段2:2-6 流式兜底与取消
+
+describe("流式兜底与取消(2-6)", () => {
+  test("非流式挂住→换新 AbortController 走流式兜底成功,并解析流式帧里的 usage", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ panels: { "neko-tdd": "streamOnly" }, usage: { input: 12, output: 3, reasoning: 1 } })
+      const t0 = Date.now()
+      const r = await task(s, "帮我补测试用例")
+      const elapsed = Date.now() - t0
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(elapsed, "非流式 0.3s 超时后应立刻走流式兜底成功").toBeLessThan(4000)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      const panelReqs = up.requests.filter((x) => x.kind === "panel")
+      expect(panelReqs.some((x) => !x.stream), "先试非流式").toBe(true)
+      expect(panelReqs.some((x) => x.stream), "超时后换新取消信号走流式兜底").toBe(true)
+      expect(p.usage, "流式帧里的 usage 也要解析").toMatchObject({ input: 12, output: 3, reasoning: 1, tokens: 16 })
+      expect(p.usage.calls).toBe(2)
+      expect(p.usage.unknown, "主脑路由那次没带 usage → 另计未统计").toBe(1)
+      expect(s.capturedPrompt()).toContain("专家意见:neko-tdd")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("非流式与流式都挂住:总截止到点取消在途调用,总耗时受上界约束(远小于单次 20s 超时)", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "900" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "streamHang" })
+      const t0 = Date.now()
+      const r = await task(s, "帮我补测试用例")
+      const elapsed = Date.now() - t0
+      expect(r.j.ok, "主任务不受会诊影响:" + String(r.j.error)).toBe(true)
+      expect(elapsed, "应被总截止 0.9s 取消,而不是等 20s 单次超时").toBeLessThan(4000)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("deadline")
+      expect(p.reason).toBe("已到总时限")
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "skipped", err: "已到总时限,已跳过" })
+      expect(up.requests.filter((x) => x.kind === "panel" && x.stream).length, "总截止已到不再发起流式兜底").toBe(0)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("流式兜底过程中用户停止:立即返回 stopped,成员写「用户已停止」而不是总时限", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "30000" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ panels: { "neko-tdd": "emptyStreamHang" } })
+      const taskP = post(s, "/api/task", { text: "帮我补测试用例", mode: "build" }).then(async (r) => await r.json() as Record<string, any>)
+      const t0 = Date.now()
+      for (;;) {
+        if (up.requests.some((x) => x.kind === "panel" && x.stream)) break
+        if (Date.now() - t0 > 8000) throw new Error("8 秒内没等到流式兜底请求发出:" + JSON.stringify(up.requests))
+        await sleep(20)
+      }
+      const tStop = Date.now()
+      await post(s, "/api/stop", {})
+      const j = await Promise.race([taskP, sleep(8000).then(() => null)])
+      expect(j, "停止后 /api/task 应答应在 8s 内回来").not.toBeNull()
+      expect(Date.now() - tStop, "流式请求应被立刻取消").toBeLessThan(3000)
+      expect(j!.ok).toBe(false)
+      expect(j!.stopped).toBe(true)
+      const p = j!.expertPanel
+      expect(p).toBeTruthy()
+      expect(p.status).toBe("stopped")
+      expect(p.reason).toBe("用户已停止")
+      const sel = p.members.filter((m: any) => m.status !== "unselected")
+      expect(sel.length).toBe(1)
+      expect(sel[0]).toMatchObject({ status: "skipped", err: "用户已停止" })
+      expect(sel.some((m: any) => String(m.err || "").includes("总时限") || String(m.err || "").includes("时间预算用尽"))).toBe(false)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 40000)
 })

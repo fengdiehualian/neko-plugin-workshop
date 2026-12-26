@@ -673,9 +673,12 @@ function readLeadConstitution(pack) {
     return ""
   }
 }
-/** 专家团提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明 */
-async function expertPrompt(panel) {
+/** 专家团提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
+ *  首轮之后的轮次默认不注入 formatExpertBlock;只有本轮真的做了会诊、拿到意见(summary 非空)才注入。 */
+async function expertPrompt(panel, firstRound = false) {
   if (!config.expertMode) return ""
+  const gotOpinions = !!(panel && panel.summary)
+  if (!firstRound && !gotOpinions) return ""
   const pack = pickExpertPack(await getExperts())
   if (!pack) return ""
   let block = formatExpertBlock(pack, readLeadConstitution(pack), 2200, config.expertDisabled || [])
@@ -683,8 +686,10 @@ async function expertPrompt(panel) {
   const st = panel.status || ""
   const why = panel.reason ? "(" + panel.reason + ")" : ""
   if (panel.summary) {
-    if (st === "partial") {
-      block += "\n\n【专家团会诊结果(部分完成:已收到 " + (panel.done || 0) + " 位专家意见," + (panel.failed || 0) + " 位未完成" + (panel.reason ? ":" + panel.reason : "") + ")】\n" + panel.summary +
+    if (st === "partial" || st === "deadline") {
+      const tag = st === "deadline" ? "已到总时限" : "部分完成"
+      const whyShort = st === "deadline" ? (panel.reason || "已到总时限") : (panel.reason || "部分未完成")
+      block += "\n\n【专家团会诊结果(" + tag + ":已收到 " + (panel.done || 0) + " 位专家意见," + (panel.failed || 0) + " 位未完成:" + whyShort + ")】\n" + panel.summary +
         "\n\n(以上是已收到的专家意见。你是主理人:请把它们汇总成给用户的一条清晰答复,该采纳的采纳、有冲突的说明取舍,不要原文罗列;对未完成的专家领域不要假装有他们的意见。)"
     } else if (st === "stopped") {
       block += "\n\n【专家团会诊结果(会诊中途被用户停止,仅收到 " + (panel.done || 0) + " 位专家意见)】\n" + panel.summary +
@@ -697,7 +702,7 @@ async function expertPrompt(panel) {
     // 只有确实没选到专家(主脑选了空 / 没有可用成员)才说无需会诊
     block += "\n\n(" + (panel.reason && panel.reason.indexOf("没有可用") === 0 ? "本轮没有可用的专家成员" : "主脑判断本轮无需召集专家会诊") + ",请直接给出高质量回答,不要假装引用专家意见。)"
   } else if (st === "no_api") {
-    block += "\n\n(注意:本轮专家会诊未进行——未配置可用的模型服务,请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+    block += "\n\n(注意:本轮专家会诊未进行——" + (panel.reason || "未配置可用的模型服务") + ",请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
   } else if (st === "rate_limited") {
     block += "\n\n(注意:本轮专家会诊因上游限流未能完成" + why + ",请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
   } else if (st === "deadline") {
@@ -755,15 +760,53 @@ async function expertsSnapshot() {
 // 任务开始时先由「主脑路由」判断本轮需要哪几位专家(最多 5 位,不相关就不召集),
 // 被召集的专家作为独立子 Agent 并行出意见(2 路并发、单人 120s、失败短重试一次),
 // 主理人汇总后交付;前端轮询 /api/expert-progress 实时展示「谁在干活 / 谁没被召集」。
-const expertProgress = { phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [] }
-// 时间参数可用环境变量覆盖(仅测试用来缩短错峰/重试/超时/总预算,默认值不变)
+const expertProgress = { taskId: "", phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [] }
+// expertProgress 当前归属的任务令牌(与 taskId 双重校验:旧任务结果绝不能写进新任务)
+let expertProgressOwner = 0
+/** 任务开始(任何 await 前)重置会诊进度,并记住归属任务(taskId + 令牌) */
+function resetExpertProgress(taskId, owner) {
+  expertProgressOwner = owner || 0
+  expertProgress.taskId = String(taskId || "")
+  expertProgress.phase = "idle"
+  expertProgress.status = "idle"
+  expertProgress.reason = ""
+  expertProgress.startedAt = 0
+  expertProgress.finishedAt = 0
+  expertProgress.selected = 0
+  expertProgress.done = 0
+  expertProgress.failed = 0
+  expertProgress.members = []
+}
+/** 读到请求体里的前端 taskId 后,把本次任务的进度改挂到这个 id 下(仍只允许当前持有者改) */
+function adoptExpertProgressTaskId(taskId, owner) {
+  if (!taskId || expertProgressOwner !== owner) return false
+  expertProgress.taskId = String(taskId)
+  return true
+}
+/** 把局部 state 发布到全局进度;校验 taskId + 归属令牌,旧任务永远写不进来 */
+function publishExpertProgress(state) {
+  if (!state || expertProgressOwner !== state.owner || expertProgress.taskId !== state.taskId) return false
+  expertProgress.phase = state.phase
+  expertProgress.status = state.status
+  expertProgress.reason = state.reason
+  expertProgress.startedAt = state.startedAt
+  expertProgress.finishedAt = state.finishedAt
+  expertProgress.selected = state.selected
+  expertProgress.done = state.done
+  expertProgress.failed = state.failed
+  expertProgress.members = state.members
+  return true
+}
+// 时间参数可用环境变量覆盖(仅测试用来缩短错峰/重试/超时/总截止,默认值不变)
 const panelMsEnv = (key, def) => {
   const n = Number(process.env[key])
   return Number.isFinite(n) && n > 0 ? n : def
 }
 const EXPERT_PANEL_CONCURRENCY = 2
 const EXPERT_PANEL_STAGGER_MS = panelMsEnv("WB_EXPERT_PANEL_STAGGER_MS", 2000)
-const EXPERT_PANEL_BUDGET_MS = panelMsEnv("WB_EXPERT_PANEL_BUDGET_MS", 240000)
+const EXPERT_PANEL_DEADLINE_MS = 90000 // 会诊总截止:到点取消在途调用,用已有意见继续主任务
+const EXPERT_PANEL_MIN_LEFT_MS = 500 // 剩余预算不足:不再派发新调用/不重试/不做流式兜底
+const panelDeadlineMs = () => panelMsEnv("WB_EXPERT_PANEL_DEADLINE_MS", panelMsEnv("WB_EXPERT_PANEL_BUDGET_MS", EXPERT_PANEL_DEADLINE_MS))
 const EXPERT_PANEL_TIMEOUT_SEC = panelMsEnv("WB_EXPERT_PANEL_TIMEOUT_SEC", 120)
 const EXPERT_PANEL_RETRY_MS = panelMsEnv("WB_EXPERT_PANEL_RETRY_MS", 8000) // 成员失败后的短重试(上游限流不重试,交给熔断)
 const EXPERT_ROUTER_TIMEOUT_SEC = 45
@@ -812,7 +855,24 @@ function panelErrText(r) {
   if (!s.trim()) return "没有输出"
   return s.slice(0, 60)
 }
-/** 取某位专家绑定的调用来源(直接复用 API 设置里的数据);没绑定或 API 已删则返回 null=跟随默认 */
+/** 直连 API 路由(会诊只走直连 API):校验 baseURL/apiKey/modelID/protocol,缺一项就不可用 */
+function directApiRoute(api, modelOverride) {
+  if (!api || typeof api !== "object") return null
+  const baseURL = String(api.baseURL || "").trim()
+  const apiKey = String(api.apiKey || "").trim()
+  const modelID = String(modelOverride || api.modelID || "").trim()
+  const protocol = String(api.protocol || "openai").trim()
+  if (!/^https?:\/\//i.test(baseURL)) return null
+  if (!apiKey || PLACEHOLDER.test(apiKey)) return null
+  if (!modelID) return null
+  if (!Object.prototype.hasOwnProperty.call(PROTOCOLS, protocol)) return null
+  return { baseURL, apiKey, modelID, protocol, apiId: String(api.id || ""), apiName: String(api.name || modelID) }
+}
+/** 默认会诊路由 = 当前启用的那套 API(校验通过才算可用) */
+function defaultExpertRoute() {
+  return directApiRoute(enabledApi())
+}
+/** 取某位专家绑定的调用来源(用户绑定优先);没绑定、API 已删/模型已移除/字段不完整则返回 null */
 function resolveExpertRoute(memberId) {
   const bind = config.expertModelMap && config.expertModelMap[memberId]
   if (!bind || !bind.apiId || !bind.model) return null
@@ -820,54 +880,147 @@ function resolveExpertRoute(memberId) {
   if (!api) return null
   const known = Array.isArray(api.models) && api.models.length ? api.models : [api.modelID]
   if (!known.includes(bind.model)) return null // 模型已从该 API 移除,退回默认而不是报错
-  return { baseURL: api.baseURL, apiKey: api.apiKey, modelID: bind.model, protocol: api.protocol || "openai", apiName: api.name || bind.model }
+  return directApiRoute(api, bind.model)
 }
-/** 跑一位专家子 Agent:按当前底座同样的三条路走;失败短重试一次(限流/已停止不重试) */
-async function runPanelAgent(prompt, signal, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null) {
-  const attempt = async () => {
-    try {
-      // 绑定了指定 API/模型:直连该网关取文本(不再绕底座),失败给人话原因
-      if (route) {
-        const c = await providerChat(route, prompt, timeoutSec * 1000, 700, signal)
-        if (c.ok && c.text) return { out: c.text, err: "", via: "api" }
-        return { out: "", err: panelErrText({ error: c.error }), via: "api" }
-      }
-      let r
-      if (backendCfg.mode === "zcode") {
-        r = await driveZcode({
-          text: prompt, dir: config.workspace, cmd: zcodeLaunch().cmd,
-          zcodeMode: "plan", env: zcodeRuntimeEnv(), noRetry: true,
-          timeoutSec, stallTimeoutSec: Math.min(60, Math.round(timeoutSec / 2)), signal,
-        })
-      } else if (cliEngineReady()) {
-        r = await driveAgentCli({
-          text: prompt, dir: config.workspace, cmd: cliEngineCmd(), nekoRepo: config.nekoRepo || undefined,
-          timeoutSec, signal,
-        })
-      } else {
-        r = await driveAgent({
-          text: prompt, dir: config.workspace, model: config.model,
-          server: config.server, timeout: timeoutSec, noProgressSec: Math.min(60, Math.round(timeoutSec / 2)),
-          auth: engineAuth || undefined, mode: "plan", signal,
-          confirmPermission: askApproval, confirmQuestion: askApproval,
-        })
-      }
-      if (r && r.ok && String(r.reply || "").trim()) return { out: String(r.reply), err: "" }
-      return { out: "", err: panelErrText(r) }
-    } catch (e) {
-      return { out: "", err: panelErrText({ error: String((e && e.message) || e) }) }
+/** 会诊用量累计桶:calls=实际调用次数,unknown=拿不到用量的次数,byModel=按专家实际模型拆分 */
+function makeUsageBucket() {
+  return { calls: 0, unknown: 0, known: 0, input: 0, output: 0, reasoning: 0, byModel: {} }
+}
+function recordCallUsage(bucket, usage, model) {
+  if (!bucket) return
+  bucket.calls += 1
+  if (!usage || typeof usage !== "object") { bucket.unknown += 1; return }
+  bucket.known += 1
+  const input = Number(usage.input) || 0
+  const output = Number(usage.output) || 0
+  const reasoning = Number(usage.reasoning) || 0
+  bucket.input += input
+  bucket.output += output
+  bucket.reasoning += reasoning
+  const mk = String(model || "").trim() || "未记录"
+  const m = bucket.byModel[mk] || (bucket.byModel[mk] = { calls: 0, input: 0, output: 0, reasoning: 0, tokens: 0 })
+  m.calls += 1
+  m.input += input
+  m.output += output
+  m.reasoning += reasoning
+  m.tokens += input + output + reasoning
+}
+function mergeUsageBucket(dst, src) {
+  if (!dst || !src) return
+  dst.calls += src.calls || 0
+  dst.unknown += src.unknown || 0
+  dst.known += src.known || 0
+  dst.input += src.input || 0
+  dst.output += src.output || 0
+  dst.reasoning += src.reasoning || 0
+  for (const [k, v] of Object.entries(src.byModel || {})) {
+    if (!v) continue
+    const m = dst.byModel[k] || (dst.byModel[k] = { calls: 0, input: 0, output: 0, reasoning: 0, tokens: 0 })
+    m.calls += v.calls || 0
+    m.input += v.input || 0
+    m.output += v.output || 0
+    m.reasoning += v.reasoning || 0
+    m.tokens += v.tokens || 0
+  }
+}
+/** 汇总成对外存的 usage;没有一次拿到用量 → null(界面写「未统计」,合计按 0 加) */
+function snapshotUsage(bucket) {
+  if (!bucket || !bucket.known) return null
+  const byModel = {}
+  for (const [k, v] of Object.entries(bucket.byModel || {})) {
+    if (!v || !v.calls) continue
+    byModel[k] = { input: v.input || 0, output: v.output || 0, reasoning: v.reasoning || 0, tokens: v.tokens || 0, calls: v.calls }
+  }
+  return {
+    input: bucket.input || 0, output: bucket.output || 0, reasoning: bucket.reasoning || 0,
+    tokens: (bucket.input || 0) + (bucket.output || 0) + (bucket.reasoning || 0),
+    calls: bucket.calls || 0, unknown: bucket.unknown || 0, byModel,
+  }
+}
+/** 可被 signal(用户停止或会诊总截止)打断的等待;结束后摘掉监听,不泄漏 */
+function panelSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) return resolve()
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (signal) { try { signal.removeEventListener("abort", onAbort) } catch {} }
+      resolve()
     }
+    const onAbort = () => finish()
+    const timer = setTimeout(finish, Math.max(0, ms))
+    if (signal) { try { signal.addEventListener("abort", onAbort, { once: true }) } catch {} }
+  })
+}
+/** 会诊总截止:到点 abort 在途调用;与用户停止信号手动桥接;dispose 清定时器与监听 */
+function createPanelBudget(userSignal, deadlineMs) {
+  const deadlineCtrl = new AbortController()
+  const combined = new AbortController()
+  let deadlineHit = false
+  const onUser = () => { try { combined.abort() } catch {} }
+  const onDeadline = () => { try { combined.abort() } catch {} }
+  if (userSignal) {
+    if (userSignal.aborted) combined.abort()
+    else userSignal.addEventListener("abort", onUser, { once: true })
+  }
+  deadlineCtrl.signal.addEventListener("abort", onDeadline, { once: true })
+  const deadlineAt = Date.now() + deadlineMs
+  const timer = setTimeout(() => { deadlineHit = true; try { deadlineCtrl.abort() } catch {} }, Math.max(0, deadlineMs))
+  return {
+    signal: combined.signal,
+    userSignal: userSignal || null,
+    deadlineAt,
+    deadlineMs,
+    isUserStopped: () => !!(userSignal && userSignal.aborted),
+    isDeadline: () => !(userSignal && userSignal.aborted) && (deadlineHit || Date.now() >= deadlineAt),
+    remainingMs: () => Math.max(0, deadlineAt - Date.now()),
+    dispose: () => {
+      clearTimeout(timer)
+      if (userSignal) { try { userSignal.removeEventListener("abort", onUser) } catch {} }
+      try { deadlineCtrl.signal.removeEventListener("abort", onDeadline) } catch {}
+    },
+  }
+}
+/** 跑一位专家子 Agent:只走直连 API(不再走 ZCode/CLI/本地引擎底座);失败短重试一次(限流/已停止/已到总时限不重试) */
+async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null, parentBucket = null) {
+  const own = makeUsageBucket()
+  const finish = (out, err) => {
+    if (parentBucket) mergeUsageBucket(parentBucket, own)
+    return { out, err, usage: snapshotUsage(own), model: route ? route.modelID : "", apiName: route ? route.apiName : "" }
+  }
+  if (!route) return finish("", "没有可用的直连 API")
+  const errText = () => {
+    if (budget.isUserStopped()) return "用户已停止"
+    if (budget.isDeadline()) return "会诊总时限已到"
+    return "响应超时"
+  }
+  const attempt = async () => {
+    if (budget.signal.aborted || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) return { out: "", err: errText() }
+    let c
+    try {
+      c = await providerChat(route, prompt, timeoutSec * 1000, 700, budget.signal, budget)
+    } catch (e) {
+      c = { ok: false, text: "", error: String((e && e.message) || e), usage: null }
+    }
+    recordCallUsage(own, c.usage, route.modelID)
+    if (c.ok && String(c.text || "").trim()) return { out: String(c.text).trim(), err: "" }
+    let err = panelErrText({ error: c.error })
+    if (budget.isUserStopped()) err = "用户已停止"
+    else if (budget.isDeadline() || c.error === "会诊总时限已到") err = "会诊总时限已到"
+    else if (c.error === "任务已停止") err = "任务已停止"
+    return { out: "", err }
   }
   let r = await attempt()
-  // 短重试一次:限流交给熔断、已停止不再敲;等待可被停止中断
-  if (!r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && !(signal && signal.aborted)) {
-    await new Promise((res) => {
-      const t = setTimeout(res, EXPERT_PANEL_RETRY_MS)
-      if (signal) signal.addEventListener("abort", () => { clearTimeout(t); res() }, { once: true })
-    })
-    if (!(signal && signal.aborted)) r = await attempt()
+  // 短重试一次:限流交给熔断、已停止/已到总时限不再敲;等待可被停止/总截止中断,且受剩余预算约束
+  const waitLeft = budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS
+  if (!r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && r.err !== "会诊总时限已到" && !budget.signal.aborted && waitLeft > 0) {
+    const waitMs = Math.min(EXPERT_PANEL_RETRY_MS, waitLeft)
+    if (waitMs > 0) await panelSleep(waitMs, budget.signal)
+    if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) r = await attempt()
   }
-  return r
+  return finish(r.out, r.err)
 }
 /** 主脑路由:一次轻量判断,决定本轮召集哪几位专家(最多 5 位;谁都不需要就空数组) */
 function routerPrompt(text, members) {
@@ -911,151 +1064,200 @@ function heuristicPick(text, members) {
   if (hits.length) return hits.map((m) => m.id)
   return members.some((m) => m.id === "neko-plugin-dev") ? ["neko-plugin-dev"] : []
 }
-async function runExpertPanel(text, signal) {
+const EXPERT_NO_DIRECT_API = "没有可用的直连 API,已跳过会诊"
+async function runExpertPanel(text, signal, taskId, ownerToken) {
   const startedAll = Date.now()
-  const pack = pickExpertPack(await getExperts())
-  const members = pack ? activeExpertMembers(pack) : []
-  if (!pack || !members.length) {
-    // 没有可用专家包/成员:明确记为"没选专家",并清掉上一次的进度,避免前端看到残留
-    expertProgress.phase = "done"
-    expertProgress.status = "no_experts"
-    expertProgress.reason = "没有可用的专家成员"
-    expertProgress.startedAt = startedAll
-    expertProgress.finishedAt = Date.now()
-    expertProgress.selected = 0
-    expertProgress.done = 0
-    expertProgress.failed = 0
-    expertProgress.members = []
-    return { status: "no_experts", reason: "没有可用的专家成员", members: [], summary: "", ms: expertProgress.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
+  const budget = createPanelBudget(signal, panelDeadlineMs())
+  // 局部 state:runOne 只写这里;发布到全局前校验 taskId + 归属令牌,旧任务结果绝不会写进新任务
+  const state = {
+    taskId: String(taskId === undefined ? expertProgress.taskId : taskId),
+    owner: ownerToken !== undefined ? ownerToken : expertProgressOwner,
+    phase: "running", status: "running", reason: "", startedAt: startedAll, finishedAt: 0,
+    selected: 0, done: 0, failed: 0, members: [],
   }
-  expertProgress.phase = "running"
-  expertProgress.status = "running"
-  expertProgress.reason = ""
-  expertProgress.startedAt = startedAll
-  expertProgress.finishedAt = 0
-  expertProgress.selected = 0
-  expertProgress.done = 0
-  expertProgress.failed = 0
-  expertProgress.members = members.map((m) => ({ ...m, status: "queued", ms: 0, err: "", via: "" }))
-  // 没有任何可用的模型服务(无 API 密钥/无 CLI/未用 ZCode/没绑定可用 API):明确说未配置,不能当成"无需会诊"
-  if (!hasValidKey() && !cliEngineReady() && backendCfg.mode !== "zcode" && !members.some((m) => resolveExpertRoute(m.id))) {
-    for (const m of expertProgress.members) { m.status = "skipped"; m.err = "未配置可用的模型服务" }
-    expertProgress.phase = "done"
-    expertProgress.status = "no_api"
-    expertProgress.reason = "未配置可用的模型服务"
-    expertProgress.finishedAt = Date.now()
-    const briefNoApi = expertProgress.members.map(({ id, name, role, status, ms, err, via }) => ({ id, name, role, status, ms, err, via }))
-    return { status: "no_api", reason: "未配置可用的模型服务", members: briefNoApi, summary: "", ms: expertProgress.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
-  }
-  const outputs = new Map()
-  // 主脑路由:先判断本轮召集哪几位(45s 超时;路由失败退关键词兜底)
-  const rr = await runPanelAgent(routerPrompt(text, members), signal, EXPERT_ROUTER_TIMEOUT_SEC)
-  let pickedIds = parseRouterIds(rr.out, members)
-  const routedOk = pickedIds !== null
-  const abortedEarly = !!(signal && signal.aborted)
-  if (!pickedIds) pickedIds = abortedEarly ? [] : heuristicPick(text, members)
-  const selected = members.filter((m) => pickedIds.includes(m.id))
-  for (const m of expertProgress.members) {
-    if (!pickedIds.includes(m.id)) { m.status = "unselected"; m.err = routedOk || abortedEarly ? "本次未召集" : "本次未召集(关键词兜底)" }
-  }
-  let cursor = 0
-  let consecutiveRate = 0
-  const breaker = { tripped: false }
-  const runOne = async (m) => {
-    const slot = expertProgress.members.find((x) => x.id === m.id)
-    const t0 = Date.now()
-    slot.status = "running"
-    const route = resolveExpertRoute(m.id)
-    slot.via = route ? route.apiName + " · " + route.modelID : "跟随默认"
-    const { out, err } = await runPanelAgent(panelPrompt(text, m, memberBrief(pack, m.id)), signal, EXPERT_PANEL_TIMEOUT_SEC, route)
-    slot.ms = Date.now() - t0
-    if (out) {
-      slot.status = "done"
-      outputs.set(m.id, out)
-      consecutiveRate = 0
-    } else if (signal && signal.aborted) {
-      slot.status = "skipped"
-      slot.err = "用户已停止"
-    } else {
-      slot.status = "error"
-      slot.err = err
-      if (err === "上游限流" && ++consecutiveRate >= EXPERT_RATE_BREAKER) {
-        breaker.tripped = true
-        console.warn("[wb-studio] 专家会诊:连续 " + EXPERT_RATE_BREAKER + " 位被上游限流,跳过剩余会诊(主理人直接回答)")
+  const briefOf = (ms) => ms.map(({ id, name, role, status, ms: cost, err, via }) => ({ id, name, role, status, ms: cost, err, via }))
+  try {
+    const pack = pickExpertPack(await getExperts())
+    const members = pack ? activeExpertMembers(pack) : []
+    if (!pack || !members.length) {
+      // 没有可用专家包/成员:明确记为"没选专家"
+      state.phase = "done"
+      state.status = "no_experts"
+      state.reason = "没有可用的专家成员"
+      state.finishedAt = Date.now()
+      state.members = []
+      publishExpertProgress(state)
+      return { status: "no_experts", reason: "没有可用的专家成员", members: [], summary: "", ms: state.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
+    }
+    state.members = members.map((m) => ({ ...m, status: "queued", ms: 0, err: "", via: "" }))
+    const defaultRoute = defaultExpertRoute()
+    const boundRoutes = new Map(members.map((m) => [m.id, resolveExpertRoute(m.id)]))
+    // 主脑路由也要直连 API:默认路由优先,没有默认就用第一位绑定了可用 API 的成员路由
+    let routerRoute = defaultRoute
+    if (!routerRoute) {
+      for (const m of members) {
+        const r = boundRoutes.get(m.id)
+        if (r) { routerRoute = r; break }
       }
     }
-  }
-  const worker = async () => {
-    while (cursor < selected.length) {
-      if (Date.now() - startedAll > EXPERT_PANEL_BUDGET_MS || (signal && signal.aborted) || breaker.tripped) break
-      // 错峰,别同一秒齐敲;可被停止中断
-      await new Promise((r) => {
-        const t = setTimeout(r, EXPERT_PANEL_STAGGER_MS)
-        if (signal) signal.addEventListener("abort", () => { clearTimeout(t); r() }, { once: true })
-      })
-      if (cursor >= selected.length || breaker.tripped || (signal && signal.aborted)) break
-      await runOne(selected[cursor++])
+    // 没有任何可用直连 API(不走 CLI 底座):跳过并说明原因,主任务照常继续
+    if (!routerRoute) {
+      for (const m of state.members) { m.status = "skipped"; m.err = EXPERT_NO_DIRECT_API }
+      state.phase = "done"
+      state.status = "no_api"
+      state.reason = EXPERT_NO_DIRECT_API
+      state.finishedAt = Date.now()
+      publishExpertProgress(state)
+      return { status: "no_api", reason: EXPERT_NO_DIRECT_API, members: briefOf(state.members), summary: "", ms: state.finishedAt - startedAll, skipped: false, routed: false, selected: 0, done: 0, failed: 0 }
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(EXPERT_PANEL_CONCURRENCY, selected.length) }, () => worker()))
-  // 收尾:没跑完的成员按原因分别标记(用户停止 / 上游限流熔断 / 已到总时限),不能一律写成时间预算用尽
-  const aborted = !!(signal && signal.aborted)
-  let deadlineHit = false
-  for (const x of expertProgress.members) {
-    if (x.status === "queued" || x.status === "running") {
-      x.status = "skipped"
-      if (aborted) x.err = "用户已停止"
-      else if (breaker.tripped) x.err = "上游限流,已跳过"
-      else { x.err = "已到总时限,已跳过"; deadlineHit = true }
+    publishExpertProgress(state)
+    const outputs = new Map()
+    const panelBucket = makeUsageBucket()
+    const errText = () => {
+      if (budget.isUserStopped()) return "用户已停止"
+      if (budget.isDeadline()) return "会诊总时限已到"
+      return "响应超时"
     }
-  }
-  const selSlots = expertProgress.members.filter((x) => pickedIds.includes(x.id))
-  const doneSlots = selSlots.filter((x) => x.status === "done")
-  const failedSlots = selSlots.filter((x) => x.status === "error" || x.status === "skipped")
-  const failErrs = []
-  for (const x of failedSlots) {
-    const e = String(x.err || "").replace(/,已跳过$/, "")
-    if (e && failErrs.indexOf(e) < 0) failErrs.push(e)
-  }
-  const failReason = failErrs.slice(0, 2).join("、")
-  let status, reason
-  if (aborted) { status = "stopped"; reason = "用户已停止" }
-  else if (!selSlots.length) { status = "no_experts"; reason = "主脑判断本轮无需会诊" }
-  else if (!doneSlots.length) {
-    if (breaker.tripped || (failedSlots.length && failedSlots.every((x) => x.err === "上游限流"))) { status = "rate_limited"; reason = "上游限流" }
-    else if (deadlineHit) { status = "deadline"; reason = "已到总时限" }
-    else { status = "all_failed"; reason = failReason || "未知原因" }
-  } else if (failedSlots.length) { status = "partial"; reason = failReason }
-  else { status = "ok"; reason = "" }
-  let summary = ""
-  if (doneSlots.length) {
-    summary = expertProgress.members
-      .filter((x) => x.status === "done")
-      .map((x) => `【${x.name}${x.role ? " · " + x.role : ""}】\n${String(outputs.get(x.id)).slice(0, 600)}`)
-      .join("\n\n")
-    if (summary.length > EXPERT_PANEL_SUMMARY_MAX) summary = summary.slice(0, EXPERT_PANEL_SUMMARY_MAX) + "\n…(会诊意见过长已截断)"
-  }
-  expertProgress.phase = "done"
-  expertProgress.status = status
-  expertProgress.reason = reason
-  expertProgress.finishedAt = Date.now()
-  expertProgress.selected = selSlots.length
-  expertProgress.done = doneSlots.length
-  expertProgress.failed = failedSlots.length
-  const brief = expertProgress.members.map(({ id, name, role, status, ms, err, via }) => ({ id, name, role, status, ms, err, via }))
-  return {
-    status, reason, members: brief, summary, ms: expertProgress.finishedAt - startedAll,
-    skipped: breaker.tripped, routed: routedOk && selSlots.length > 0,
-    selected: selSlots.length, done: doneSlots.length, failed: failedSlots.length,
+    // 主脑路由:先判断本轮召集哪几位(45s 单次超时,但不超过总截止剩余时间;路由失败退关键词兜底)
+    let rr = null
+    if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) {
+      rr = await runPanelAgent(routerPrompt(text, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket)
+    }
+    let pickedIds = parseRouterIds(rr && rr.out, members)
+    const routedOk = pickedIds !== null
+    const userAbortedEarly = budget.isUserStopped()
+    if (!pickedIds) pickedIds = userAbortedEarly ? [] : heuristicPick(text, members)
+    const selected = members.filter((m) => pickedIds.includes(m.id))
+    for (const m of state.members) {
+      if (!pickedIds.includes(m.id)) { m.status = "unselected"; m.err = routedOk || userAbortedEarly ? "本次未召集" : "本次未召集(关键词兜底)" }
+    }
+    let cursor = 0
+    let consecutiveRate = 0
+    let deadlineHit = false
+    const breaker = { tripped: false }
+    const runOne = async (m) => {
+      const slot = state.members.find((x) => x.id === m.id)
+      if (!slot) return
+      const bound = boundRoutes.get(m.id) || null
+      const route = bound || defaultRoute
+      slot.via = route ? (bound ? route.apiName + " · " + route.modelID : "默认 · " + route.apiName + " · " + route.modelID) : "无可用直连 API"
+      if (!route) { slot.status = "skipped"; slot.err = EXPERT_NO_DIRECT_API; return }
+      if (budget.isUserStopped()) { slot.status = "skipped"; slot.err = "用户已停止"; return }
+      if (budget.isDeadline() || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) { slot.status = "skipped"; slot.err = "已到总时限,已跳过"; deadlineHit = true; return }
+      slot.status = "running"
+      const t0 = Date.now()
+      const { out, err } = await runPanelAgent(panelPrompt(text, m, memberBrief(pack, m.id)), budget, EXPERT_PANEL_TIMEOUT_SEC, route, panelBucket)
+      slot.ms = Date.now() - t0
+      if (out) {
+        slot.status = "done"
+        outputs.set(m.id, out)
+        consecutiveRate = 0
+      } else if (budget.isUserStopped() || err === "用户已停止" || err === "任务已停止") {
+        slot.status = "skipped"
+        slot.err = "用户已停止"
+      } else if (budget.isDeadline() || err === "会诊总时限已到") {
+        slot.status = "skipped"
+        slot.err = "已到总时限,已跳过"
+        deadlineHit = true
+      } else {
+        slot.status = "error"
+        slot.err = err
+        if (err === "上游限流" && ++consecutiveRate >= EXPERT_RATE_BREAKER) {
+          breaker.tripped = true
+          console.warn("[wb-studio] 专家会诊:连续 " + EXPERT_RATE_BREAKER + " 位被上游限流,跳过剩余会诊(主理人直接回答)")
+        }
+      }
+    }
+    const worker = async () => {
+      while (cursor < selected.length) {
+        if (budget.signal.aborted || budget.isUserStopped() || budget.isDeadline() || breaker.tripped || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) break
+        // 错峰,别同一秒齐敲;可被停止/总截止中断,且不超过剩余预算
+        const waitMs = Math.min(EXPERT_PANEL_STAGGER_MS, Math.max(0, budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS))
+        await panelSleep(waitMs, budget.signal)
+        if (cursor >= selected.length || breaker.tripped || budget.signal.aborted || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) break
+        await runOne(selected[cursor++])
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(EXPERT_PANEL_CONCURRENCY, selected.length) }, () => worker()))
+    // 收尾:没跑完的成员按原因分别标记(用户停止 / 上游限流熔断 / 已到总时限),不能一律写成时间预算用尽
+    const aborted = budget.isUserStopped()
+    for (const x of state.members) {
+      if (x.status === "queued" || x.status === "running") {
+        x.status = "skipped"
+        if (aborted) x.err = "用户已停止"
+        else if (breaker.tripped) x.err = "上游限流,已跳过"
+        else { x.err = "已到总时限,已跳过"; deadlineHit = true }
+      }
+    }
+    const selSlots = state.members.filter((x) => pickedIds.includes(x.id))
+    const doneSlots = selSlots.filter((x) => x.status === "done")
+    const failedSlots = selSlots.filter((x) => x.status === "error" || x.status === "skipped")
+    const failErrs = []
+    for (const x of failedSlots) {
+      const e = String(x.err || "").replace(/,已跳过$/, "")
+      if (e && failErrs.indexOf(e) < 0) failErrs.push(e)
+    }
+    const failReason = failErrs.slice(0, 2).join("、")
+    const deadlineNow = budget.isDeadline()
+    let status, reason
+    if (aborted) { status = "stopped"; reason = "用户已停止" }
+    else if (!selSlots.length) {
+      if (deadlineHit || deadlineNow) { status = "deadline"; reason = "已到总时限" }
+      else { status = "no_experts"; reason = "主脑判断本轮无需会诊" }
+    } else if (!doneSlots.length) {
+      if (breaker.tripped || (failedSlots.length && failedSlots.every((x) => x.err === "上游限流"))) { status = "rate_limited"; reason = "上游限流" }
+      else if (deadlineHit || deadlineNow) { status = "deadline"; reason = "已到总时限" }
+      else { status = "all_failed"; reason = failReason || "未知原因" }
+    } else if (failedSlots.length) { status = "partial"; reason = failReason }
+    else { status = "ok"; reason = "" }
+    let summary = ""
+    if (doneSlots.length) {
+      summary = state.members
+        .filter((x) => x.status === "done")
+        .map((x) => `【${x.name}${x.role ? " · " + x.role : ""}】\n${String(outputs.get(x.id)).slice(0, 600)}`)
+        .join("\n\n")
+      if (summary.length > EXPERT_PANEL_SUMMARY_MAX) summary = summary.slice(0, EXPERT_PANEL_SUMMARY_MAX) + "\n…(会诊意见过长已截断)"
+    }
+    state.phase = "done"
+    state.status = status
+    state.reason = reason
+    state.finishedAt = Date.now()
+    state.selected = selSlots.length
+    state.done = doneSlots.length
+    state.failed = failedSlots.length
+    publishExpertProgress(state)
+    return {
+      status, reason, members: briefOf(state.members), summary, ms: state.finishedAt - startedAll,
+      skipped: breaker.tripped, routed: routedOk && selSlots.length > 0,
+      selected: selSlots.length, done: doneSlots.length, failed: failedSlots.length,
+      usage: snapshotUsage(panelBucket),
+    }
+  } finally {
+    budget.dispose()
   }
 }
-/** /api/task 响应与会话消息里存的会诊摘要(带明确 status/reason/参与与失败人数) */
+/** /api/task 响应与会话消息里存的会诊摘要(带明确 status/reason/参与与失败人数,用量明细只存这里) */
 function panelBriefOf(p) {
   if (!p) return undefined
-  return {
+  const brief = {
     status: p.status, reason: p.reason || "", selected: p.selected || 0, done: p.done || 0, failed: p.failed || 0,
     members: p.members, ms: p.ms, skipped: p.skipped, routed: p.routed,
   }
+  if (Object.prototype.hasOwnProperty.call(p, "usage")) brief.usage = p.usage === undefined ? null : p.usage
+  return brief
+}
+/** 把本轮会诊用量并入会话累计(总 Token 与会诊 Token 各记一次)。
+ *  上下文压缩判断走 sessionTokens(s):它只读 messages[].usage 与 summary,不读 s.totalTokens/s.expertTokens,
+ *  而会诊明细存在消息的 expertPanel.usage 里(不是 m.usage),所以并入 s.totalTokens 不会影响压缩判断。 */
+function recordExpertSessionUsage(s, panel) {
+  const u = panel && panel.usage
+  if (!u) return 0
+  const t = (u.input || 0) + (u.output || 0) + (u.reasoning || 0)
+  if (t > 0) {
+    s.expertTokens = (s.expertTokens || 0) + t
+    s.totalTokens = (s.totalTokens || 0) + t
+  }
+  return t
 }
 
 // ---------- 用户长期记忆(runtime\user-memory.json) ----------
@@ -1340,9 +1542,35 @@ function buildChatRequest({ baseURL, apiKey, modelID, protocol }, promptText, ma
   }
 }
 
-/** SSE 文本聚合:openai 兼容流式帧里取正文(含推理模型的 reasoning_content 兜底) */
-function sseTextOf(raw) {
+/** 解析各协议响应里的 usage(统一成 { input, output, reasoning });拿不到返回 null */
+function chatUsageOf(protocol, j) {
+  if (!j || typeof j !== "object") return null
+  if (protocol === "anthropic") {
+    const u = j.usage
+    if (!u || typeof u !== "object") return null
+    if (u.input_tokens === undefined && u.output_tokens === undefined) return null
+    return { input: Number(u.input_tokens) || 0, output: Number(u.output_tokens) || 0, reasoning: 0 }
+  }
+  if (protocol === "google") {
+    const u = j.usageMetadata
+    if (!u || typeof u !== "object") return null
+    if (u.promptTokenCount === undefined && u.candidatesTokenCount === undefined && u.thoughtsTokenCount === undefined) return null
+    return { input: Number(u.promptTokenCount) || 0, output: Number(u.candidatesTokenCount) || 0, reasoning: Number(u.thoughtsTokenCount) || 0 }
+  }
+  // OpenAI 兼容系:completion_tokens 含 reasoning_tokens,拆分后保证 input+output+reasoning 即总量(不重复计)
+  const u = j.usage
+  if (!u || typeof u !== "object") return null
+  if (u.prompt_tokens === undefined && u.completion_tokens === undefined) return null
+  const input = Number(u.prompt_tokens) || 0
+  const completion = Number(u.completion_tokens) || 0
+  const reasoning = Number(u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens) || 0
+  return { input, output: Math.max(0, completion - reasoning), reasoning }
+}
+
+/** SSE 聚合:openai 兼容流式帧里取正文(含推理模型的 reasoning_content 兜底)与 usage(帧里带了就解析) */
+function sseParse(raw, protocol = "openai") {
   let content = ""
+  let usage = null
   for (const line of String(raw).split("\n")) {
     const t = line.trim()
     if (!t.startsWith("data:")) continue
@@ -1353,62 +1581,124 @@ function sseTextOf(raw) {
     const delta = j?.choices?.[0]?.delta
     if (delta?.content) content += delta.content
     else if (delta?.reasoning_content && !content) content += delta.reasoning_content
+    const u = chatUsageOf(protocol, j)
+    if (u) usage = u
   }
-  return content
+  return { text: content, usage }
 }
 
-/** 直连一套 API 取一段文本回复(专家会诊用);非流式挂住则改流式,失败给人话原因 */
-async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700, outerSignal) {
+/** 直连一套 API 取一段文本回复(专家会诊用)。
+ *  每次尝试(非流式 / 流式兜底)新建独立 AbortController 与定时器,按总截止剩余预算重算超时;
+ *  outerSignal 是总停止信号(用户停止或会诊总截止),budget 提供原因判定与 deadlineAt。
+ *  返回 { ok, text, error, usage };usage 拿不到时为 null。 */
+async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700, outerSignal, budget = null) {
   const { url, headers, body } = buildChatRequest(api, promptText, maxTokens)
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
-  if (outerSignal) {
-    if (outerSignal.aborted) { clearTimeout(timer); return { ok: false, text: "", error: "任务已停止" } }
-    outerSignal.addEventListener("abort", () => ctrl.abort(), { once: true })
+  const protocol = api.protocol || "openai"
+  const streamable = protocol !== "anthropic" && protocol !== "google"
+  const deadlineAt = budget && budget.deadlineAt ? budget.deadlineAt : 0
+  const userStopped = () => {
+    if (budget && typeof budget.isUserStopped === "function") return budget.isUserStopped()
+    return !!(outerSignal && outerSignal.aborted)
   }
-  const streamable = api.protocol !== "anthropic" && api.protocol !== "google"
-  try {
-    let res
-    try {
-      res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal })
-    } catch (e) {
-      // 非流式没等到响应:只支持流式的网关改走流式
-      if (streamable && (e?.name === "AbortError" || /fetch failed|ECONN/i.test(String(e?.message)))) {
-        const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, stream: true }), signal: ctrl.signal })
-        const raw2 = await r2.text()
-        const text2 = r2.ok ? sseTextOf(raw2) : ""
-        if (r2.ok && text2.trim()) return { ok: true, text: text2.trim() }
-        return { ok: false, text: "", error: r2.ok ? "流式响应为空:服务商未返回内容" : friendlyApiError(r2.status, raw2.slice(0, 200)) }
-      }
-      throw e
+  const deadlineReached = () => {
+    if (budget && typeof budget.isDeadline === "function") return budget.isDeadline()
+    return deadlineAt > 0 && Date.now() >= deadlineAt
+  }
+  const abortError = () => userStopped() ? "任务已停止" : (deadlineReached() ? "会诊总时限已到" : "响应超时")
+  const stopped = () => userStopped() || deadlineReached() || !!(outerSignal && outerSignal.aborted)
+  const remainingLeft = () => deadlineAt > 0 ? Math.max(0, deadlineAt - Date.now()) : Infinity
+  const canFallback = () => streamable && !stopped() && !(outerSignal && outerSignal.aborted) && remainingLeft() > EXPERT_PANEL_MIN_LEFT_MS
+  // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏
+  const attempt = async (stream) => {
+    if (stopped()) return { aborted: true, error: abortError(), usage: null }
+    const left = remainingLeft()
+    if (!(left > 0)) return { aborted: true, error: abortError(), usage: null }
+    const ms = Math.max(1, Math.min(timeoutMs, left === Infinity ? timeoutMs : left))
+    const ctrl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch {} }, ms)
+    const onStop = () => { try { ctrl.abort() } catch {} }
+    if (outerSignal) {
+      if (outerSignal.aborted) { clearTimeout(timer); return { aborted: true, error: abortError(), usage: null } }
+      outerSignal.addEventListener("abort", onStop, { once: true })
     }
-    const raw = await res.text()
+    try {
+      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(stream ? { ...body, stream: true } : body), signal: ctrl.signal })
+      const raw = await res.text()
+      return { res, raw }
+    } catch (e) {
+      if (stopped() || timedOut || e?.name === "AbortError") return { aborted: true, timedOut, error: abortError(), err: e, usage: null }
+      return { network: true, err: e, usage: null }
+    } finally {
+      clearTimeout(timer)
+      if (outerSignal) { try { outerSignal.removeEventListener("abort", onStop) } catch {} }
+    }
+  }
+  const httpErrText = (res, raw) => {
+    let j = null
+    try { j = JSON.parse(raw) } catch {}
+    const errMsg = j?.error?.message || j?.error?.type || ""
+    return friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应"))
+  }
+  const streamFallback = async () => {
+    if (!canFallback()) return null
+    const a2 = await attempt(true)
+    if (a2.aborted) return { ok: false, text: "", error: a2.error || abortError(), usage: null }
+    if (a2.network) return { ok: false, text: "", error: `连接失败:${a2.err?.message || a2.err}`, usage: null }
+    const r2 = a2.res
+    const raw2 = a2.raw
+    const parsed = sseParse(raw2, "openai")
+    if (!r2.ok) {
+      let j2 = null
+      try { j2 = JSON.parse(raw2) } catch {}
+      return { ok: false, text: "", error: httpErrText(r2, raw2), usage: parsed.usage || chatUsageOf("openai", j2) || null }
+    }
+    if (parsed.text.trim()) return { ok: true, text: parsed.text.trim(), usage: parsed.usage || null }
+    return { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: parsed.usage || null }
+  }
+  try {
+    // ① 非流式
+    const a1 = await attempt(false)
+    if (a1.aborted) {
+      // 非流式单次超时(外层未停止且剩余预算充足)才允许换新 ctrl 走流式兜底;用户停止/总截止直接返回
+      if (a1.timedOut && !stopped() && canFallback()) {
+        const s2 = await streamFallback()
+        if (s2) return s2
+      }
+      return { ok: false, text: "", error: a1.error || abortError(), usage: null }
+    }
+    if (a1.network) {
+      const e = a1.err
+      if (/fetch failed|ECONN|socket|terminated|network/i.test(String(e?.message || e || "")) && canFallback()) {
+        const s2 = await streamFallback()
+        if (s2) return s2
+      }
+      return { ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null }
+    }
+    const res = a1.res
+    const raw = a1.raw
     if (!res.ok) {
       let j = null
       try { j = JSON.parse(raw) } catch {}
-      const errMsg = j?.error?.message || j?.error?.type || ""
-      return { ok: false, text: "", error: friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应")) }
+      return { ok: false, text: "", error: httpErrText(res, raw), usage: chatUsageOf(protocol, j) || null }
     }
     let j = null
     try { j = JSON.parse(raw) } catch {}
+    const usage = chatUsageOf(protocol, j)
     const text = j?.choices?.[0]?.message?.content
       || j?.content?.[0]?.text
       || j?.candidates?.[0]?.content?.parts?.[0]?.text
       || ""
-    if (String(text).trim()) return { ok: true, text: String(text).trim() }
-    // 有的中转只在流式下出内容
-    if (streamable) {
-      const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, stream: true }), signal: ctrl.signal })
-      const raw2 = await r2.text()
-      const t2 = sseTextOf(raw2)
-      if (r2.ok && t2.trim()) return { ok: true, text: t2.trim() }
+    if (String(text).trim()) return { ok: true, text: String(text).trim(), usage: usage || null }
+    // ② 有的中转只在流式下出内容:仅在外层未停止且剩余足够时换新 ctrl 流式兜底
+    if (canFallback()) {
+      const s2 = await streamFallback()
+      if (s2 && s2.ok) return s2
     }
-    return { ok: false, text: "", error: "服务商返回了空内容" }
+    return { ok: false, text: "", error: "服务商返回了空内容", usage: usage || null }
   } catch (e) {
-    if (e?.name === "AbortError") return { ok: false, text: "", error: outerSignal && outerSignal.aborted ? "任务已停止" : "响应超时" }
-    return { ok: false, text: "", error: `连接失败:${e?.message || e}` }
-  } finally {
-    clearTimeout(timer)
+    if (e?.name === "AbortError") return { ok: false, text: "", error: abortError(), usage: null }
+    return { ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null }
   }
 }
 
@@ -2431,17 +2721,20 @@ const srv = createServer(async (req, res) => {
           count: s.messages.length,
           archived: !!s.archived,
           tokens: s.totalTokens || 0,
+          expertTokens: s.expertTokens || 0,
           compactCount: s.compactCount || 0,
         })),
       }))
       return
     }
     // ---------- 用量统计:聚合全部会话(含已归档)的 usage,按对话/日期/模型;历史消息无 model 归「未记录」 ----------
+    // 会诊用量只从 messages[].expertPanel.usage 计一次(不读 s.expertTokens/s.totalTokens,避免双算);total.expert / expertTokens 是拆分列(已含在总数里,不另加)
     if (req.method === "GET" && url.pathname === "/api/usage/stats") {
-      const total = { messages: 0, input: 0, output: 0, reasoning: 0, tokens: 0 }
+      const total = { messages: 0, input: 0, output: 0, reasoning: 0, tokens: 0, expert: { calls: 0, unknown: 0, input: 0, output: 0, reasoning: 0, tokens: 0 } }
       const byConversation = []
       const byDate = {}
       const byDateMsg = {}
+      const byDateExpert = {}
       const byModel = {}
       const pad2 = (n) => (n < 10 ? "0" : "") + n
       const dayKey = (ts) => {
@@ -2450,24 +2743,76 @@ const srv = createServer(async (req, res) => {
       }
       for (const s of sessions.items) {
         let st = 0
+        let stExpert = 0
         for (const m of s.messages || []) {
-          const u = m && m.usage
-          if (!u) continue
-          const t = (u.input || 0) + (u.output || 0) + (u.reasoning || 0)
-          if (!t) continue
-          total.messages += 1
-          total.input += u.input || 0
-          total.output += u.output || 0
-          total.reasoning += u.reasoning || 0
-          total.tokens += t
-          st += t
+          if (!m) continue
           const dk = dayKey(m.at || s.updatedAt || s.createdAt)
-          byDate[dk] = (byDate[dk] || 0) + t
-          byDateMsg[dk] = (byDateMsg[dk] || 0) + 1
-          const mk = String(m.model || "").trim() || "未记录"
-          byModel[mk] = (byModel[mk] || 0) + t
+          let counted = false
+          const markCounted = () => {
+            if (counted) return
+            counted = true
+            total.messages += 1
+            byDateMsg[dk] = (byDateMsg[dk] || 0) + 1
+          }
+          // 主模型用量
+          const u = m.usage
+          if (u) {
+            const t = (u.input || 0) + (u.output || 0) + (u.reasoning || 0)
+            if (t) {
+              markCounted()
+              total.input += u.input || 0
+              total.output += u.output || 0
+              total.reasoning += u.reasoning || 0
+              total.tokens += t
+              st += t
+              byDate[dk] = (byDate[dk] || 0) + t
+              const mk = String(m.model || "").trim() || "未记录"
+              byModel[mk] = (byModel[mk] || 0) + t
+            }
+          }
+          // 专家会诊用量(明细只存在 expertPanel.usage;null=未统计,合计按 0 加)
+          const ep = m.expertPanel
+          if (ep && Object.prototype.hasOwnProperty.call(ep, "usage")) {
+            const eu = ep.usage
+            if (!eu || typeof eu !== "object") {
+              total.expert.unknown += 1
+            } else {
+              const eT = (eu.input || 0) + (eu.output || 0) + (eu.reasoning || 0)
+              total.expert.calls += eu.calls || 0
+              total.expert.unknown += eu.unknown || 0
+              total.expert.input += eu.input || 0
+              total.expert.output += eu.output || 0
+              total.expert.reasoning += eu.reasoning || 0
+              total.expert.tokens += eT
+              if (eT) {
+                markCounted()
+                total.input += eu.input || 0
+                total.output += eu.output || 0
+                total.reasoning += eu.reasoning || 0
+                total.tokens += eT
+                st += eT
+                stExpert += eT
+                byDate[dk] = (byDate[dk] || 0) + eT
+                byDateExpert[dk] = (byDateExpert[dk] || 0) + eT
+                const euModels = eu.byModel && typeof eu.byModel === "object" ? eu.byModel : {}
+                let attributed = false
+                for (const [mk0, mv] of Object.entries(euModels)) {
+                  if (!mv || typeof mv !== "object") continue
+                  const mt = (mv.input || 0) + (mv.output || 0) + (mv.reasoning || 0)
+                  if (!mt) continue
+                  const mk = String(mk0 || "").trim() || String(m.model || "").trim() || "未记录"
+                  byModel[mk] = (byModel[mk] || 0) + mt
+                  attributed = true
+                }
+                if (!attributed) {
+                  const mk = String(m.model || "").trim() || "未记录"
+                  byModel[mk] = (byModel[mk] || 0) + eT
+                }
+              }
+            }
+          }
         }
-        if (st > 0) byConversation.push({ id: s.id, title: s.title || "未命名", archived: !!s.archived, tokens: st })
+        if (st > 0) byConversation.push({ id: s.id, title: s.title || "未命名", archived: !!s.archived, tokens: st, expertTokens: stExpert })
       }
       byConversation.sort((a, b) => b.tokens - a.tokens)
       const days = Object.keys(byDate).sort()
@@ -2476,7 +2821,7 @@ const srv = createServer(async (req, res) => {
         ok: true,
         total,
         byConversation,
-        byDate: days.map((d) => ({ day: d, tokens: byDate[d], messages: byDateMsg[d] || 0 })),
+        byDate: days.map((d) => ({ day: d, tokens: byDate[d], messages: byDateMsg[d] || 0, expertTokens: byDateExpert[d] || 0 })),
         byModel: Object.keys(byModel).sort((a, b) => byModel[b] - byModel[a]).map((m) => ({ model: m, tokens: byModel[m] })),
       }))
       return
@@ -2562,7 +2907,7 @@ const srv = createServer(async (req, res) => {
       sessions.current = s.id
       saveSessions()
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-      res.end(JSON.stringify({ ok: true, current: s.id, session: { id: s.id, title: s.title, messages: s.messages } }))
+      res.end(JSON.stringify({ ok: true, current: s.id, session: { id: s.id, title: s.title, messages: s.messages, expertRoundDone: !!s.expertRoundDone } }))
       return
     }
     // ---------- API 配置管理(设置面板) ----------
@@ -3380,8 +3725,16 @@ const srv = createServer(async (req, res) => {
     }
     // ---------- 专家团(experts/ 专家包的只读快照与开关) ----------
     if (url.pathname === "/api/expert-progress" && req.method === "GET") {
+      const wantTask = String(url.searchParams.get("taskId") || "").trim()
+      let payload
+      if (wantTask && expertProgress.taskId !== wantTask) {
+        // 不是本次任务的进度:只回空进度(带当前 taskId + stale 标记),旧任务成员/结局不外泄
+        payload = { ok: true, taskId: expertProgress.taskId || "", phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [], stale: true }
+      } else {
+        payload = { ok: true, ...expertProgress }
+      }
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-      res.end(JSON.stringify({ ok: true, ...expertProgress }))
+      res.end(JSON.stringify(payload))
       return
     }
     if (url.pathname === "/api/experts") {
@@ -3710,10 +4063,11 @@ const srv = createServer(async (req, res) => {
       const s = newSession(null)
       s.title = name.slice(0, 30)
       s.messages.push({ role: "user", content: `请根据以下 Markdown 文档继续(文档名:${name}):`, at: Date.now() })
+      s.expertRoundDone = true // 写入 user 消息即视为已过首轮(压缩清掉旧消息后仍不算首轮)
       s.messages.push({ role: "assistant", content: md, at: Date.now() })
       saveSessions()
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-      res.end(JSON.stringify({ ok: true, current: sessions.current, session: { id: s.id, title: s.title, messages: s.messages } }))
+      res.end(JSON.stringify({ ok: true, current: sessions.current, session: { id: s.id, title: s.title, messages: s.messages, expertRoundDone: true } }))
       return
     }
     let em = url.pathname.match(/^\/api\/sessions\/([^/]+)\/export$/)
@@ -3782,9 +4136,13 @@ const srv = createServer(async (req, res) => {
       // busy/currentAbort 的复位一律走 releaseTask:只清自己持有的令牌,旧任务收尾不会误清新任务。
       const myToken = ++taskTokenSeq
       const myAbort = new AbortController()
+      const autoTaskId = "t" + myToken + "_" + Date.now().toString(36)
+      let taskId = autoTaskId
       busy = true
       currentTaskToken = myToken
       currentAbort = myAbort
+      // 任务一开始(任何 await 前)就重置会诊进度并带任务 id;专家团关闭时不动进度,现有流程不变
+      if (config.expertMode) resetExpertProgress(autoTaskId, myToken)
       const releaseTask = () => {
         if (currentTaskToken !== myToken) return false
         busy = false
@@ -3814,8 +4172,19 @@ const srv = createServer(async (req, res) => {
         return
       }
       if (myAbort.signal.aborted) { stoppedResponse(); return }
-      let text = "", sid = null, mode = "build"
-      try { const j = JSON.parse(body); text = String(j.text || "").trim(); sid = j.sessionId || null; mode = j.mode === "plan" ? "plan" : "build" } catch {}
+      let text = "", sid = null, mode = "build", consult = false
+      try {
+        const j = JSON.parse(body)
+        text = String(j.text || "").trim()
+        sid = j.sessionId || null
+        mode = j.mode === "plan" ? "plan" : "build"
+        consult = j.consult === true
+        const ct = typeof j.taskId === "string" ? j.taskId.trim().slice(0, 100) : ""
+        if (ct && /^[A-Za-z0-9_.:-]+$/.test(ct)) {
+          taskId = ct
+          if (config.expertMode) adoptExpertProgressTaskId(taskId, myToken)
+        }
+      } catch {}
       // 用量统计按模型归因:任务开始时的模型(中途切模型不影响本次归因)
       const modelAtStart = String(config.model || "").replace(/^custom\//, "").trim()
       if (!text) { releaseTask(); res.writeHead(400); res.end(JSON.stringify({ ok: false, error: "需求内容是空的" })); return }
@@ -3824,6 +4193,10 @@ const srv = createServer(async (req, res) => {
       // 给已归档会话发消息 = 恢复它
       if (s.archived) { s.archived = false; saveSessions() }
       const askCount = planAskCount(s) // Plan 模式引导提问:本会话已问几个(决定还能问几个)
+      // 首轮判定:没有历史 user 消息,且会话没写过「已过首轮」标记(压缩可能清掉旧消息,所以标记比数消息可靠);
+      // 会诊中途被停止、user 消息没写入的,标记仍未置位,下次仍算首轮。首轮自动会诊,之后只有 consult===true 才触发。
+      const firstRound = !s.expertRoundDone && !(s.messages || []).some((m) => m && m.role === "user")
+      const willConsult = !!config.expertMode && (firstRound || consult)
       // 从这里起到任务结束都在 try 里:任何异常/提前 return 都会在 finally 释放占位(releaseTask 幂等)
       try {
         // 引擎毒化自愈:上次任务异常(看门狗中止/模型不可用/连接失败)后,引擎进程可能拒绝一切模型调用
@@ -3862,23 +4235,23 @@ const srv = createServer(async (req, res) => {
         }
         const memory = s.summary || ""
         const userMem = userMemoryPrompt() // 用户长期偏好:每轮都带,跨会话生效
-        // 专家团并行会诊:每位启用的专家作为独立子 Agent 出意见(前端实时展示谁在干活),
-        // 结果交给主理人汇总;会诊失败不影响主任务
+        // 专家团并行会诊:首轮自动或用户手动(consult:true)才触发;每位启用的专家直连 API 出意见,
+        // 结果交给主理人汇总;会诊失败/跳过不影响主任务
         let panelInfo = null
-        if (config.expertMode) {
+        if (willConsult) {
           try {
-            panelInfo = await runExpertPanel(text, myAbort.signal)
+            panelInfo = await runExpertPanel(text, myAbort.signal, taskId, myToken)
           } catch (e) {
             console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
           }
           if (myAbort.signal.aborted) {
             releaseTask()
             res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: panelBriefOf(panelInfo) }))
+            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: panelBriefOf(panelInfo), expertRoundDone: !!s.expertRoundDone }))
             return
           }
         }
-        const expertBlock = await expertPrompt(panelInfo) // 专家团模式:开启时注入主理人+分工+纪律+会诊结果(空串=未启用)
+        const expertBlock = await expertPrompt(panelInfo, firstRound) // 首轮注入纪律块;之后只有本轮拿到会诊意见才注入(空串=未启用/不注入)
         const panelBrief = panelBriefOf(panelInfo)
         const driveOpts = {
           text: buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock), dir: config.workspace, model: config.model,
@@ -3954,7 +4327,9 @@ const srv = createServer(async (req, res) => {
           if (!result.ok && !String(result.error || "").trim() && result.retries && result.retries.length) {
             result.error = noResponseError(result.retries)
           }
+          recordExpertSessionUsage(s, panelBrief)
           s.messages.push({ role: "user", content: text, at: Date.now(), mode })
+          s.expertRoundDone = true // 写入 user 消息即视为已过首轮(之后默认不再注入专家纪律块/自动会诊)
           if (result.retries && result.retries.length) {
             s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
           }
@@ -3992,6 +4367,7 @@ const srv = createServer(async (req, res) => {
           if (compactInfo) result.compact = compactInfo
           if (compactAfterCli) result.compactAfter = compactAfterCli
           if (panelBrief) result.expertPanel = panelBrief
+          result.expertRoundDone = !!s.expertRoundDone
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
           res.end(JSON.stringify(result))
           return
@@ -4012,7 +4388,9 @@ const srv = createServer(async (req, res) => {
           s.engineSessionId = result.sessionId || s.engineSessionId
           s.updatedAt = Date.now()
           const rawErrorText = String(result.error || "")
+          recordExpertSessionUsage(s, panelBrief)
           s.messages.push({ role: "user", content: text, at: Date.now(), mode })
+          s.expertRoundDone = true // 写入 user 消息即视为已过首轮
           if (result.retries && result.retries.length) {
             s.messages.push({ role: "assistant", content: "", notice: "retry", at: Date.now(), retries: result.retries })
           }
@@ -4095,6 +4473,7 @@ const srv = createServer(async (req, res) => {
           if (compactInfo) result.compact = compactInfo
           if (compactAfter) result.compactAfter = compactAfter
           if (panelBrief) result.expertPanel = panelBrief
+          result.expertRoundDone = !!s.expertRoundDone
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
           res.end(JSON.stringify(result))
         } finally {
