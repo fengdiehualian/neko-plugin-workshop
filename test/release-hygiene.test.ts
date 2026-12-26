@@ -1690,7 +1690,7 @@ describe("文档与口径(issue #27)", () => {
     // notes-1.2.94.md 不许含 64 位十六进制串(老客户端会把它当 Setup.exe 的哈希)
     const notes94 = read("workbench/notes-1.2.94.md")
     expect(notes94).not.toMatch(/[0-9a-fA-F]{64}/)
-    expect(read("package.json")).toContain('"version": "1.2.95"')
+    expect(read("package.json")).toContain('"version": "1.2.96"')
     // build_payload --update-out:在 verify 全绿后才原样复制,并先删旧产物
     const bp = read("workbench/build_payload.py")
     expect(bp).toContain('ap.add_argument("--update-out"')
