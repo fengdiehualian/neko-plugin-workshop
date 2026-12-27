@@ -1022,6 +1022,76 @@ describe("会诊用量(2-5)", () => {
     }
   }, 30000)
 
+  test("用户中途停止会诊:停止前已消耗的用量(主脑路由+已完成专家)计入会话累计与用量统计,仍算首轮且不写消息", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "30000" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
+      up.reset({
+        panels: { "neko-tdd": "ok", "neko-security": "hang" },
+        usage: { input: 20, output: 6, reasoning: 2 },
+        routerUsage: { input: 10, output: 4 },
+      })
+      const taskP = post(s, "/api/task", { text: "帮我补测试用例", mode: "build" }).then(async (r) => await r.json() as Record<string, any>)
+      // 等主脑路由完成、neko-tdd 已完成、neko-security 仍在跑:此时已实际消耗路由 + 1 位专家的 token
+      const t0 = Date.now()
+      let prog: Record<string, any> = {}
+      for (;;) {
+        prog = await progress(s)
+        const ms = prog.members || []
+        if (prog.phase === "running" && ms.some((m: any) => m.id === "neko-tdd" && m.status === "done") && ms.some((m: any) => m.status === "running")) break
+        if (Date.now() - t0 > 10000) throw new Error("10 秒内没等到 1 位专家完成、另 1 位仍在跑:" + JSON.stringify(prog).slice(0, 400))
+        await sleep(20)
+      }
+      const stopRes = await post(s, "/api/stop", {})
+      expect(stopRes.status).toBe(200)
+      const j = await Promise.race([taskP, sleep(15000).then(() => null)])
+      expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
+      expect(j!.ok).toBe(false)
+      expect(j!.stopped).toBe(true)
+      const p = j!.expertPanel
+      expect(p.status).toBe("stopped")
+      expect(p.done).toBe(1)
+      // 路由(10+4)+ neko-tdd(20+6+2)=42;被取消的在途成员调用记 1 次未统计
+      expect(p.usage).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 3, unknown: 1 })
+      expect(p.usage.byModel["fake-model"]).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 2 })
+      // 会话累计:停止前已消耗的会诊 token 照常落账
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const curId = cur.current
+      const conv = cur.items.find((x: any) => x.id === curId)
+      expect(conv.expertTokens, "会话另记专家累计").toBe(42)
+      expect(conv.tokens, "并入 s.totalTokens 一次").toBe(42)
+      // 不写 user/assistant 消息:仍算首轮,消息列表不被污染
+      const sd = await (await fetch(s.base + "/api/sessions/" + curId)).json() as Record<string, any>
+      expect(sd.session.expertRoundDone).toBe(false)
+      expect((sd.session.messages || []).length, "停止会诊不写消息").toBe(0)
+      // 用量统计:被停止的会诊消耗也聚合进总账/按对话/按日期/按模型
+      const st = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st.total.tokens, "总用量含停止前会诊消耗一次").toBe(42)
+      expect(st.total.expert).toMatchObject({ input: 30, output: 10, reasoning: 2, tokens: 42, calls: 3, unknown: 1 })
+      expect(st.total.messages).toBe(1)
+      expect(st.byConversation[0]).toMatchObject({ id: curId, tokens: 42, expertTokens: 42 })
+      expect(st.byDate[0]).toMatchObject({ tokens: 42, expertTokens: 42, messages: 1 })
+      expect(st.byModel.find((x: any) => x.model === "fake-model").tokens).toBe(42)
+      // 下一轮不传 consult 仍算首轮(自动会诊);新会诊继续累加,停止记录不重复计
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", usage: { input: 2, output: 1 }, routerUsage: { input: 1, output: 1 } })
+      const r2 = await task(s, "再帮我补测试用例")
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      expect(r2.j.expertPanel.status).toBe("ok")
+      const st2 = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st2.total.expert.tokens, "停止记录只计一次,新会诊 5 继续累加").toBe(47)
+      expect(st2.total.tokens).toBe(47)
+      const conv2 = (await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>).items.find((x: any) => x.id === curId)
+      expect(conv2.expertTokens).toBe(47)
+      expect(conv2.tokens).toBe(47)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 45000)
+
   test("Anthropic / Google 协议响应里的 usage 也能解析并汇总", async () => {
     const up = await startFakeUpstream()
     const sA = await startStudio(up, {

@@ -1328,6 +1328,21 @@ function recordExpertSessionUsage(s, panel) {
   }
   return t
 }
+/** 用户中途停止会诊/主任务未执行时的落账:停止前已完成的会诊调用(主脑路由、已返回的专家)照常并入会话累计,
+ *  摘要另记到 s.stoppedExpertPanels(带时间),供 /api/usage/stats 与消息里的 expertPanel.usage 同口径聚合。
+ *  不写 user/assistant 消息、不置 expertRoundDone:该轮仍算首轮,也不影响消息数/上下文压缩判断。 */
+function recordStoppedExpertPanel(s, panel) {
+  const brief = panelBriefOf(panel)
+  if (!brief) return undefined
+  recordExpertSessionUsage(s, brief)
+  if (Object.prototype.hasOwnProperty.call(brief, "usage")) {
+    if (!Array.isArray(s.stoppedExpertPanels)) s.stoppedExpertPanels = []
+    s.stoppedExpertPanels.push({ at: Date.now(), expertPanel: brief })
+    s.updatedAt = Date.now()
+    saveSessions()
+  }
+  return brief
+}
 
 // ---------- 用户长期记忆(runtime\user-memory.json) ----------
 // 用户自己写的个性化设计偏好(配色、命名、交互习惯…),每轮任务都注入提示词,跨会话生效。
@@ -2834,7 +2849,7 @@ const srv = createServer(async (req, res) => {
       return
     }
     // ---------- 用量统计:聚合全部会话(含已归档)的 usage,按对话/日期/模型;历史消息无 model 归「未记录」 ----------
-    // 会诊用量只从 messages[].expertPanel.usage 计一次(不读 s.expertTokens/s.totalTokens,避免双算);total.expert / expertTokens 是拆分列(已含在总数里,不另加)
+    // 会诊用量只从 messages[].expertPanel.usage 与 stoppedExpertPanels[].expertPanel.usage 计一次(不读 s.expertTokens/s.totalTokens,避免双算);total.expert / expertTokens 是拆分列(已含在总数里,不另加)
     if (req.method === "GET" && url.pathname === "/api/usage/stats") {
       const total = { messages: 0, input: 0, output: 0, reasoning: 0, tokens: 0, expert: { calls: 0, unknown: 0, input: 0, output: 0, reasoning: 0, tokens: 0 } }
       const byConversation = []
@@ -2850,8 +2865,14 @@ const srv = createServer(async (req, res) => {
       for (const s of sessions.items) {
         let st = 0
         let stExpert = 0
-        for (const m of s.messages || []) {
-          if (!m) continue
+        // 逐条聚合:普通消息(m.usage / m.expertPanel)+ 用户中途停止会诊时单独落账的记录(不写消息,保持仍算首轮)
+        const entries = []
+        for (const m of s.messages || []) if (m) entries.push(m)
+        for (const sp of s.stoppedExpertPanels || []) {
+          if (!sp || !sp.expertPanel) continue
+          entries.push({ at: sp.at || s.updatedAt || s.createdAt, expertPanel: sp.expertPanel })
+        }
+        for (const m of entries) {
           const dk = dayKey(m.at || s.updatedAt || s.createdAt)
           let counted = false
           const markCounted = () => {
@@ -4256,11 +4277,11 @@ const srv = createServer(async (req, res) => {
         currentTaskToken = 0
         return true
       }
-      const stoppedResponse = () => {
+      const stoppedResponse = (extra) => {
         releaseTask()
         if (!res.writableEnded) {
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止" }))
+          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", ...(extra || {}) }))
         }
       }
       let body = ""
@@ -4351,9 +4372,11 @@ const srv = createServer(async (req, res) => {
             console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
           }
           if (myAbort.signal.aborted) {
+            // 停止前已完成的会诊调用(主脑路由/已返回专家)已实际消耗 token:照常落账,但不写消息、不置首轮标记
+            const stoppedBrief = recordStoppedExpertPanel(s, panelInfo)
             releaseTask()
             res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: panelBriefOf(panelInfo), expertRoundDone: !!s.expertRoundDone }))
+            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: stoppedBrief, expertRoundDone: !!s.expertRoundDone }))
             return
           }
         }
@@ -4372,7 +4395,11 @@ const srv = createServer(async (req, res) => {
           confirmQuestion: askApproval,
         }
         // 检查引擎 / 压缩上下文 / 专家会诊这几个 await 期间用户可能点了停止:别再起底座,直接回已停止
-        if (myAbort.signal.aborted) { stoppedResponse(); return }
+        if (myAbort.signal.aborted) {
+          const stoppedBrief = recordStoppedExpertPanel(s, panelInfo)
+          stoppedResponse(stoppedBrief ? { expertPanel: stoppedBrief, expertRoundDone: !!s.expertRoundDone } : undefined)
+          return
+        }
         const useZcode = backendCfg.mode === "zcode"
         if (useZcode || cliEngineReady()) {
           // 外部底座(ZCode / 任意 Agent CLI):整段任务交给子进程,凭据由底座自理,无 SSE/毒化恢复路径
