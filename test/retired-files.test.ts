@@ -104,6 +104,9 @@ describe("出包检查:专家文件与清理脚本", () => {
     expect(/^[\x00-\x7f]*$/.test(script), "cleanup-retired.ps1 必须纯 ASCII(中文 Windows 按 GBK 解析无 BOM 的 .ps1)").toBe(true)
     expect(script).toContain("retired-files.log")
     expect(script).not.toMatch(/Remove-Item[^\r\n]*-Recurse/i)
+    // 哈希必须走 .NET:GitHub Windows runner 上从 PowerShell 7 继承的环境里 Get-FileHash 会加载失败
+    expect(script).toContain("System.Security.Cryptography.SHA256")
+    expect(script).not.toMatch(/Get-FileHash\s+-Algorithm/i)
   })
 
   test("install.cmd 更新模式:在载荷与运行时都就位之后、启动前调用清理;模板纯 ASCII,不删目录、不碰 runtime/workspace", () => {

@@ -14,10 +14,10 @@ $ErrorActionPreference = 'Stop'
 if (-not $Manifest) { $Manifest = [IO.Path]::Combine($PSScriptRoot, 'retired-files.json') }
 $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $logPath = [IO.Path]::Combine($rootFull, 'retired-files.log')
-$utf8 = New-Object System.Text.UTF8Encoding($false)
+$utf8 = [System.Text.UTF8Encoding]::new($false)
 function Write-Log([string]$line) {
   try { [IO.File]::AppendAllText($logPath, ($line + "`r`n"), $utf8) } catch {}
-  Write-Output $line
+  [Console]::Out.WriteLine($line)
 }
 function Test-SafeRelPath([string]$rel) {
   if ([string]::IsNullOrEmpty($rel)) { return $false }
@@ -90,7 +90,17 @@ try {
         Write-Log ("retired cleanup: skipped reparse point (kept): " + $rel)
         continue
       }
-      $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash
+      # Use .NET SHA256 instead of Get-FileHash: when Windows PowerShell 5.1 is launched from
+      # PowerShell 7, an inherited PSModulePath can prevent Microsoft.PowerShell.Utility from loading.
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      $fs = [System.IO.File]::OpenRead($target)
+      try {
+        $hashBytes = $sha.ComputeHash($fs)
+      } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+      }
+      $hash = [BitConverter]::ToString($hashBytes).Replace('-', '')
     } catch {
       Write-Log ("retired cleanup: cannot hash, kept: " + $rel + " (" + $_.Exception.Message + ")")
       continue
@@ -100,7 +110,11 @@ try {
       continue
     }
     try {
-      Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+      $delAttr = [IO.File]::GetAttributes($target)
+      if (($delAttr -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+        [IO.File]::SetAttributes($target, ($delAttr -band (-bnot [IO.FileAttributes]::ReadOnly)))
+      }
+      [IO.File]::Delete($target)
       Write-Log ("retired cleanup: removed: " + $rel)
     } catch {
       Write-Log ("retired cleanup: remove failed, kept: " + $rel + " (" + $_.Exception.Message + ")")
