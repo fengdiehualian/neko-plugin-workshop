@@ -53,7 +53,7 @@ type Scenario = {
   /** 流式兜底里先吐的 reasoning_content(思考过程,不应混进专家意见) */
   streamReasoning?: string
 }
-type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string; maxTokens: number }
+type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string; maxTokens: number; at: number }
 
 const NAME_TO_ID: Record<string, string> = {
   "云雨": "neko-plugin-dev",
@@ -154,7 +154,7 @@ async function startFakeUpstream() {
     const sc = scenario
     // 主脑路由也走直连 API:提示词含「主脑调度器」→ 按 router 配置应答
     if (prompt.includes("主脑调度器")) {
-      requests.push({ kind: "router", id: "router", prompt, stream, model, maxTokens })
+      requests.push({ kind: "router", id: "router", prompt, stream, model, maxTokens, at: Date.now() })
       if (router.hang) { await hang(res); return }
       if (router.delayMs > 0) await waitOrClose(res, router.delayMs)
       if (res.destroyed || res.writableEnded) return
@@ -165,7 +165,7 @@ async function startFakeUpstream() {
     const nameHit = prompt.match(/你是「([^」]+)」/)
     const name = nameHit ? nameHit[1] : ""
     const id = NAME_TO_ID[name] || name
-    requests.push({ kind: "panel", id, prompt, stream, model, maxTokens })
+    requests.push({ kind: "panel", id, prompt, stream, model, maxTokens, at: Date.now() })
     panelCalls[id] = (panelCalls[id] || 0) + 1
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
     if (action === "hang" || action === "streamHang") { await hang(res); return }
@@ -1409,6 +1409,9 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     expect(p).toContain("没把握")
     expect(p).not.toContain("3-5 条")
     expect(p).not.toContain("总字数 200 以内")
+    // 会诊卡的「输出格式」只作四段模板的补充,模板优先;卡片不再要求写命令/代码
+    expect(p).toContain("以四段模板为准")
+    expect(p).not.toContain("复制即可用")
   }, 30000)
 
   test("3-3:输出超长沿用硬截断(单人 600 字、汇总 3000 字),不新增丢弃逻辑", async () => {
@@ -1580,4 +1583,82 @@ describe("专家会诊列表隐藏主理人(4-3)", () => {
       await up.close()
     }
   }, 30000)
+})
+
+// ---------------------------------------------------------------- 第3轮实测修复:并发错峰 / 专家设置任务中保护
+
+describe("并发会诊错峰派发(第3轮实测修复)", () => {
+  test("两个并发 worker 同时启动:首个派发时刻互相错开,不会同时敲上游(不再一起等同一个 STAGGER)", async () => {
+    const up = await startFakeUpstream()
+    // 错峰放宽到 800ms,阈值取 200ms:旧实现两个 worker 同时等同一个 800ms 后齐发(间隔≈0)必挂
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_STAGGER_MS: "800", WB_EXPERT_PANEL_DEADLINE_MS: "60000", WB_EXPERT_PANEL_TIMEOUT_SEC: "20" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
+      up.reset({ defaultPanel: "ok" })
+      const r = await task(s, "帮我补测试用例并检查安全")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      expect(r.j.expertPanel.status).toBe("ok")
+      expect(r.j.expertPanel.done).toBe(2)
+      const panelReqs = up.requests.filter((x) => x.kind === "panel")
+      expect(panelReqs.length).toBe(2)
+      const gap = panelReqs[1].at - panelReqs[0].at
+      expect(gap, `两位专家首个请求应错峰到达,实际间隔 ${gap}ms`).toBeGreaterThanOrEqual(200)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+})
+
+describe("专家设置任务中保护(第3轮实测修复)", () => {
+  test("会诊进行中:改开关/成员/绑定一律 429 且不落盘,本轮会诊与主提示词仍按原配置生效", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_STAGGER_MS: "20", WB_EXPERT_PANEL_TIMEOUT_SEC: "1", WB_EXPERT_PANEL_DEADLINE_MS: "60000", WB_EXPERT_PANEL_RETRY_MS: "20" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ panels: { "neko-tdd": "hang" } })
+      const taskP = post(s, "/api/task", { text: "帮我补测试用例", mode: "build" }).then(async (r) => await r.json() as Record<string, any>)
+      // 等专家面板请求真的发出:此时 busy=true,会诊正在进行
+      const t0 = Date.now()
+      for (;;) {
+        if (up.requests.some((x) => x.kind === "panel")) break
+        if (Date.now() - t0 > 8000) throw new Error("8 秒内没等到专家面板请求发出:" + JSON.stringify(up.requests))
+        await sleep(20)
+      }
+      const expectBusy429 = async (label: string, p: Promise<Response>) => {
+        const r = await p
+        expect(r.status, label + " 任务中应 429").toBe(429)
+        const j = await r.json() as Record<string, any>
+        expect(j.ok, label + " 应回 ok:false").toBe(false)
+        expect(String(j.error), label + " 错误要说人话").toContain("任务进行中")
+        expect(String(j.error), label + " 错误要说明改什么").toContain("修改专家设置")
+      }
+      await expectBusy429("关闭专家模式", post(s, "/api/experts", { enabled: false }))
+      await expectBusy429("关闭专家成员", post(s, "/api/experts", { member: "neko-tdd", on: false }))
+      await expectBusy429("改专家调用来源", post(s, "/api/experts/model", { member: "neko-tdd", apiId: "api_a", model: "fake-model" }))
+      // 429 在任何写入之前返回:settings.json 仍是启动时的专家配置
+      const st = JSON.parse(readFileSync(join(s.dir, "runtime", "settings.json"), "utf8")) as Record<string, any>
+      expect(st.expertMode).toBe(true)
+      expect(st.expertDisabled || []).not.toContain("neko-tdd")
+      expect(st.expertModelMap["neko-tdd"]).toEqual({ apiId: "api_a", model: "fake-model" })
+      // 本轮任务照常跑完:主提示词仍带专家模式块与「会诊全部失败」说明(没被中途关掉)
+      const j = await Promise.race([taskP, sleep(15000).then(() => null)])
+      expect(j, "任务应在 15s 内完成").not.toBeNull()
+      expect(j!.ok, String(j!.error)).toBe(true)
+      expect(j!.expertPanel.status).toBe("all_failed")
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("专家会诊模式(已启用)")
+      expect(prompt).toContain("本轮专家会诊全部失败")
+      // 任务结束后设置恢复可改:证明 429 是任务中保护,不是永久封锁
+      const off = await post(s, "/api/experts", { enabled: false })
+      expect(off.status, "任务结束后设置应恢复可改").toBe(200)
+      const offJ = await off.json() as Record<string, any>
+      expect(offJ.enabled).toBe(false)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 45000)
 })

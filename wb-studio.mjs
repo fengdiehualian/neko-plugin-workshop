@@ -873,6 +873,7 @@ function panelPrompt(input, m, card) {
   return [
     `你是「${m.name}」${m.role ? "(" + m.role + ")" : ""}。`,
     formatConsultCard(card),
+    "（以上会诊卡的「输出格式」是下面四段模板的补充;如有出入,以四段模板为准。）",
     ...(recent ? [`此前的往来(最近上文,仅供衔接):\n${recent}`] : []),
     `用户正在进行的工作(原话):${text}`,
     "请只从你的专业角度,用中文大白话按「结论、依据、风险、建议」四段输出(每段一行,结论先行;不寒暄、不写代码、不复述愿望):",
@@ -1237,13 +1238,22 @@ async function runExpertPanel(text, signal, taskId, ownerToken, recent = []) {
         }
       }
     }
+    // 错峰派发:共享下一次可派发时刻,保证任意两次并发派发至少相隔 EXPERT_PANEL_STAGGER_MS;
+    // 两个 worker 同时启动时首个派发也会错开,不会一起等同一个 STAGGER_MS 后同时敲上游网关
+    let nextDispatchAt = Date.now() + EXPERT_PANEL_STAGGER_MS
+    const reserveDispatchSlot = () => {
+      const now = Date.now()
+      const at = Math.max(now, nextDispatchAt)
+      nextDispatchAt = at + EXPERT_PANEL_STAGGER_MS
+      return Math.max(0, at - now)
+    }
     const worker = async () => {
       while (cursor < selected.length) {
         if (budget.signal.aborted || budget.isUserStopped() || budget.isDeadline() || breaker.tripped || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) break
         // 错峰,别同一秒齐敲;可被停止/总截止中断,且不超过剩余预算
-        const waitMs = Math.min(EXPERT_PANEL_STAGGER_MS, Math.max(0, budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS))
+        const waitMs = Math.min(reserveDispatchSlot(), Math.max(0, budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS))
         await panelSleep(waitMs, budget.signal)
-        if (cursor >= selected.length || breaker.tripped || budget.signal.aborted || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) break
+        if (cursor >= selected.length || breaker.tripped || budget.signal.aborted || budget.isUserStopped() || budget.isDeadline() || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) break
         await runOne(selected[cursor++])
       }
     }
@@ -3868,34 +3878,39 @@ const srv = createServer(async (req, res) => {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(obj)) }
       if (req.method === "GET") return json(200, await expertsSnapshot())
       if (req.method === "POST") {
+        // 任务进行中不改专家设置(K17 同口径):会诊与主提示词必须用同一份配置,设置变更从下一个任务开始生效
+        if (rejectIfBusy(res, "修改专家设置")) return
         const body = await readBody(req)
+        if (rejectIfBusy(res, "修改专家设置")) return
         let b = {}
         try { b = JSON.parse(body) } catch {}
-        let changed = false
-        if (typeof b.enabled === "boolean") {
-          if (b.enabled) {
-            // 开之前先确认真的有可用包,免得开了没效果还不知道原因
-            const pack = pickExpertPack(await getExperts())
-            if (!pack) return json(400, { ok: false, error: "没有可用的专家包(experts/ 为空或清单校验未通过)" })
-          }
-          config.expertMode = b.enabled
-          console.log("[wb-studio] 专家会诊模式:" + (b.enabled ? "已开启" : "已关闭"))
-          changed = true
-        }
-        if (b.member !== undefined) {
+        const wantEnabled = typeof b.enabled === "boolean"
+        const wantMember = b.member !== undefined
+        if (!wantEnabled && !wantMember) return json(400, { ok: false, error: "没有要修改的项(enabled 或 member)" })
+        // 先把所有 await(读专家包)做完,再在同步段复查 busy 后一次性落配置:期间启动的任务不会被中途改设置
+        const pack = (wantEnabled && b.enabled) || wantMember ? pickExpertPack(await getExperts()) : null
+        if (rejectIfBusy(res, "修改专家设置")) return
+        let nextDisabled = Array.isArray(config.expertDisabled) ? [...config.expertDisabled] : []
+        if (wantEnabled && b.enabled && !pack) return json(400, { ok: false, error: "没有可用的专家包(experts/ 为空或清单校验未通过)" })
+        if (wantMember) {
           // 单个专家开关:member=成员 id,on=true/false(主理人不在可切换列表里,不接受)
-          const pack = pickExpertPack(await getExperts())
           if (!pack) return json(400, { ok: false, error: "没有可用的专家包" })
           const ids = new Set(switchableExpertMembers(pack).map((x) => x.id))
           if (typeof b.member !== "string" || !ids.has(b.member)) return json(400, { ok: false, error: "未知的专家成员:" + String(b.member) })
           if (typeof b.on !== "boolean") return json(400, { ok: false, error: "on 必须是 true/false" })
-          const set = new Set(Array.isArray(config.expertDisabled) ? config.expertDisabled : [])
+          const set = new Set(nextDisabled)
           if (b.on) set.delete(b.member); else set.add(b.member)
-          config.expertDisabled = [...set]
-          console.log("[wb-studio] 专家开关:" + b.member + " → " + (b.on ? "开" : "关"))
-          changed = true
+          nextDisabled = [...set]
         }
-        if (!changed) return json(400, { ok: false, error: "没有要修改的项(enabled 或 member)" })
+        // 以下是同步写配置(中间没有 await)
+        if (wantEnabled) {
+          config.expertMode = b.enabled
+          console.log("[wb-studio] 专家会诊模式:" + (b.enabled ? "已开启" : "已关闭"))
+        }
+        if (wantMember) {
+          config.expertDisabled = nextDisabled
+          console.log("[wb-studio] 专家开关:" + b.member + " → " + (b.on ? "开" : "关"))
+        }
         saveUserSettings()
         return json(200, await expertsSnapshot())
       }
@@ -3904,10 +3919,14 @@ const srv = createServer(async (req, res) => {
     if (url.pathname === "/api/experts/model") {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(obj)) }
       if (req.method !== "POST") return json(405, { ok: false, error: "只支持 POST" })
+      // 任务进行中不改专家设置(K17 同口径):调用来源变更从下一个任务开始生效
+      if (rejectIfBusy(res, "修改专家设置")) return
       const body = await readBody(req)
+      if (rejectIfBusy(res, "修改专家设置")) return
       let b = {}
       try { b = JSON.parse(body) } catch {}
       const pack = pickExpertPack(await getExperts())
+      if (rejectIfBusy(res, "修改专家设置")) return
       if (!pack) return json(400, { ok: false, error: "没有可用的专家包" })
       const ids = new Set(switchableExpertMembers(pack).map((x) => x.id))
       if (typeof b.member !== "string" || !ids.has(b.member)) return json(400, { ok: false, error: "未知的专家成员:" + String(b.member) })

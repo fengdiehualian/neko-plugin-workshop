@@ -909,15 +909,15 @@
     },
     {
      "path": "agents/neko-architect.md",
-     "sha256": "68774899de1edc7638f55f813b7cf326b85ed00712995a94b6b342c75a3fa64c"
+     "sha256": "29197d852ea48f0ca8e68a649792d5f9cf4f0d15295b611fdfdac313ea0986c1"
     },
     {
      "path": "agents/neko-planner.md",
-     "sha256": "411ca465c22782b7552cd6275bc4b264e33eb55a6a1af88d0a5149368f254e8e"
+     "sha256": "4ef66a816b0449b0924384de93af5458b2d6e198af7234056f8278c7d607e922"
     },
     {
      "path": "agents/neko-plugin-dev.md",
-     "sha256": "22466332e57cf791bd17b0a4dda129e8984fc03be1f442bb8bfb176d08d5ef2b"
+     "sha256": "813f644df28cb1f99987045c6ce2709d559a310cce6454c663dc7004af165d1d"
     },
     {
      "path": "agents/neko-plugin-ops-team-lead.md",
@@ -925,27 +925,27 @@
     },
     {
      "path": "agents/neko-reliability.md",
-     "sha256": "17cdea6500976b3e50dd8594478c7f7e91056b170fd9cd3fd6fd899e74240368"
+     "sha256": "05a625b5a18baf9c957c40f3d1e108b70ee63f059b58538ff99904b4431bb5a1"
     },
     {
      "path": "agents/neko-reviewer.md",
-     "sha256": "5ea292d8bb4fc4cfa04dce3f854751fd29af53d38d66dc0e7abfbc3d541e4483"
+     "sha256": "8733554e67fe2417230eff9571ecee2553e71dbe0cd5736755ef0c278de80df8"
     },
     {
      "path": "agents/neko-security.md",
-     "sha256": "914afacb9dd8d71171d802e7c9ccb3603104975d521653e8d80bf92c515b1b3a"
+     "sha256": "0949bfd9442800860ef07c760300e8da06c735446cf39b28fe84499119a3a6c2"
     },
     {
      "path": "agents/neko-simplifier.md",
-     "sha256": "efdf51c0abfe155e758f99283d68d5147a0c068f5c9a52b4d60d6a7b5c89a911"
+     "sha256": "c322901b2de044b5b07a264b173b2e80baf251111854c96f37e1e6d4ed42fc1e"
     },
     {
      "path": "agents/neko-skill-ops.md",
-     "sha256": "c9d63d8eb0bc4f7f242afa679318ae5c496b86db29bc239ecdbb0d11998f640b"
+     "sha256": "cd2c76708cb57741a65a8938ea955c7936230b57e7110e835f2d6944ac3f84f2"
     },
     {
      "path": "agents/neko-tdd.md",
-     "sha256": "608423251c62858bcd987a31fff2e44c201ffe27cc190207789a8d2ed14acccd"
+     "sha256": "20e99d86ea2a296b1b9164d88a967f572f746b3d0addb9bc3ad76c626efb585f"
     }
    ]
   }

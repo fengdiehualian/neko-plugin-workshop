@@ -179,6 +179,22 @@ describe("会诊卡(3-1)", () => {
     }
   })
 
+  test("会诊卡「输出格式」与四段模板兼容:逐段对应结论/依据/风险/建议,不再要求 3-5 条或复制命令", async () => {
+    const packs = await loadExperts()
+    const neko = packs.find((p) => p.id === "neko-plugin-ops")!
+    const lead = neko.manifest!.teamInfo?.leadAgent ?? neko.manifest!.agentName
+    const memberIds = neko.manifest!.members!.map((m) => m.id).filter((id) => id !== lead)
+    for (const id of memberIds) {
+      const fmt = String(neko.cards?.[id]?.outputFormat || "")
+      expect(fmt, id + " 缺输出格式").not.toBe("")
+      expect(fmt, id + " 输出格式不应再要求 3-5 条(与四段模板冲突)").not.toMatch(/3-5\s*条/)
+      expect(fmt, id + " 输出格式不应要求复制代码/命令(与不写代码冲突)").not.toMatch(/复制即可用|命令/)
+      for (const sec of ["结论", "依据", "风险", "建议"]) {
+        expect(fmt, id + " 输出格式应对齐四段模板的「" + sec + "」").toContain(sec)
+      }
+    }
+  })
+
   test("解析:支持 CRLF 与子标题写法;缺段返回 null;正文不吞后面的二级标题", () => {
     const card = parseConsultCard(
       "\uFEFF---\r\nname: a\r\n---\r\n\r\n# A\r\n\r\n## 会诊卡\r\n### 职责\r\n看边界\r\n### 不管什么\r\n不写实现\r\n### 检查要点\r\n- 第一点\r\n### 输出格式\r\n结论先行\r\n\r\n## 核心能力\r\n不应进卡\r\n",
