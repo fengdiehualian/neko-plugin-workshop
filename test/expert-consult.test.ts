@@ -34,7 +34,7 @@ function freePort(): Promise<number> {
   })
 }
 
-type PanelAction = "ok" | "429" | "401" | "hang"
+type PanelAction = "ok" | "429" | "401" | "hang" | "length" | "lengthOnce" | "model404" | "path404"
 type Scenario = {
   /** 默认专家面板应答;按专家 id 覆盖用 panels */
   defaultPanel?: PanelAction
@@ -42,8 +42,10 @@ type Scenario = {
   /** 自定义专家面板回复(可整体覆盖或按专家 id 覆盖;不给就回「专家意见:<id>」) */
   panelReply?: string
   panelReplies?: Record<string, string>
+  /** ok 应答里带的 finish_reason(不填就不带,模拟不返回该字段的旧上游) */
+  panelFinishReason?: string
 }
-type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string }
+type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string; maxTokens: number }
 
 const NAME_TO_ID: Record<string, string> = {
   "云雨": "neko-plugin-dev",
@@ -62,6 +64,7 @@ const ALL_MEMBER_IDS = Object.values(NAME_TO_ID)
 async function startFakeUpstream() {
   let scenario: Scenario = {}
   let router = { reply: "[]", delayMs: 0, hang: false }
+  let panelCalls: Record<string, number> = {}
   const requests: Req[] = []
   const srv = createHttpServer((req, res) => {
     const chunks: Buffer[] = []
@@ -94,10 +97,11 @@ async function startFakeUpstream() {
     const stream = body?.stream === true
     const model = String(body?.model || "")
     const prompt = String(body?.messages?.[0]?.content || "")
+    const maxTokens = Number(body?.max_tokens ?? body?.generationConfig?.maxOutputTokens ?? 0) || 0
     const sc = scenario
     // 主脑路由也走直连 API:提示词含「主脑调度器」→ 按 router 配置应答
     if (prompt.includes("主脑调度器")) {
-      requests.push({ kind: "router", id: "router", prompt, stream, model })
+      requests.push({ kind: "router", id: "router", prompt, stream, model, maxTokens })
       if (router.hang) { await hang(res); return }
       if (router.delayMs > 0) await waitOrClose(res, router.delayMs)
       if (res.destroyed || res.writableEnded) return
@@ -107,13 +111,29 @@ async function startFakeUpstream() {
     const nameHit = prompt.match(/你是「([^」]+)」/)
     const name = nameHit ? nameHit[1] : ""
     const id = NAME_TO_ID[name] || name
-    requests.push({ kind: "panel", id, prompt, stream, model })
+    requests.push({ kind: "panel", id, prompt, stream, model, maxTokens })
+    panelCalls[id] = (panelCalls[id] || 0) + 1
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
     if (action === "hang") { await hang(res); return }
     if (action === "429") { send(res, 429, { error: { message: "rate limit exceeded" } }); return }
     if (action === "401") { send(res, 401, { error: { message: "invalid api key" } }); return }
+    if (action === "model404") { send(res, 404, { error: { message: 'Model "nonexistent-model-live-test" not found' } }); return }
+    if (action === "path404") { send(res, 404, { error: { message: "Not Found" } }); return }
     const content = (sc.panelReplies && sc.panelReplies[id]) || sc.panelReply || ("专家意见:" + id)
-    send(res, 200, { choices: [{ message: { role: "assistant", content } }] })
+    if (action === "length") {
+      send(res, 200, { choices: [{ message: { role: "assistant", content }, finish_reason: "length" }] })
+      return
+    }
+    if (action === "lengthOnce") {
+      send(res, 200, { choices: [{ message: { role: "assistant", content }, finish_reason: panelCalls[id] === 1 ? "length" : "stop" }] })
+      return
+    }
+    send(res, 200, {
+      choices: [{
+        message: { role: "assistant", content },
+        ...(sc.panelFinishReason ? { finish_reason: sc.panelFinishReason } : {}),
+      }],
+    })
   }
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject)
@@ -124,7 +144,7 @@ async function startFakeUpstream() {
   return {
     port,
     requests,
-    reset(sc: Scenario = {}) { scenario = sc; requests.length = 0 },
+    reset(sc: Scenario = {}) { scenario = sc; requests.length = 0; panelCalls = {} },
     setRouter(reply: string, delayMs = 0, hangIt = false) { router = { reply, delayMs, hang: hangIt } },
     close: () => new Promise<void>((resolve) => { try { srv.close(() => resolve()) } catch { resolve() } }),
   }
@@ -443,6 +463,110 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(prog.selected).toBe(2)
     expect(prog.done).toBe(1)
     expect(prog.failed).toBe(1)
+  }, 30000)
+
+  test("专家输出被截断(finish_reason=length)不算成功:提高 max_tokens 重试一次仍截断 → all_failed,半句意见不注入提示词", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ panels: { "neko-tdd": "length" }, panelReplies: { "neko-tdd": "结论：半句就断在这里，风险：" } })
+    const r = await task(studio, "帮我补测试用例", { consult: true, taskId: "trunc-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const p = r.j.expertPanel
+    expect(p.status).toBe("all_failed")
+    expect(p.routed).toBe(true)
+    expect(p.selected).toBe(1)
+    expect(p.done).toBe(0)
+    expect(p.failed).toBe(1)
+    expect(p.reason).toContain("专家输出被截断")
+    expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "error", err: "专家输出被截断" })
+    // 截断不算成功:首次 + 提高预算重试一次;默认预算必须给推理 token 留余量,不能还是 700
+    const panelReqs = upstream.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd")
+    expect(panelReqs.length).toBe(2)
+    expect(panelReqs[0].maxTokens).toBeGreaterThanOrEqual(2048)
+    expect(panelReqs[1].maxTokens).toBeGreaterThan(panelReqs[0].maxTokens)
+    const routerReq = upstream.requests.find((x) => x.kind === "router")
+    expect(routerReq?.maxTokens, "主脑路由也不能卡在 700").toBeGreaterThanOrEqual(2048)
+    const prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("结论：半句就断在这里")
+    expect(prompt).not.toContain("各专家已并行提交")
+    expect(prompt).toContain("本轮专家会诊全部失败")
+    expect(prompt).toContain("专家输出被截断")
+    const prog = await progress(studio, "trunc-1")
+    expect(prog.phase).toBe("done")
+    expect(prog.status).toBe("all_failed")
+    expect(prog.reason).toContain("专家输出被截断")
+    expect(prog.done).toBe(0)
+    expect(prog.failed).toBe(1)
+  }, 30000)
+
+  test("首次 finish_reason=length 截断:提高 max_tokens 重试成功并采用完整四段意见", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    const full = "结论：测试应覆盖配置读取与 HTTP 失败分支。\n依据：按需求描述的入口与边界推断。\n风险：真实外网与固定睡眠会让测试不稳定。\n建议：用假上游与注入时钟替代。"
+    upstream.reset({ panels: { "neko-tdd": "lengthOnce" }, panelReplies: { "neko-tdd": full } })
+    const r = await task(studio, "帮我补测试用例", { consult: true, taskId: "trunc-retry-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const p = r.j.expertPanel
+    expect(p.status).toBe("ok")
+    expect(p.selected).toBe(1)
+    expect(p.done).toBe(1)
+    expect(p.failed).toBe(0)
+    expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+    const panelReqs = upstream.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd")
+    expect(panelReqs.length).toBe(2)
+    expect(panelReqs[0].maxTokens).toBeGreaterThanOrEqual(2048)
+    expect(panelReqs[1].maxTokens).toBeGreaterThan(panelReqs[0].maxTokens)
+    const prompt = studio.capturedPrompt()
+    expect(prompt).toContain("各专家已并行提交")
+    expect(prompt).toContain("结论：测试应覆盖配置读取与 HTTP 失败分支。")
+    expect(prompt).toContain("建议：用假上游与注入时钟替代。")
+  }, 30000)
+
+  test("内容过短(如仅 2 字「用户」)不算成功:不判 done、不注入主理人提示词", async () => {
+    studio.setRouter(JSON.stringify(["neko-security"]))
+    upstream.reset({ defaultPanel: "ok", panelReply: "用户", panelFinishReason: "stop" })
+    const r = await task(studio, "从安全角度审查", { consult: true, taskId: "short-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const p = r.j.expertPanel
+    expect(p.status).toBe("all_failed")
+    expect(p.done).toBe(0)
+    expect(p.failed).toBe(1)
+    expect(p.reason).toBe("专家输出过短")
+    expect(p.members.find((m: any) => m.id === "neko-security")).toMatchObject({ status: "error", err: "专家输出过短" })
+    const panelReqs = upstream.requests.filter((x) => x.kind === "panel")
+    expect(panelReqs.length, "过短按普通失败短重试一次").toBe(2)
+    const prompt = studio.capturedPrompt()
+    expect(prompt).not.toContain("【云安 · 安全工程师】")
+    expect(prompt).not.toContain("各专家已并行提交")
+    expect(prompt).toContain("本轮专家会诊全部失败(专家输出过短)")
+  }, 30000)
+
+  test("404 区分模型不存在与接口路径不对:原因提示模型名不对并完整保留模型名", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ panels: { "neko-tdd": "model404" } })
+    const r = await task(studio, "帮我补测试用例", { consult: true, taskId: "model404-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const p = r.j.expertPanel
+    expect(p.status).toBe("all_failed")
+    expect(p.done).toBe(0)
+    expect(p.failed).toBe(1)
+    expect(p.reason).toContain("模型不存在")
+    expect(p.reason).toContain("nonexistent-model-live-test")
+    expect(p.reason).not.toContain("Base URL")
+    const member = p.members.find((m: any) => m.id === "neko-tdd")
+    expect(member).toMatchObject({ status: "error" })
+    expect(member.err).toContain("模型名不对")
+    expect(member.err).toContain("nonexistent-model-live-test")
+    expect(member.err).not.toContain("Base URL")
+
+    // 同样 404 上游只说 Not Found 时仍按「接口路径不对」提示
+    await newSession(studio)
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ panels: { "neko-tdd": "path404" } })
+    const r2 = await task(studio, "帮我补测试用例", { consult: true, taskId: "path404-1" })
+    expect(r2.j.ok, String(r2.j.error)).toBe(true)
+    const p2 = r2.j.expertPanel
+    expect(p2.status).toBe("all_failed")
+    expect(p2.reason).toContain("接口不存在")
+    expect(p2.reason).toContain("Base URL")
   }, 30000)
 
   test("连续两轮进度不串:第一轮 neko-tdd、第二轮 neko-security 各自进度/提示词/会话记录独立,旧 taskId 只回空进度", async () => {

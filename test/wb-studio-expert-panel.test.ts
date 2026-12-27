@@ -33,7 +33,7 @@ function freePort(): Promise<number> {
   })
 }
 
-type PanelAction = "ok" | "429" | "401" | "hang" | "streamOnly" | "streamHang" | "emptyStreamHang" | "empty"
+type PanelAction = "ok" | "429" | "401" | "hang" | "streamOnly" | "streamHang" | "emptyStreamHang" | "empty" | "length" | "lengthOnce" | "model404" | "path404"
 type UsageSpec = { input: number; output: number; reasoning?: number }
 type Scenario = {
   /** 默认专家面板应答;按专家 id 覆盖用 panels */
@@ -46,8 +46,14 @@ type Scenario = {
   /** 自定义专家面板回复(可整体覆盖或按专家 id 覆盖;不给就回「专家意见:<id>」) */
   panelReply?: string
   panelReplies?: Record<string, string>
+  /** 面板/路由应答里带的结束原因(不填就不带,模拟不返回该字段的上游);如 OpenAI "length"、Anthropic "max_tokens"、Google "MAX_TOKENS" */
+  finishReason?: string
+  /** 按专家 id 覆盖结束原因 */
+  finishReasons?: Record<string, string>
+  /** 流式兜底里先吐的 reasoning_content(思考过程,不应混进专家意见) */
+  streamReasoning?: string
 }
-type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string }
+type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string; maxTokens: number }
 
 const NAME_TO_ID: Record<string, string> = {
   "云雨": "neko-plugin-dev",
@@ -66,8 +72,8 @@ const toOpenAiUsage = (u: UsageSpec) => ({
   completion_tokens: (u.output || 0) + (u.reasoning || 0),
   completion_tokens_details: { reasoning_tokens: u.reasoning || 0 },
 })
-const chatJson = (content: string, u?: UsageSpec | null) => ({
-  choices: [{ message: { role: "assistant", content } }],
+const chatJson = (content: string, u?: UsageSpec | null, finishReason?: string) => ({
+  choices: [{ message: { role: "assistant", content }, ...(finishReason ? { finish_reason: finishReason } : {}) }],
   ...(u ? { usage: toOpenAiUsage(u) } : {}),
 })
 
@@ -76,6 +82,7 @@ const chatJson = (content: string, u?: UsageSpec | null) => ({
 async function startFakeUpstream() {
   let scenario: Scenario = {}
   let router = { reply: "[]", delayMs: 0, hang: false }
+  let panelCalls: Record<string, number> = {}
   const requests: Req[] = []
   const srv = createHttpServer((req, res) => {
     const chunks: Buffer[] = []
@@ -89,12 +96,14 @@ async function startFakeUpstream() {
     res.writeHead(status, { "content-type": "application/json; charset=utf-8" })
     res.end(JSON.stringify(obj))
   }
-  const sendSse = (res: any, content: string, u?: UsageSpec | null) => {
+  const sendSse = (res: any, content: string, u?: UsageSpec | null, finishReason?: string, reasoning?: string) => {
     if (res.writableEnded || res.destroyed) return
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" })
     const frames: string[] = []
+    if (reasoning) frames.push(JSON.stringify({ choices: [{ delta: { reasoning_content: reasoning } }] }))
     const parts = content.match(/.{1,4}/g) || [content]
     for (const ch of parts) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
+    if (finishReason) frames.push(JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] }))
     if (u) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
     res.end(frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n")
   }
@@ -113,21 +122,27 @@ async function startFakeUpstream() {
   })
   // 按请求 URL 识别协议:anthropic /v1/messages、google :generateContent、其余按 OpenAI 兼容
   const protoOf = (url: string) => url.endsWith("/v1/messages") ? "anthropic" : (url.includes(":generateContent") ? "google" : "openai")
-  const chatOf = (proto: string, content: string, u?: UsageSpec | null) => {
+  const chatOf = (proto: string, content: string, u?: UsageSpec | null, finishReason?: string) => {
     if (proto === "anthropic") {
       return {
         content: [{ type: "text", text: content }],
+        ...(finishReason ? { stop_reason: finishReason } : {}),
         ...(u ? { usage: { input_tokens: u.input || 0, output_tokens: u.output || 0 } } : {}),
       }
     }
     if (proto === "google") {
       return {
-        candidates: [{ content: { parts: [{ text: content }] } }],
+        candidates: [{ content: { parts: [{ text: content }] }, ...(finishReason ? { finishReason } : {}) }],
         ...(u ? { usageMetadata: { promptTokenCount: u.input || 0, candidatesTokenCount: u.output || 0, thoughtsTokenCount: u.reasoning || 0 } } : {}),
       }
     }
-    return chatJson(content, u)
+    return chatJson(content, u, finishReason)
   }
+  // 截断/正常结束按协议给对应字段值
+  const protoFinish = (proto: string, kind: "length" | "stop") =>
+    proto === "anthropic" ? (kind === "length" ? "max_tokens" : "end_turn")
+      : proto === "google" ? (kind === "length" ? "MAX_TOKENS" : "STOP")
+        : kind
   async function handle(raw: string, res: any, url = "") {
     let body: any = {}
     try { body = JSON.parse(raw) } catch {}
@@ -135,10 +150,11 @@ async function startFakeUpstream() {
     const proto = protoOf(url)
     const model = String(body?.model || "")
     const prompt = String(body?.messages?.[0]?.content || body?.contents?.[0]?.parts?.[0]?.text || "")
+    const maxTokens = Number(body?.max_tokens ?? body?.generationConfig?.maxOutputTokens ?? 0) || 0
     const sc = scenario
     // 主脑路由也走直连 API:提示词含「主脑调度器」→ 按 router 配置应答
     if (prompt.includes("主脑调度器")) {
-      requests.push({ kind: "router", id: "router", prompt, stream, model })
+      requests.push({ kind: "router", id: "router", prompt, stream, model, maxTokens })
       if (router.hang) { await hang(res); return }
       if (router.delayMs > 0) await waitOrClose(res, router.delayMs)
       if (res.destroyed || res.writableEnded) return
@@ -149,12 +165,13 @@ async function startFakeUpstream() {
     const nameHit = prompt.match(/你是「([^」]+)」/)
     const name = nameHit ? nameHit[1] : ""
     const id = NAME_TO_ID[name] || name
-    requests.push({ kind: "panel", id, prompt, stream, model })
+    requests.push({ kind: "panel", id, prompt, stream, model, maxTokens })
+    panelCalls[id] = (panelCalls[id] || 0) + 1
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
     if (action === "hang" || action === "streamHang") { await hang(res); return }
     if (action === "streamOnly") {
       if (!stream) { await hang(res); return }
-      sendSse(res, "专家意见:" + id, sc.usage)
+      sendSse(res, "专家意见:" + id, sc.usage, sc.finishReason, sc.streamReasoning)
       return
     }
     if (action === "emptyStreamHang") {
@@ -163,9 +180,18 @@ async function startFakeUpstream() {
     }
     if (action === "429") { send(res, 429, { error: { message: "rate limit exceeded" } }); return }
     if (action === "401") { send(res, 401, { error: { message: "invalid api key" } }); return }
+    if (action === "model404") { send(res, 404, { error: { message: 'Model "nonexistent-model-live-test" not found' } }); return }
+    if (action === "path404") { send(res, 404, { error: { message: "Not Found" } }); return }
     if (action === "empty") { send(res, 200, chatOf(proto, "", sc.usage)); return }
     const content = (sc.panelReplies && sc.panelReplies[id]) || sc.panelReply || ("专家意见:" + id)
-    send(res, 200, chatOf(proto, content, sc.usage))
+    if (action === "length") { send(res, 200, chatOf(proto, content, sc.usage, protoFinish(proto, "length"))); return }
+    if (action === "lengthOnce") {
+      const finish = panelCalls[id] === 1 ? protoFinish(proto, "length") : protoFinish(proto, "stop")
+      send(res, 200, chatOf(proto, content, sc.usage, finish))
+      return
+    }
+    const finish = (sc.finishReasons && sc.finishReasons[id]) || sc.finishReason
+    send(res, 200, chatOf(proto, content, sc.usage, finish))
   }
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject)
@@ -176,7 +202,7 @@ async function startFakeUpstream() {
   return {
     port,
     requests,
-    reset(sc: Scenario = {}) { scenario = sc; requests.length = 0 },
+    reset(sc: Scenario = {}) { scenario = sc; requests.length = 0; panelCalls = {} },
     setScenario(sc: Scenario) { scenario = sc },
     setRouter(reply: string, delayMs = 0, hangIt = false) { router = { reply, delayMs, hang: hangIt } },
     close: () => new Promise<void>((resolve) => { try { srv.close(() => resolve()) } catch { resolve() } }),
@@ -1116,6 +1142,118 @@ describe("流式兜底与取消(2-6)", () => {
       await up.close()
     }
   }, 40000)
+})
+
+// ---------------------------------------------------------------- 第1轮真实 API 修复:截断 / 推理 token / 流式思考
+
+describe("专家输出截断与失败原因(第1轮实测修复)", () => {
+  test("推理模型 finish_reason=length 且 reasoning_tokens 占预算:提高 max_tokens 重试成功,usage 拆分正确", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up)
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      const full = "结论:测试应覆盖配置读取与 HTTP 失败分支。\n依据:按需求描述的入口与边界推断。\n风险:真实外网与固定睡眠会让测试不稳定。\n建议:用假上游与注入时钟替代。"
+      up.reset({
+        panels: { "neko-tdd": "lengthOnce" },
+        panelReplies: { "neko-tdd": full },
+        usage: { input: 100, output: 40, reasoning: 660 },
+        routerUsage: { input: 10, output: 2 },
+      })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.done).toBe(1)
+      expect(p.failed).toBe(0)
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      const panelReqs = up.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd")
+      expect(panelReqs.length, "首次 length 截断后提高预算重试一次").toBe(2)
+      expect(panelReqs[0].maxTokens, "专家调用默认预算 ≥2048,给推理 token 留余量").toBeGreaterThanOrEqual(2048)
+      expect(panelReqs[1].maxTokens).toBeGreaterThan(panelReqs[0].maxTokens)
+      const routerReq = up.requests.find((x) => x.kind === "router")
+      expect(routerReq?.maxTokens, "主脑路由同样不能卡在 700").toBeGreaterThanOrEqual(2048)
+      // 两次专家调用的 completion_tokens 都含 reasoning_tokens,拆分后不重复计
+      expect(p.usage).toMatchObject({ input: 210, output: 82, reasoning: 1320, tokens: 1612, calls: 3, unknown: 0 })
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("各专家已并行提交")
+      expect(prompt).toContain("结论:测试应覆盖配置读取与 HTTP 失败分支。")
+      expect(prompt).toContain("建议:用假上游与注入时钟替代。")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 40000)
+
+  test("Anthropic stop_reason=max_tokens / Google finishReason=MAX_TOKENS 也判截断:不注入半句且提高预算重试", async () => {
+    const up = await startFakeUpstream()
+    const sA = await startStudio(up, {
+      apis: { enabledId: "api_a", items: [{ id: "api_a", name: "假上游", baseURL: `http://127.0.0.1:${up.port}`, apiKey: "sk-fake1234", modelID: "fake-model", models: ["fake-model"], protocol: "anthropic" }] },
+      settings: { expertModelMap: {} },
+    })
+    try {
+      sA.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", finishReason: "max_tokens", panelReply: "结论:半句就断在这里" })
+      const r = await task(sA, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("all_failed")
+      expect(p.done).toBe(0)
+      expect(p.failed).toBe(1)
+      expect(p.reason).toContain("专家输出被截断")
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "error", err: "专家输出被截断" })
+      const reqs = up.requests.filter((x) => x.kind === "panel")
+      expect(reqs.length).toBe(2)
+      expect(reqs[0].maxTokens).toBeGreaterThanOrEqual(2048)
+      expect(reqs[1].maxTokens).toBeGreaterThan(reqs[0].maxTokens)
+      expect(sA.capturedPrompt()).not.toContain("结论:半句就断在这里")
+    } finally {
+      await sA.stop()
+    }
+    const sG = await startStudio(up, {
+      apis: { enabledId: "api_g", items: [{ id: "api_g", name: "假上游", baseURL: `http://127.0.0.1:${up.port}`, apiKey: "sk-fake1234", modelID: "fake-model", models: ["fake-model"], protocol: "google" }] },
+      settings: { expertModelMap: {} },
+    })
+    try {
+      sG.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", finishReason: "MAX_TOKENS", panelReply: "结论:半句就断在这里" })
+      const r = await task(sG, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("all_failed")
+      expect(p.done).toBe(0)
+      expect(p.reason).toContain("专家输出被截断")
+      const reqs = up.requests.filter((x) => x.kind === "panel")
+      expect(reqs.length).toBe(2)
+      expect(reqs[1].maxTokens).toBeGreaterThan(reqs[0].maxTokens)
+      expect(sG.capturedPrompt()).not.toContain("结论:半句就断在这里")
+    } finally {
+      await sG.stop()
+      await up.close()
+    }
+  }, 60000)
+
+  test("流式兜底只取正文 content:推理模型先吐的 reasoning_content 不混进专家意见", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ panels: { "neko-tdd": "streamOnly" }, streamReasoning: "原始思考过程:先拆解需求再给结论", usage: { input: 12, output: 5, reasoning: 3 } })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.done).toBe(1)
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      expect(p.usage).toMatchObject({ input: 12, output: 5, reasoning: 3, tokens: 20 })
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("专家意见:neko-tdd")
+      expect(prompt).not.toContain("原始思考过程")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
 })
 
 // ---------------------------------------------------------------- 阶段3:3-2 会诊输入 / 3-3 输出 / 3-4 工坊注入

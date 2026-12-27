@@ -841,6 +841,10 @@ const EXPERT_ROUTER_TIMEOUT_SEC = 45
 const EXPERT_MAX_SELECTED = 5
 const EXPERT_PANEL_SUMMARY_MAX = 3000
 const EXPERT_RATE_BREAKER = 3 // 连续 3 位被限流 → 熔断,不再敲网关
+const EXPERT_PANEL_MAX_TOKENS = 2048 // 专家/路由单次调用的输出预算(推理模型的思考 token 也占这份额度,给可见四段意见留足余量)
+const EXPERT_PANEL_RETRY_MAX_TOKENS = 4096 // finish_reason=length 被截断时提高预算重试一次
+const EXPERT_PANEL_MIN_OUTPUT_CHARS = 8 // 专家最终输出的最低有效长度(拦掉「用户」这类极短残片)
+const EXPERT_PANEL_ERR_MAX = 120 // 失败原因截断上限(保留上游错误里的模型名等关键信息)
 
 function activeExpertMembers(pack) {
   if (!pack || !pack.manifest) return []
@@ -879,6 +883,25 @@ function panelPrompt(input, m, card) {
     "总字数控制在 300 字以内;没把握要写明:没把握或缺少依据时,在对应段落写明「没把握」并说明原因或待确认点。",
   ].join("\n")
 }
+/** 失败原因截断:上限内原样返回;超长时优先在空白/标点处断开,避免把英文模型名切成半截 */
+function clipErrText(s, max = EXPERT_PANEL_ERR_MAX) {
+  const str = String(s || "").trim()
+  if (str.length <= max) return str
+  const head = str.slice(0, max)
+  let cut = head.length
+  const minCut = Math.floor(max * 0.5)
+  const sep = Math.max(
+    head.lastIndexOf(" "), head.lastIndexOf("，"), head.lastIndexOf("、"),
+    head.lastIndexOf(","), head.lastIndexOf(";"), head.lastIndexOf("；"),
+    head.lastIndexOf(":"), head.lastIndexOf("："),
+  )
+  if (sep >= minCut) cut = sep
+  else {
+    const isWordChar = (ch) => !!ch && /[A-Za-z0-9_.\-]/.test(ch)
+    while (cut > minCut && isWordChar(str[cut - 1]) && isWordChar(str[cut])) cut -= 1
+  }
+  return str.slice(0, cut).replace(/[\s,，、;；:：]+$/, "") + "…"
+}
 /** 失败原因归类(短,给用户看) */
 function panelErrText(r) {
   const s = String((r && r.error) || "")
@@ -886,7 +909,7 @@ function panelErrText(r) {
   if (/timeout|超时|挂死/i.test(s)) return "响应超时"
   if (/ECONNREFUSED|fetch failed|连接失败|connect/i.test(s)) return "连接失败"
   if (!s.trim()) return "没有输出"
-  return s.slice(0, 60)
+  return clipErrText(s)
 }
 /** 直连 API 路由(会诊只走直连 API):校验 baseURL/apiKey/modelID/protocol,缺一项就不可用 */
 function directApiRoute(api, modelOverride) {
@@ -1016,8 +1039,9 @@ function createPanelBudget(userSignal, deadlineMs) {
     },
   }
 }
-/** 跑一位专家子 Agent:只走直连 API(不再走 ZCode/CLI/本地引擎底座);失败短重试一次(限流/已停止/已到总时限不重试) */
-async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null, parentBucket = null) {
+/** 跑一位专家子 Agent:只走直连 API(不再走 ZCode/CLI/本地引擎底座);失败短重试一次(限流/已停止/已到总时限不重试);
+ *  输出被 token 上限截断(finish_reason=length 等)不算成功:提高 max_tokens 再试一次,仍不完整按失败处理 */
+async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null, parentBucket = null, minChars = EXPERT_PANEL_MIN_OUTPUT_CHARS) {
   const own = makeUsageBucket()
   const finish = (out, err) => {
     if (parentBucket) mergeUsageBucket(parentBucket, own)
@@ -1029,29 +1053,37 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
     if (budget.isDeadline()) return "会诊总时限已到"
     return "响应超时"
   }
-  const attempt = async () => {
+  const attempt = async (maxTokens) => {
     if (budget.signal.aborted || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) return { out: "", err: errText() }
     let c
     try {
-      c = await providerChat(route, prompt, timeoutSec * 1000, 700, budget.signal, budget)
+      c = await providerChat(route, prompt, timeoutSec * 1000, maxTokens, budget.signal, budget)
     } catch (e) {
       c = { ok: false, text: "", error: String((e && e.message) || e), usage: null }
     }
     recordCallUsage(own, c.usage, route.modelID)
-    if (c.ok && String(c.text || "").trim()) return { out: String(c.text).trim(), err: "" }
+    if (c.truncated) return { out: "", err: "专家输出被截断", truncated: true }
+    if (c.ok) {
+      const out = String(c.text || "").trim()
+      if (minChars > 0 && [...out].length < minChars) return { out: "", err: "专家输出过短" }
+      return { out, err: "" }
+    }
     let err = panelErrText({ error: c.error })
     if (budget.isUserStopped()) err = "用户已停止"
     else if (budget.isDeadline() || c.error === "会诊总时限已到") err = "会诊总时限已到"
     else if (c.error === "任务已停止") err = "任务已停止"
     return { out: "", err }
   }
-  let r = await attempt()
-  // 短重试一次:限流交给熔断、已停止/已到总时限不再敲;等待可被停止/总截止中断,且受剩余预算约束
+  let r = await attempt(EXPERT_PANEL_MAX_TOKENS)
   const waitLeft = budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS
-  if (!r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && r.err !== "会诊总时限已到" && !budget.signal.aborted && waitLeft > 0) {
+  if (!r.out && r.truncated && !budget.signal.aborted && waitLeft > 0) {
+    // 截断:提高预算立刻重试一次,给推理思考留余量、保证可见四段意见完整
+    if (budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) r = await attempt(EXPERT_PANEL_RETRY_MAX_TOKENS)
+  } else if (!r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && r.err !== "会诊总时限已到" && !budget.signal.aborted && waitLeft > 0) {
+    // 短重试一次:限流交给熔断、已停止/已到总时限不再敲;等待可被停止/总截止中断,且受剩余预算约束
     const waitMs = Math.min(EXPERT_PANEL_RETRY_MS, waitLeft)
     if (waitMs > 0) await panelSleep(waitMs, budget.signal)
-    if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) r = await attempt()
+    if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) r = await attempt(EXPERT_PANEL_MAX_TOKENS)
   }
   return finish(r.out, r.err)
 }
@@ -1158,7 +1190,7 @@ async function runExpertPanel(text, signal, taskId, ownerToken, recent = []) {
     // 主脑路由:先判断本轮召集哪几位(45s 单次超时,但不超过总截止剩余时间;路由失败退关键词兜底)
     let rr = null
     if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) {
-      rr = await runPanelAgent(routerPrompt(consultInput, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket)
+      rr = await runPanelAgent(routerPrompt(consultInput, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket, 0)
     }
     let pickedIds = parseRouterIds(rr && rr.out, members)
     const routedOk = pickedIds !== null
@@ -1406,9 +1438,19 @@ function validateApiFields(baseURL, apiKey, modelID) {
 
 /** 按协议构造连接测试请求;OpenAI 系 POST /chat/completions,Anthropic POST /v1/messages,Google 原生 */
 
-function friendlyApiError(status, msg) {
+function friendlyApiError(status, msg, modelID = "") {
   if (status === 401 || status === 403) return `服务拒绝访问(HTTP ${status}):密钥大概率不对或没有权限 → ${msg}`
-  if (status === 404) return `接口不存在(HTTP 404):确认 Base URL 是否正确(通常以 /v1 结尾) → ${msg}`
+  if (status === 404) {
+    const m = String(msg || "")
+    // 404 不一定是接口路径错:上游明确说模型不存在/找不到(或错误里点名了本次模型)时按「模型名不对」提示
+    const asksModel = /model|模型/i.test(m)
+    const saysMissing = /not[\s_-]*found|not\s*exist|does\s*not\s*exist|不存在|未找到|unknown|invalid|unsupported|无效|不支持/i.test(m)
+    const hitModelId = !!modelID && m.includes(modelID)
+    if (asksModel && (saysMissing || hitModelId)) {
+      return `模型不存在或模型名不对(HTTP 404):确认模型名(Model ID)是否填对 → ${m}`
+    }
+    return `接口不存在(HTTP 404):确认 Base URL 是否正确(通常以 /v1 结尾) → ${msg}`
+  }
   if (status === 429) return `服务限流/额度不足(HTTP 429) → ${msg}`
   return `服务返回错误(HTTP ${status}) → ${msg}`
 }
@@ -1431,7 +1473,7 @@ async function requestAndJudge(url, headers, body, timeoutMs, modelID) {
     const replyText = j?.choices?.[0]?.message?.content || j?.content?.[0]?.text || j?.candidates?.[0]?.content?.parts?.[0]?.text || ""
     const errMsg = j?.error?.message || j?.error?.type || (Array.isArray(j) ? "" : "")
     if (res.ok && (replyText || j)) return { ok: true, model: j?.model || modelID }
-    return { ok: false, status: res.status, error: friendlyApiError(res.status, String(errMsg || text.slice(0, 200) || "空响应")) }
+    return { ok: false, status: res.status, error: friendlyApiError(res.status, String(errMsg || text.slice(0, 200) || "空响应"), modelID) }
   } catch (e) {
     return {
       ok: false,
@@ -1463,7 +1505,7 @@ async function testProviderStream({ url, headers, body }, timeoutMs) {
       let j = null
       try { j = JSON.parse(raw) } catch {}
       const errMsg = j?.error?.message || j?.error?.type || ""
-      return { ok: false, status: res.status, error: friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应")) }
+      return { ok: false, status: res.status, error: friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应"), String(body?.model || "")) }
     }
     let content = "", model = null, sawSSE = false
     for (const line of raw.split("\n")) {
@@ -1480,7 +1522,7 @@ async function testProviderStream({ url, headers, body }, timeoutMs) {
       if (delta?.content) content += delta.content
       else if (delta?.reasoning_content) content += delta.reasoning_content
       if (j?.error) {
-        return { ok: false, status: res.status, error: friendlyApiError(res.status, String(j.error?.message || j.error?.type || "流内错误")) }
+        return { ok: false, status: res.status, error: friendlyApiError(res.status, String(j.error?.message || j.error?.type || "流内错误"), String(body?.model || "")) }
       }
       if (content) break
     }
@@ -1604,10 +1646,28 @@ function chatUsageOf(protocol, j) {
   return { input, output: Math.max(0, completion - reasoning), reasoning }
 }
 
-/** SSE 聚合:openai 兼容流式帧里取正文(含推理模型的 reasoning_content 兜底)与 usage(帧里带了就解析) */
+/** 解析各协议响应里的结束原因并归一化成小写(OpenAI finish_reason、Anthropic stop_reason、Google finishReason) */
+function chatFinishReasonOf(protocol, j) {
+  if (!j || typeof j !== "object") return ""
+  if (protocol === "anthropic") return String(j.stop_reason || "").trim().toLowerCase()
+  if (protocol === "google") {
+    const c = Array.isArray(j.candidates) ? j.candidates[0] : null
+    return String((c && c.finishReason) || "").trim().toLowerCase()
+  }
+  const c = Array.isArray(j.choices) ? j.choices[0] : null
+  return String((c && (c.finish_reason || c.stop_reason)) || "").trim().toLowerCase()
+}
+/** 结束原因是否表示输出被 token 上限截断(length / max_tokens / max_output_tokens) */
+function isTruncatedFinish(reason) {
+  const r = String(reason || "").trim().toLowerCase()
+  return r === "length" || r === "max_tokens" || r === "max_output_tokens"
+}
+
+/** SSE 聚合:openai 兼容流式帧里只取正文 content(推理模型的 reasoning_content 是思考过程,不算专家意见)与 usage/finish_reason */
 function sseParse(raw, protocol = "openai") {
   let content = ""
   let usage = null
+  let finishReason = ""
   for (const line of String(raw).split("\n")) {
     const t = line.trim()
     if (!t.startsWith("data:")) continue
@@ -1615,20 +1675,22 @@ function sseParse(raw, protocol = "openai") {
     if (!payload || payload === "[DONE]") continue
     let j = null
     try { j = JSON.parse(payload) } catch { continue }
-    const delta = j?.choices?.[0]?.delta
+    const choice = Array.isArray(j?.choices) ? j.choices[0] : null
+    const delta = choice?.delta
     if (delta?.content) content += delta.content
-    else if (delta?.reasoning_content && !content) content += delta.reasoning_content
+    if (choice && choice.finish_reason) finishReason = String(choice.finish_reason).trim().toLowerCase()
     const u = chatUsageOf(protocol, j)
     if (u) usage = u
   }
-  return { text: content, usage }
+  return { text: content, usage, finishReason }
 }
 
 /** 直连一套 API 取一段文本回复(专家会诊用)。
  *  每次尝试(非流式 / 流式兜底)新建独立 AbortController 与定时器,按总截止剩余预算重算超时;
  *  outerSignal 是总停止信号(用户停止或会诊总截止),budget 提供原因判定与 deadlineAt。
- *  返回 { ok, text, error, usage };usage 拿不到时为 null。 */
-async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700, outerSignal, budget = null) {
+ *  返回 { ok, text, error, usage, finishReason?, truncated? };usage 拿不到时为 null。
+ *  结束原因为截断(length/max_tokens 等)时不算成功:ok=false, error="专家输出被截断", truncated=true。 */
+async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPERT_PANEL_MAX_TOKENS, outerSignal, budget = null) {
   const { url, headers, body } = buildChatRequest(api, promptText, maxTokens)
   const protocol = api.protocol || "openai"
   const streamable = protocol !== "anthropic" && protocol !== "google"
@@ -1674,8 +1736,8 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700,
   const httpErrText = (res, raw) => {
     let j = null
     try { j = JSON.parse(raw) } catch {}
-    const errMsg = j?.error?.message || j?.error?.type || ""
-    return friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应"))
+    const errMsg = j?.error?.message || j?.error?.code || j?.error?.type || ""
+    return friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应"), api.modelID)
   }
   const streamFallback = async () => {
     if (!canFallback()) return null
@@ -1690,7 +1752,9 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700,
       try { j2 = JSON.parse(raw2) } catch {}
       return { ok: false, text: "", error: httpErrText(r2, raw2), usage: parsed.usage || chatUsageOf("openai", j2) || null }
     }
-    if (parsed.text.trim()) return { ok: true, text: parsed.text.trim(), usage: parsed.usage || null }
+    const text2 = String(parsed.text || "").trim()
+    if (isTruncatedFinish(parsed.finishReason)) return { ok: false, text: text2, error: "专家输出被截断", usage: parsed.usage || null, finishReason: parsed.finishReason, truncated: true }
+    if (text2) return { ok: true, text: text2, usage: parsed.usage || null, finishReason: parsed.finishReason || "" }
     return { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: parsed.usage || null }
   }
   try {
@@ -1722,15 +1786,20 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = 700,
     let j = null
     try { j = JSON.parse(raw) } catch {}
     const usage = chatUsageOf(protocol, j)
-    const text = j?.choices?.[0]?.message?.content
+    const finishReason = chatFinishReasonOf(protocol, j)
+    const text = String(
+      j?.choices?.[0]?.message?.content
       || j?.content?.[0]?.text
       || j?.candidates?.[0]?.content?.parts?.[0]?.text
       || ""
-    if (String(text).trim()) return { ok: true, text: String(text).trim(), usage: usage || null }
+    ).trim()
+    // 命中 token 上限导致句中截断:不算成功,交给上层提高预算重试或按失败处理
+    if (isTruncatedFinish(finishReason)) return { ok: false, text, error: "专家输出被截断", usage: usage || null, finishReason, truncated: true }
+    if (text) return { ok: true, text, usage: usage || null, finishReason }
     // ② 有的中转只在流式下出内容:仅在外层未停止且剩余足够时换新 ctrl 流式兜底
     if (canFallback()) {
       const s2 = await streamFallback()
-      if (s2 && s2.ok) return s2
+      if (s2 && (s2.ok || s2.truncated)) return s2
     }
     return { ok: false, text: "", error: "服务商返回了空内容", usage: usage || null }
   } catch (e) {
