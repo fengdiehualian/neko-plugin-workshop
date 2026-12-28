@@ -833,11 +833,13 @@ const panelMsEnv = (key, def) => {
 const EXPERT_PANEL_CONCURRENCY = 2
 const EXPERT_PANEL_STAGGER_MS = panelMsEnv("WB_EXPERT_PANEL_STAGGER_MS", 2000)
 const EXPERT_PANEL_DEADLINE_MS = 90000 // 会诊总截止:到点取消在途调用,用已有意见继续主任务
-const EXPERT_PANEL_MIN_LEFT_MS = 500 // 剩余预算不足:不再派发新调用/不重试/不做流式兜底
+const EXPERT_PANEL_MIN_LEFT_MS = 500 // 剩余预算不足:不再派发新调用/不重试
 const panelDeadlineMs = () => panelMsEnv("WB_EXPERT_PANEL_DEADLINE_MS", panelMsEnv("WB_EXPERT_PANEL_BUDGET_MS", EXPERT_PANEL_DEADLINE_MS))
-const EXPERT_PANEL_TIMEOUT_SEC = panelMsEnv("WB_EXPERT_PANEL_TIMEOUT_SEC", 120)
+const EXPERT_PANEL_TIMEOUT_SEC = panelMsEnv("WB_EXPERT_PANEL_TIMEOUT_SEC", 40) // 专家单次超时上限 40 秒(按剩余预算计算)
+const EXPERT_STREAM_FALLBACK_RESERVE_MS = panelMsEnv("WB_EXPERT_PANEL_FALLBACK_RESERVE_MS", 15000) // 非流式超时给流式兜底预留的时间,也是发起兜底所需的最低剩余预算(默认 15 秒)
+const EXPERT_STREAM_FALLBACK_SAFETY_MS = 1000 // 非流式超时预留的安全余量:真实定时器会晚 1~2ms 触发,避免超时后剩余恰好不足 15 秒而跳过兜底
 const EXPERT_PANEL_RETRY_MS = panelMsEnv("WB_EXPERT_PANEL_RETRY_MS", 8000) // 成员失败后的短重试(上游限流不重试,交给熔断)
-const EXPERT_ROUTER_TIMEOUT_SEC = 45
+const EXPERT_ROUTER_TIMEOUT_SEC = 15 // 主脑选人单次最多 15 秒:超时/报错立即改用关键词选人,不重试、不走流式兜底
 const EXPERT_MAX_SELECTED = 5
 const EXPERT_PANEL_SUMMARY_MAX = 3000
 const EXPERT_RATE_BREAKER = 3 // 连续 3 位被限流 → 熔断,不再敲网关
@@ -1042,7 +1044,7 @@ function createPanelBudget(userSignal, deadlineMs) {
 }
 /** 跑一位专家子 Agent:只走直连 API(不再走 ZCode/CLI/本地引擎底座);失败短重试一次(限流/已停止/已到总时限不重试);
  *  输出被 token 上限截断(finish_reason=length 等)不算成功:提高 max_tokens 再试一次,仍不完整按失败处理 */
-async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null, parentBucket = null, minChars = EXPERT_PANEL_MIN_OUTPUT_CHARS) {
+async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_SEC, route = null, parentBucket = null, minChars = EXPERT_PANEL_MIN_OUTPUT_CHARS, opts = {}) {
   const own = makeUsageBucket()
   const finish = (out, err) => {
     if (parentBucket) mergeUsageBucket(parentBucket, own)
@@ -1058,7 +1060,7 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
     if (budget.signal.aborted || budget.remainingMs() <= EXPERT_PANEL_MIN_LEFT_MS) return { out: "", err: errText() }
     let c
     try {
-      c = await providerChat(route, prompt, timeoutSec * 1000, maxTokens, budget.signal, budget)
+      c = await providerChat(route, prompt, timeoutSec * 1000, maxTokens, budget.signal, budget, opts)
     } catch (e) {
       c = { ok: false, text: "", error: String((e && e.message) || e), usage: null }
     }
@@ -1076,6 +1078,7 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
     return { out: "", err }
   }
   let r = await attempt(EXPERT_PANEL_MAX_TOKENS)
+  if (opts && opts.noRetry) return finish(r.out, r.err)
   const waitLeft = budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS
   if (!r.out && r.truncated && !budget.signal.aborted && waitLeft > 0) {
     // 截断:提高预算立刻重试一次,给推理思考留余量、保证可见四段意见完整
@@ -1102,14 +1105,34 @@ function routerPrompt(input, members) {
 }
 function parseRouterIds(out, members) {
   if (!out) return null
-  const valid = new Set(members.map((m) => m.id))
+  const list = Array.isArray(members) ? members : []
+  const valid = new Set(list.map((m) => m.id))
+  // 名字→id:只认唯一对应一位专家的名字(重名视为认不出);id 精确匹配优先
+  const nameCount = new Map()
+  for (const m of list) {
+    const name = String(m && m.name != null ? m.name : "").trim()
+    if (name) nameCount.set(name, (nameCount.get(name) || 0) + 1)
+  }
+  const nameToId = new Map()
+  for (const m of list) {
+    const name = String(m && m.name != null ? m.name : "").trim()
+    if (name && nameCount.get(name) === 1) nameToId.set(name, m.id)
+  }
   const m = String(out).match(/\[[^\]]*\]/)
   if (!m) return null
   try {
     const arr = JSON.parse(m[0])
     if (!Array.isArray(arr)) return null
-    const ids = arr.map((x) => String(x).trim()).filter((x) => valid.has(x))
-    return Array.from(new Set(ids)).slice(0, EXPERT_MAX_SELECTED)
+    if (!arr.length) return [] // 明确返回空数组 = 主脑判断本轮无需会诊
+    const ids = []
+    for (const item of arr) {
+      const key = String(item == null ? "" : item).trim()
+      const id = valid.has(key) ? key : nameToId.get(key)
+      if (id) ids.push(id)
+    }
+    const uniq = Array.from(new Set(ids)).slice(0, EXPERT_MAX_SELECTED)
+    // 原数组非空但一个都认不出:返回 null 交给关键词兜底,不能当成「无需会诊」
+    return uniq.length ? uniq : null
   } catch {
     return null
   }
@@ -1188,10 +1211,10 @@ async function runExpertPanel(text, signal, taskId, ownerToken, recent = []) {
       if (budget.isDeadline()) return "会诊总时限已到"
       return "响应超时"
     }
-    // 主脑路由:先判断本轮召集哪几位(45s 单次超时,但不超过总截止剩余时间;路由失败退关键词兜底)
+    // 主脑路由:先判断本轮召集哪几位(15s 单次超时,不重试、不走流式兜底;超时/报错立即退关键词兜底)
     let rr = null
     if (!budget.signal.aborted && budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) {
-      rr = await runPanelAgent(routerPrompt(consultInput, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket, 0)
+      rr = await runPanelAgent(routerPrompt(consultInput, members), budget, EXPERT_ROUTER_TIMEOUT_SEC, routerRoute, panelBucket, 0, { noRetry: true, allowStreamFallback: false })
     }
     let pickedIds = parseRouterIds(rr && rr.out, members)
     const routedOk = pickedIds !== null
@@ -1715,10 +1738,11 @@ function sseParse(raw, protocol = "openai") {
  *  outerSignal 是总停止信号(用户停止或会诊总截止),budget 提供原因判定与 deadlineAt。
  *  返回 { ok, text, error, usage, finishReason?, truncated? };usage 拿不到时为 null。
  *  结束原因为截断(length/max_tokens 等)时不算成功:ok=false, error="专家输出被截断", truncated=true。 */
-async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPERT_PANEL_MAX_TOKENS, outerSignal, budget = null) {
+async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPERT_PANEL_MAX_TOKENS, outerSignal, budget = null, opts = {}) {
   const { url, headers, body } = buildChatRequest(api, promptText, maxTokens)
   const protocol = api.protocol || "openai"
   const streamable = protocol !== "anthropic" && protocol !== "google"
+  const allowStreamFallback = !opts || opts.allowStreamFallback !== false
   const deadlineAt = budget && budget.deadlineAt ? budget.deadlineAt : 0
   const userStopped = () => {
     if (budget && typeof budget.isUserStopped === "function") return budget.isUserStopped()
@@ -1731,13 +1755,18 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   const abortError = () => userStopped() ? "任务已停止" : (deadlineReached() ? "会诊总时限已到" : "响应超时")
   const stopped = () => userStopped() || deadlineReached() || !!(outerSignal && outerSignal.aborted)
   const remainingLeft = () => deadlineAt > 0 ? Math.max(0, deadlineAt - Date.now()) : Infinity
-  const canFallback = () => streamable && !stopped() && !(outerSignal && outerSignal.aborted) && remainingLeft() > EXPERT_PANEL_MIN_LEFT_MS
+  // 剩余不足 15 秒不再发起流式兜底;主脑路由等禁用兜底的调用直接关闭
+  const canFallback = () => allowStreamFallback && streamable && !stopped() && !(outerSignal && outerSignal.aborted) && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
   // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏
   const attempt = async (stream) => {
     if (stopped()) return { aborted: true, error: abortError(), usage: null }
     const left = remainingLeft()
     if (!(left > 0)) return { aborted: true, error: abortError(), usage: null }
-    const ms = Math.max(1, Math.min(timeoutMs, left === Infinity ? timeoutMs : left))
+    // 非流式尝试按剩余预算算超时并给流式兜底留时间(含安全余量,避免定时器抖动使超时后剩余不足 15 秒);
+    // 禁用兜底的调用(如选专家)不扣预留;剩余预算不够预留时兜底不会发起,直接用剩余预算
+    const fallbackReserve = EXPERT_STREAM_FALLBACK_RESERVE_MS + EXPERT_STREAM_FALLBACK_SAFETY_MS
+    const budgetLeft = !stream && allowStreamFallback && left > fallbackReserve ? left - fallbackReserve : left
+    const ms = Math.max(1, Math.min(timeoutMs, budgetLeft))
     const ctrl = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch {} }, ms)

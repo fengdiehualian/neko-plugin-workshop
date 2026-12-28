@@ -1,0 +1,636 @@
+import { afterEach, describe, expect, jest, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { buildConsultInput, formatConsultCard } from "../wb-agent-lib.mjs"
+
+// 阶段 1(流程)假时钟测试:
+//   A. 超时分配:选专家单次最多 15 秒、不重试、不走流式兜底;专家单次上限 40 秒并给流式兜底留时间;
+//      剩余不足 15 秒不再发起兜底;5 位专家总时长不超过 90 秒(当前并发 2,不提高并发)。
+//   B. 选人解析:名字唯一对应转 id;非空数组全认不出返回 null 走关键词兜底;只有明确 [] 才是无需会诊。
+// 做法:wb-studio.mjs 顶层直接 boot() 不能 import,这里按仓库既有做法把会诊相关的函数/常量原文抠出来,
+// 用 new Function 装进测试进程(源码逐字来自仓库),只替换外部依赖(fetch/process.env/console/专家包)。
+// 时间全部用 bun:test 的假时钟(jest.useFakeTimers + advanceTimersByTime),按默认值 15s / 40s / 90s 推进,
+// 不真的等待;process.env 传空对象,保证不会读到 WB_EXPERT_* 缩短值。所有密钥/上游响应都是假的,不发外网。
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const STUDIO_SRC = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+
+function indexOfOrThrow(needle: string, from = 0): number {
+  const i = STUDIO_SRC.indexOf(needle, from)
+  if (i < 0) throw new Error("wb-studio.mjs 里找不到源码片段:" + needle)
+  return i
+}
+
+function sliceRegion(from: string, to: string): string {
+  const i = indexOfOrThrow(from)
+  const j = indexOfOrThrow(to, i + from.length)
+  return STUDIO_SRC.slice(i, j)
+}
+
+/** 会诊时间常量区:从时间参数注释/panelMsEnv/并发常量中最早出现的位置,到 activeExpertMembers 之前 */
+function timingConstantsRegion(): string {
+  const hits = ["// 时间参数可用环境变量覆盖", "const panelMsEnv", "const EXPERT_PANEL_CONCURRENCY"]
+    .map((s) => STUDIO_SRC.indexOf(s))
+    .filter((i) => i >= 0)
+  if (!hits.length) throw new Error("wb-studio.mjs 里找不到会诊时间常量区")
+  const start = Math.min(...hits)
+  const end = indexOfOrThrow("function activeExpertMembers(")
+  return STUDIO_SRC.slice(start, end)
+}
+
+const PLACEHOLDER_LINE = STUDIO_SRC.split(/\r?\n/).find((l) => l.startsWith("const PLACEHOLDER = "))
+if (!PLACEHOLDER_LINE) throw new Error("wb-studio.mjs 里找不到 PLACEHOLDER 常量")
+
+// 被抠出来的函数会引用这些外部东西:按真实实现的语义给最小桩(不碰网络、不读真实配置)
+const PRELUDE = `
+const expertProgress = { taskId: "", phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [] }
+let expertProgressOwner = 0
+const config = { expertDisabled: [], expertModelMap: {}, expertMode: true }
+const apis = {
+  enabledId: "api_a",
+  items: [{ id: "api_a", name: "假上游", baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", models: ["fake-model"], protocol: "openai" }],
+}
+function enabledApi() { return apis.items.find((a) => a.id === apis.enabledId) || null }
+function publishExpertProgress() { return true }
+async function getExperts() { return packs }
+`
+
+const HARNESS_SOURCE = [
+  PRELUDE,
+  timingConstantsRegion(),
+  sliceRegion("function activeExpertMembers(", "async function runExpertPanel("),
+  sliceRegion("async function runExpertPanel(", "function panelBriefOf("),
+  sliceRegion("function pickExpertPack(", "function dropLeadExpertSettings("),
+  sliceRegion("const PROTOCOLS = {", "function writeProvider("),
+  PLACEHOLDER_LINE,
+  sliceRegion("function friendlyApiError(", "async function requestAndJudge("),
+  sliceRegion("function buildChatRequest(", "// ---------- 引擎全局 AGENTS.md"),
+  "return { runExpertPanel, runPanelAgent, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers }",
+].join("\n")
+
+type ExpertModule = {
+  runExpertPanel: (text: string, signal: AbortSignal | null, taskId?: string, ownerToken?: number, recent?: unknown[]) => Promise<any>
+  runPanelAgent: (prompt: string, budget: any, timeoutSec?: number, route?: any, parentBucket?: any, minChars?: number, opts?: any) => Promise<any>
+  createPanelBudget: (userSignal: AbortSignal | null, deadlineMs: number) => any
+  parseRouterIds: (out: string | null | undefined, members: any[]) => string[] | null
+  panelDeadlineMs: () => number
+  activeExpertMembers: (pack: any) => any[]
+}
+
+function loadExpertModule(fetchImpl: any, packs: any[]): ExpertModule {
+  const factory = new Function("fetch", "process", "console", "buildConsultInput", "formatConsultCard", "packs", HARNESS_SOURCE)
+  return factory(
+    fetchImpl,
+    { env: {} }, // 默认值:15s / 40s / 90s,不受 WB_EXPERT_* 环境变量影响
+    { warn() {}, log() {}, error() {} },
+    buildConsultInput,
+    formatConsultCard,
+    packs,
+  ) as ExpertModule
+}
+
+const PACK = {
+  id: "neko-plugin-ops",
+  problems: [],
+  manifest: {
+    agentName: "neko-plugin-ops-team-lead",
+    teamInfo: { leadAgent: "neko-plugin-ops-team-lead" },
+    members: [
+      { id: "neko-plugin-ops-team-lead", role: "lead", displayName: { zh: "云朵(主理人)" }, profession: { zh: "交付总监" } },
+      { id: "neko-plugin-dev", displayName: { zh: "云雨" }, profession: { zh: "插件开发工程师" } },
+      { id: "neko-tdd", displayName: { zh: "云测" }, profession: { zh: "测试驱动工程师" } },
+      { id: "neko-architect", displayName: { zh: "云远" }, profession: { zh: "架构设计师" } },
+      { id: "neko-simplifier", displayName: { zh: "云简" }, profession: { zh: "极简工程师" } },
+      { id: "neko-reviewer", displayName: { zh: "云严" }, profession: { zh: "代码审查师" } },
+      { id: "neko-skill-ops", displayName: { zh: "云技" }, profession: { zh: "技能运营师" } },
+      { id: "neko-planner", displayName: { zh: "云问" }, profession: { zh: "规划顾问" } },
+      { id: "neko-reliability", displayName: { zh: "云稳" }, profession: { zh: "运维与可靠性工程师" } },
+      { id: "neko-security", displayName: { zh: "云安" }, profession: { zh: "安全工程师" } },
+    ],
+  },
+  cards: {},
+}
+
+const NAME_TO_ID: Record<string, string> = {
+  "云雨": "neko-plugin-dev",
+  "云测": "neko-tdd",
+  "云远": "neko-architect",
+  "云简": "neko-simplifier",
+  "云严": "neko-reviewer",
+  "云技": "neko-skill-ops",
+  "云问": "neko-planner",
+  "云稳": "neko-reliability",
+  "云安": "neko-security",
+}
+
+type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number }
+type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream"
+type PanelCfg = { mode: PanelMode; delayMs?: number }
+type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string }
+
+/** 本地假上游(不建真实服务):按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式 */
+function createFakeUpstream() {
+  const calls: Call[] = []
+  let router: RouterCfg = { mode: "reply", reply: "[]" }
+  let defaultPanel: PanelCfg = { mode: "ok" }
+  let panels: Record<string, PanelCfg> = {}
+  const chatJson = (content: string) => ({
+    choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
+  })
+  const jsonRes = (status: number, obj: unknown) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() { return JSON.stringify(obj) },
+  })
+  const sseRes = (content: string) => ({
+    ok: true,
+    status: 200,
+    async text() {
+      const frames: string[] = []
+      for (const ch of content.match(/.{1,4}/g) || [content]) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
+      frames.push(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }))
+      return frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n"
+    },
+  })
+  const fetchImpl = (_url: string, init: any) => {
+    const body = JSON.parse(String(init?.body || "{}"))
+    const prompt = String(body?.messages?.[0]?.content || "")
+    const stream = body?.stream === true
+    const isRouter = prompt.includes("主脑调度器")
+    let id = "router"
+    if (!isRouter) {
+      const m = prompt.match(/你是「([^」]+)」/)
+      const name = m ? m[1] : ""
+      id = NAME_TO_ID[name] || name
+    }
+    calls.push({ kind: isRouter ? "router" : "panel", id, stream, at: Date.now(), prompt })
+    const cfg: RouterCfg | PanelCfg = isRouter ? router : (panels[id] || defaultPanel)
+    const signal: AbortSignal | undefined = init?.signal
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer: any = null
+      const cleanup = () => {
+        if (timer != null) clearTimeout(timer)
+        if (signal) signal.removeEventListener("abort", onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        const err = new Error("The operation was aborted")
+        err.name = "AbortError"
+        reject(err)
+      }
+      if (signal) {
+        if (signal.aborted) { onAbort(); return }
+        signal.addEventListener("abort", onAbort, { once: true })
+      }
+      const finish = (res: any) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(res)
+      }
+      const respond = () => {
+        if (settled) return
+        if (isRouter) {
+          const r = router
+          if (r.mode === "hang") return
+          if (r.mode === "error") return finish(jsonRes(r.status || 500, { error: { message: "fake router error" } }))
+          const text = r.reply || ""
+          return finish(stream ? sseRes(text) : jsonRes(200, chatJson(text)))
+        }
+        const p = panels[id] || defaultPanel
+        if (p.mode === "hang") return
+        if (p.mode === "streamHang") {
+          if (stream) return
+          return finish(jsonRes(200, chatJson("")))
+        }
+        if (p.mode === "streamOnly") {
+          if (!stream) return
+          return finish(sseRes("专家意见:" + id))
+        }
+        if (p.mode === "empty") return finish(stream ? sseRes("") : jsonRes(200, chatJson("")))
+        if (p.mode === "emptyNonStream") {
+          return finish(stream ? sseRes("专家意见:" + id) : jsonRes(200, chatJson("")))
+        }
+        return finish(stream ? sseRes("专家意见:" + id) : jsonRes(200, chatJson("专家意见:" + id)))
+      }
+      const delay = Number((cfg as any).delayMs || 0)
+      if (delay > 0) timer = setTimeout(respond, delay)
+      else respond()
+    })
+  }
+  return {
+    fetchImpl,
+    calls,
+    callsOf(kind: "router" | "panel") { return calls.filter((c) => c.kind === kind) },
+    setRouter(cfg: RouterCfg) { router = cfg },
+    setDefaultPanel(cfg: PanelCfg) { defaultPanel = cfg },
+    setPanel(id: string, cfg: PanelCfg) { panels[id] = cfg },
+  }
+}
+type FakeUpstream = ReturnType<typeof createFakeUpstream>
+
+const T0 = 1_760_000_000_000
+
+async function flushMicrotasks(n = 100) {
+  for (let i = 0; i < n; i++) await Promise.resolve()
+}
+
+/** 假时钟推进到绝对时刻(毫秒),并清空微任务队列 */
+async function advanceTo(targetTime: number) {
+  const delta = targetTime - Date.now()
+  if (delta < 0) throw new Error("假时钟不能倒流:当前 " + Date.now() + " 目标 " + targetTime)
+  if (delta > 0) jest.advanceTimersByTime(delta)
+  await flushMicrotasks()
+}
+
+/** 按假时钟小步推进,直到 promise 落定;绝不真的 sleep */
+async function settleWithClock<T>(p: Promise<T>, maxMs = 90_000, stepMs = 50): Promise<T> {
+  let done = false
+  let failed: unknown
+  let value: T | undefined
+  p.then((v) => { done = true; value = v }, (e) => { done = true; failed = e })
+  await flushMicrotasks()
+  const started = Date.now()
+  while (!done && Date.now() - started < maxMs) {
+    const left = maxMs - (Date.now() - started)
+    jest.advanceTimersByTime(Math.min(stepMs, left))
+    await flushMicrotasks()
+  }
+  if (!done) throw new Error("假时钟推进 " + maxMs + "ms 后仍未结束")
+  if (failed) throw failed
+  return value as T
+}
+
+async function withPanelRun(fn: (ctx: { up: FakeUpstream; mod: ExpertModule; ctrl: AbortController; startedAt: number }) => Promise<void>) {
+  jest.useFakeTimers()
+  jest.setSystemTime(T0)
+  const up = createFakeUpstream()
+  const mod = loadExpertModule(up.fetchImpl, [PACK])
+  const ctrl = new AbortController()
+  try {
+    await fn({ up, mod, ctrl, startedAt: T0 })
+  } finally {
+    // 失败时也别留下挂起的假定时器/未落定的 promise
+    ctrl.abort()
+    await flushMicrotasks()
+    jest.useRealTimers()
+  }
+}
+
+afterEach(() => {
+  jest.useRealTimers()
+})
+
+// ---------------------------------------------------------------- A. 超时分配
+
+describe("阶段1-A 超时分配(假时钟 + 默认 15s / 40s / 90s)", () => {
+  test("选专家挂住:15 秒超时后立即改关键词选人,不重试不兜底,专家照常跑完", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "hang" })
+      up.setDefaultPanel({ mode: "ok" })
+      const p = mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-a1", 1)
+      let settled = false
+      p.then(() => { settled = true })
+
+      await flushMicrotasks()
+      expect(up.callsOf("router").length, "启动后应立即发出主脑路由请求").toBe(1)
+      expect(up.callsOf("panel").length).toBe(0)
+
+      await advanceTo(startedAt + 14_999)
+      expect(up.callsOf("router").length, "15 秒内主脑路由不应重试").toBe(1)
+      expect(up.callsOf("router").filter((c) => c.stream).length, "路由不应走流式兜底").toBe(0)
+      expect(settled).toBe(false)
+
+      await advanceTo(startedAt + 15_000)
+      expect(up.callsOf("router").length, "路由 15 秒超时后应立刻放弃,不重试、不走流式兜底").toBe(1)
+      expect(up.callsOf("router").filter((c) => c.stream).length).toBe(0)
+
+      await advanceTo(startedAt + 17_000)
+      const panelCalls = up.callsOf("panel")
+      expect(panelCalls.length, "路由 15 秒超时后应立即改关键词选人,错峰 2 秒后派发专家").toBeGreaterThan(0)
+      expect(panelCalls.some((c) => c.id === "neko-tdd"), "关键词「测试/用例」应选中 neko-tdd").toBe(true)
+
+      const r = await settleWithClock(p)
+      expect(Date.now() - startedAt, "选专家挂住也不能拖过 90 秒总截止").toBeLessThanOrEqual(90_000)
+      expect(r.status).toBe("ok")
+      expect(r.routed, "走关键词兜底时 routed 应为 false").toBe(false)
+      expect(r.selected).toBeGreaterThanOrEqual(1)
+      expect(r.done).toBe(r.selected)
+      expect(r.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      expect(r.members.filter((m: any) => m.status === "unselected").every((m: any) => m.err === "本次未召集(关键词兜底)")).toBe(true)
+      expect(up.callsOf("router").length, "整个会诊过程中主脑路由只应请求一次").toBe(1)
+      expect(up.callsOf("router").filter((c) => c.stream).length).toBe(0)
+    })
+  })
+
+  test("选专家报错(HTTP 500):立即改关键词选人,不等 8 秒短重试、不走流式兜底", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "error", status: 500 })
+      up.setDefaultPanel({ mode: "ok" })
+      const p = mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-a1b", 1)
+      await flushMicrotasks()
+      expect(up.callsOf("router").length).toBe(1)
+
+      // 固定 2 秒错峰后:关键词选中的专家应已派发;当前实现会先等 8 秒短重试再打一次路由
+      await advanceTo(startedAt + 2_000)
+      expect(up.callsOf("router").length, "路由报错不应重试").toBe(1)
+      expect(up.callsOf("router").filter((c) => c.stream).length, "路由报错不应走流式兜底").toBe(0)
+      expect(up.callsOf("panel").some((c) => c.id === "neko-tdd"), "路由报错后应立即改关键词选人,2 秒错峰后派发专家").toBe(true)
+
+      const r = await settleWithClock(p)
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      expect(r.status).toBe("ok")
+      expect(r.routed).toBe(false)
+      expect(r.done).toBe(r.selected)
+    })
+  })
+
+  test("专家非流式挂住:40 秒超时后仍留足 15 秒预算,走到流式兜底并成功", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd"]) })
+      up.setPanel("neko-tdd", { mode: "streamOnly" })
+      const p = mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-a2", 1)
+      const nonStream = () => up.callsOf("panel").filter((c) => !c.stream)
+      const stream = () => up.callsOf("panel").filter((c) => c.stream)
+
+      await flushMicrotasks()
+      await advanceTo(startedAt + 2_000)
+      expect(nonStream().length, "错峰 2 秒后应发出专家非流式请求").toBe(1)
+      expect(stream().length).toBe(0)
+
+      await advanceTo(startedAt + 41_999)
+      expect(nonStream().length, "非流式 40 秒上限内不应重发").toBe(1)
+      expect(stream().length, "非流式 40 秒还没到点,不应提前兜底").toBe(0)
+
+      await advanceTo(startedAt + 42_000)
+      expect(stream().length, "非流式挂满 40 秒后应换新 AbortController 走流式兜底(此时剩余 48 秒)").toBe(1)
+      expect(nonStream().length).toBe(1)
+
+      const r = await settleWithClock(p)
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      expect(r.status).toBe("ok")
+      expect(r.done).toBe(1)
+      expect(r.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+    })
+  })
+
+  test("剩余不足 15 秒:不再发起流式兜底(默认 90 秒总截止,假时钟推进到只剩 10 秒)", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: "[]" })
+      up.setDefaultPanel({ mode: "emptyNonStream" })
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        expect(mod.panelDeadlineMs(), "总截止默认应为 90 秒").toBe(90_000)
+        jest.advanceTimersByTime(80_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(10_000)
+
+        const route = { baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", protocol: "openai", apiId: "api_a", apiName: "假上游" }
+        const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, route)
+        const r = await settleWithClock(p, 20_000)
+        expect(up.callsOf("panel").filter((c) => c.stream).length, "剩余 10 秒(<15 秒)不应发起流式兜底").toBe(0)
+        expect(r.out, "剩余不足 15 秒时不能靠兜底拿到意见").toBe("")
+        expect(r.err).toBeTruthy()
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("5 位专家全部挂住:假时钟默认值下总时长不超过 90 秒,到点取消在途调用", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd", "neko-security", "neko-plugin-dev", "neko-architect", "neko-reviewer"]) })
+      up.setDefaultPanel({ mode: "hang" })
+      const p = mod.runExpertPanel("全面检查", ctrl.signal, "task-a4a", 1)
+      const r = await settleWithClock(p, 90_000)
+      const elapsed = Date.now() - startedAt
+      expect(elapsed, "5 位专家全部挂住时总时长也不能超过 90 秒").toBeLessThanOrEqual(90_000)
+      expect(r.ms).toBeLessThanOrEqual(90_000)
+      expect(r.selected).toBe(5)
+      expect(r.done).toBe(0)
+      expect(r.failed).toBe(5)
+    })
+  })
+
+  test("5 位专家非流式都挂住:假时钟默认值下 90 秒内仍能靠流式兜底跑完部分专家,总时长不超过 90 秒", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd", "neko-security", "neko-plugin-dev", "neko-architect", "neko-reviewer"]) })
+      up.setDefaultPanel({ mode: "streamOnly" })
+      const p = mod.runExpertPanel("全面检查", ctrl.signal, "task-a4b", 1)
+      const r = await settleWithClock(p, 90_000)
+      const elapsed = Date.now() - startedAt
+      expect(elapsed, "5 位专家分批跑最坏耗时也不能超过 90 秒").toBeLessThanOrEqual(90_000)
+      expect(r.ms).toBeLessThanOrEqual(90_000)
+      expect(r.selected).toBe(5)
+      expect(r.done, "首轮并发的 2 位专家应在 40 秒超时后靠流式兜底拿到意见").toBeGreaterThanOrEqual(2)
+      expect(up.callsOf("panel").filter((c) => c.stream).length, "应有专家从非流式走到流式兜底").toBeGreaterThanOrEqual(2)
+      expect(r.done + r.failed).toBe(5)
+      expect(up.callsOf("panel").every((c) => c.at - startedAt <= 90_000), "90 秒后不应再发起新的专家请求").toBe(true)
+    })
+  })
+
+  test("被预留裁剪的非流式超时遇真实定时器晚 2ms 触发:仍留够 15 秒走流式兜底(第 2 批边界)", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      up.setPanel("neko-tdd", { mode: "streamOnly" })
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        // 假时钟推进到剩余 46 秒:非流式超时会被预留裁剪为 min(40s, 46s - 15s - 安全余量)
+        jest.advanceTimersByTime(44_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(46_000)
+        // 模拟真实定时器晚 2ms 触发:本次调用内新建的定时器统一延后 2ms(总截止定时器已在上面建好,不受影响)
+        const origSetTimeout = globalThis.setTimeout
+        globalThis.setTimeout = ((fn: any, ms?: number, ...args: any[]) => origSetTimeout(fn, (Number(ms) || 0) + 2, ...args)) as any
+        try {
+          const route = { baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", protocol: "openai", apiId: "api_a", apiName: "假上游" }
+          const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, route)
+          await flushMicrotasks()
+          expect(up.callsOf("panel").filter((c) => !c.stream).length).toBe(1)
+          // 预留 15s + 1s 安全余量:非流式应在 30 秒超时(不是 31 秒),超时后剩余 16 秒 ≥ 15 秒
+          await advanceTo(startedAt + 73_999)
+          expect(up.callsOf("panel").filter((c) => c.stream).length, "非流式应提前 1 秒让出安全余量").toBe(0)
+          await advanceTo(startedAt + 74_002)
+          expect(up.callsOf("panel").filter((c) => c.stream).length, "定时器晚 2ms 触发后剩余 15998ms 仍 ≥ 15 秒,应走流式兜底").toBe(1)
+          const r = await settleWithClock(p, 20_000)
+          expect(r.out).toContain("专家意见:neko-tdd")
+          expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+        } finally {
+          globalThis.setTimeout = origSetTimeout
+        }
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("选专家禁用流式兜底:不扣 15 秒预留,剩余 20 秒仍用满 15 秒额度", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      up.setRouter({ mode: "hang" })
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(70_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(20_000)
+        const route = { baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", protocol: "openai", apiId: "api_a", apiName: "假上游" }
+        const p = mod.runPanelAgent("你是专家会诊的主脑调度器。只输出一个 JSON 数组。", budget, 15, route, null, 0, { noRetry: true, allowStreamFallback: false })
+        let settled = false
+        p.then(() => { settled = true })
+        await flushMicrotasks()
+        expect(up.callsOf("router").length).toBe(1)
+        await advanceTo(startedAt + 84_999)
+        expect(settled, "剩余 20 秒时选专家应拿满 15 秒,不能被扣掉 15 秒预留").toBe(false)
+        expect(up.callsOf("router").filter((c) => c.stream).length).toBe(0)
+        await advanceTo(startedAt + 85_000)
+        const r = await p
+        expect(r.out).toBe("")
+        expect(r.err).toBeTruthy()
+        expect(up.callsOf("router").length, "选专家不重试、不走流式兜底").toBe(1)
+        expect(up.callsOf("router").filter((c) => c.stream).length).toBe(0)
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+})
+
+// ---------------------------------------------------------------- B. 选人解析
+
+describe("阶段1-B 选人解析(parseRouterIds)", () => {
+  const mod = loadExpertModule(() => { throw new Error("parseRouterIds 不应发请求") }, [PACK])
+  const members = mod.activeExpertMembers(PACK)
+
+  test("id 列表:精确 id 原样返回", () => {
+    expect(mod.parseRouterIds('["neko-tdd","neko-security"]', members)).toEqual(["neko-tdd", "neko-security"])
+  })
+
+  test("名字列表:唯一对应的专家名字转成 id", () => {
+    expect(mod.parseRouterIds('["云测","云安"]', members)).toEqual(["neko-tdd", "neko-security"])
+  })
+
+  test("混合列表:id 与名字都能识别,名字转成 id", () => {
+    expect(mod.parseRouterIds('["neko-tdd","云安"]', members)).toEqual(["neko-tdd", "neko-security"])
+  })
+
+  test("名字前后空白:trim 后唯一对应也能转成 id", () => {
+    expect(mod.parseRouterIds('[" 云测 "]', members)).toEqual(["neko-tdd"])
+  })
+
+  test("名字与 id 重复:去重后只保留一个", () => {
+    expect(mod.parseRouterIds('["云测","neko-tdd"]', members)).toEqual(["neko-tdd"])
+  })
+
+  test("非空数组里混入认不出的项:忽略认不出的,保留能认出的", () => {
+    expect(mod.parseRouterIds('["查无此人","云测"]', members)).toEqual(["neko-tdd"])
+  })
+
+  test("非空数组但一个都认不出:返回 null(走关键词兜底),不能当成空数组", () => {
+    expect(mod.parseRouterIds('["查无此人"]', members)).toBeNull()
+    expect(mod.parseRouterIds('["查无此人","路人甲"]', members)).toBeNull()
+  })
+
+  test("明确返回空数组:才是「无需会诊」,返回空数组而不是 null", () => {
+    expect(mod.parseRouterIds("[]", members)).toEqual([])
+  })
+
+  test("重名专家无法唯一对应:不映射,视为认不出(返回 null)", () => {
+    const dup = [{ id: "neko-tdd", name: "云测", role: "" }, { id: "neko-security", name: "云测", role: "" }]
+    expect(mod.parseRouterIds('["云测"]', dup)).toBeNull()
+    expect(mod.parseRouterIds('["云测","neko-tdd"]', dup)).toEqual(["neko-tdd"])
+  })
+
+  test("6 个名字仍截断为最多 5 位", () => {
+    expect(mod.parseRouterIds('["云测","云安","云远","云简","云严","云技"]', members))
+      .toEqual(["neko-tdd", "neko-security", "neko-architect", "neko-simplifier", "neko-reviewer"])
+  })
+
+  test("非 JSON / 没有方括号 / 空输出:返回 null", () => {
+    expect(mod.parseRouterIds("抱歉,这次不输出 JSON", members)).toBeNull()
+    expect(mod.parseRouterIds("", members)).toBeNull()
+    expect(mod.parseRouterIds(null, members)).toBeNull()
+  })
+})
+
+describe("阶段1-B 选人解析(会诊流程:名字/混合/全部无效/空数组)", () => {
+  async function runQuick(routerReply: string, text: string) {
+    jest.useFakeTimers()
+    jest.setSystemTime(T0)
+    const up = createFakeUpstream()
+    const mod = loadExpertModule(up.fetchImpl, [PACK])
+    const ctrl = new AbortController()
+    try {
+      up.setRouter({ mode: "reply", reply: routerReply })
+      up.setDefaultPanel({ mode: "ok" })
+      const p = mod.runExpertPanel(text, ctrl.signal, "task-b", 1)
+      const r = await settleWithClock(p, 30_000)
+      return { r, panelIds: up.callsOf("panel").map((c) => c.id) }
+    } finally {
+      ctrl.abort()
+      await flushMicrotasks()
+      jest.useRealTimers()
+    }
+  }
+
+  test("主脑返回 id 列表:照常召集(routed=true)", async () => {
+    const { r, panelIds } = await runQuick(JSON.stringify(["neko-tdd"]), "帮我看看")
+    expect(r.status).toBe("ok")
+    expect(r.routed).toBe(true)
+    expect(r.selected).toBe(1)
+    expect(r.done).toBe(1)
+    expect(panelIds).toEqual(["neko-tdd"])
+  })
+
+  test("主脑返回专家名字:能唯一对应就转成 id,照常召集对应专家(routed=true)", async () => {
+    const { r, panelIds } = await runQuick(JSON.stringify(["云测", "云安"]), "帮我看看")
+    expect(r.status).toBe("ok")
+    expect(r.routed).toBe(true)
+    expect(r.selected).toBe(2)
+    expect(r.done).toBe(2)
+    expect(panelIds.sort()).toEqual(["neko-security", "neko-tdd"])
+  })
+
+  test("主脑返回 id+名字混合:都能识别并去重,照常召集", async () => {
+    const { r, panelIds } = await runQuick(JSON.stringify(["neko-tdd", "云安"]), "帮我看看")
+    expect(r.status).toBe("ok")
+    expect(r.routed).toBe(true)
+    expect(r.selected).toBe(2)
+    expect(panelIds.sort()).toEqual(["neko-security", "neko-tdd"])
+  })
+
+  test("主脑返回非空数组但一个都认不出:返回 null 走关键词兜底(routed=false),不能当成无需会诊", async () => {
+    const { r, panelIds } = await runQuick(JSON.stringify(["查无此人"]), "帮我做个插件")
+    expect(r.status).not.toBe("no_experts")
+    expect(r.reason).not.toContain("无需会诊")
+    expect(r.routed).toBe(false)
+    expect(r.selected).toBeGreaterThanOrEqual(1)
+    expect(r.done).toBe(r.selected)
+    expect(panelIds).toContain("neko-plugin-dev")
+    expect(r.members.filter((m: any) => m.status === "unselected").every((m: any) => m.err === "本次未召集(关键词兜底)")).toBe(true)
+  })
+
+  test("主脑明确返回空数组:才是「无需会诊」,不调专家面板、routed=false", async () => {
+    const { r, panelIds } = await runQuick("[]", "今天随便聊聊天")
+    expect(r.status).toBe("no_experts")
+    expect(r.reason).toContain("无需会诊")
+    expect(r.routed).toBe(false)
+    expect(r.selected).toBe(0)
+    expect(r.done).toBe(0)
+    expect(r.failed).toBe(0)
+    expect(panelIds.length).toBe(0)
+    expect(r.members.length).toBeGreaterThan(0)
+    expect(r.members.every((m: any) => m.status === "unselected" && m.err === "本次未召集")).toBe(true)
+  })
+
+  test("非空数组含认不出的项+有效名字:忽略认不出的,按有效名字召集(routed=true)", async () => {
+    const { r, panelIds } = await runQuick(JSON.stringify(["查无此人", "云测"]), "检查安全")
+    expect(r.status).toBe("ok")
+    expect(r.routed).toBe(true)
+    expect(r.selected).toBe(1)
+    expect(r.done).toBe(1)
+    expect(panelIds).toEqual(["neko-tdd"])
+  })
+})

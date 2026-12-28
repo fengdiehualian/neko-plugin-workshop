@@ -1131,7 +1131,8 @@ describe("会诊用量(2-5)", () => {
 describe("流式兜底与取消(2-6)", () => {
   test("非流式挂住→换新 AbortController 走流式兜底成功,并解析流式帧里的 usage", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000" } })
+    // 默认兜底最低剩余 15s;本用例把总截止缩到 6s,兜底预留同步缩短,保留「非流式超时→流式兜底」覆盖
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000", WB_EXPERT_PANEL_FALLBACK_RESERVE_MS: "500" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd"]))
       up.reset({ panels: { "neko-tdd": "streamOnly" }, usage: { input: 12, output: 3, reasoning: 1 } })
@@ -1305,7 +1306,8 @@ describe("专家输出截断与失败原因(第1轮实测修复)", () => {
 
   test("流式兜底只取正文 content:推理模型先吐的 reasoning_content 不混进专家意见", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000" } })
+    // 默认兜底最低剩余 15s;本用例把总截止缩到 6s,兜底预留同步缩短,保留「流式兜底只取正文」覆盖
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000", WB_EXPERT_PANEL_FALLBACK_RESERVE_MS: "500" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd"]))
       up.reset({ panels: { "neko-tdd": "streamOnly" }, streamReasoning: "原始思考过程:先拆解需求再给结论", usage: { input: 12, output: 5, reasoning: 3 } })
