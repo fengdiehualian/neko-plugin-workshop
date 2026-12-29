@@ -1192,8 +1192,10 @@ describe("流式兜底与取消(2-6)", () => {
       expect(panelReqs.some((x) => !x.stream), "先试非流式").toBe(true)
       expect(panelReqs.some((x) => x.stream), "超时后换新取消信号走流式兜底").toBe(true)
       expect(p.usage, "流式帧里的 usage 也要解析").toMatchObject({ input: 12, output: 3, reasoning: 1, tokens: 16 })
-      expect(p.usage.calls).toBe(2)
-      expect(p.usage.unknown, "主脑路由那次没带 usage → 另计未统计").toBe(1)
+      // 阶段4-D:按实际发出的请求计次——主脑路由 1 次(无 usage)+ 非流式超时 1 次(无 usage)+ 流式兜底 1 次(有 usage)
+      expect(p.usage.calls).toBe(3)
+      expect(p.usage.unknown, "主脑路由与非流式超时两次都没带 usage → 各计 1 次未统计").toBe(2)
+      expect(p.usage.byModel["fake-model"]).toMatchObject({ input: 12, output: 3, reasoning: 1, tokens: 16, calls: 1 })
       expect(s.capturedPrompt()).toContain("专家意见:neko-tdd")
     } finally {
       await s.stop()
@@ -1491,6 +1493,7 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     let prompt = studio.capturedPrompt()
     expect(prompt).toContain("意见仅供参考")
     expect(prompt).toContain("工坊规则优先")
+    expect(prompt, "工坊规则优先保留,但不再引用已删除的「专家会诊宪法」").not.toContain("专家会诊宪法")
     expect(prompt).toContain("不套用 forge 门禁")
     expect(prompt).toContain("大白话")
     expect(prompt, "不再注入 readLeadConstitution 抽出的团队总原则").not.toContain("团队总原则")
@@ -1544,7 +1547,7 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     expect(prompt).toContain("主脑判断本轮无需召集专家会诊")
   }, 40000)
 
-  test("3E:会诊异常(runExpertPanel 抛错)时,本轮触发过会诊仍注入【专家会诊模式】块 + 工坊专用规则;非首轮未触发不注入", async () => {
+  test("3E:会诊异常(runExpertPanel 抛错)时:响应/历史消息/实时进度都带失败摘要(all_failed,原因含会诊异常),提示词明说全部失败不要让主模型以为会诊过;非首轮未触发不注入", async () => {
     const up = await startFakeUpstream()
     const s = await startStudio(up, {
       patchStudio: (src) => {
@@ -1557,23 +1560,56 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
       // 首轮自动触发会诊 → runExpertPanel 抛错
       const r1 = await task(s, "帮我补测试用例")
       expect(r1.j.ok, String(r1.j.error)).toBe(true)
-      expect(r1.j.expertPanel).toBeUndefined()
+      // 阶段4-C:会诊自身抛异常也要给失败摘要,不能像没会诊过一样留空
+      const p1 = r1.j.expertPanel
+      expect(p1, "会诊异常必须返回失败摘要(expertPanel)").toBeTruthy()
+      expect(p1.status).toBe("all_failed")
+      expect(String(p1.reason), "失败原因要说明是会诊异常").toContain("会诊异常")
+      expect(String(p1.reason)).toContain("fake panel boom")
+      expect(p1.selected).toBe(0)
+      expect(p1.done).toBe(0)
+      expect(p1.failed).toBe(0)
       let prompt = s.capturedPrompt()
       expect(prompt).toContain("专家会诊模式(已启用)")
       expect(prompt).toContain("工坊专用规则")
       expect(prompt).toContain("意见仅供参考")
       expect(prompt).toContain("工坊规则优先")
+      expect(prompt).not.toContain("专家会诊宪法")
       expect(prompt).toContain("不套用 forge 门禁")
+      // 主模型侧不能以为会诊过:明确说全部失败、不要假装引用专家意见
+      expect(prompt, "会诊异常也要明确告诉主模型本轮全部失败").toContain("本轮专家会诊全部失败")
+      expect(prompt).toContain("会诊异常")
+      expect(prompt).toContain("不要假装引用专家意见")
+      expect(prompt).not.toContain("各专家已并行提交")
+      // 历史消息也存失败摘要,切回会话仍能显示失败
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const sd = await (await fetch(s.base + "/api/sessions/" + cur.current)).json() as Record<string, any>
+      const am = (sd.session.messages as any[]).filter((m) => m.role === "assistant")
+      expect(am.length).toBe(1)
+      expect(am[0].expertPanel, "历史消息也要带失败摘要").toBeTruthy()
+      expect(am[0].expertPanel.status).toBe("all_failed")
+      expect(String(am[0].expertPanel.reason)).toContain("会诊异常")
+      // 实时进度卡收口成失败,不能停在 running/idle
+      const prog = await progress(s)
+      expect(prog.phase, "会诊异常也要把实时进度收口成 done").toBe("done")
+      expect(prog.status).toBe("all_failed")
+      expect(String(prog.reason)).toContain("会诊异常")
+      expect(Array.isArray(prog.members)).toBe(true)
       // 非首轮手动 consult:true → 同样触发会诊后抛错,仍注入
       const r2 = await task(s, "再检查一下", { consult: true })
       expect(r2.j.ok, String(r2.j.error)).toBe(true)
-      expect(r2.j.expertPanel).toBeUndefined()
+      expect(r2.j.expertPanel, "非首轮手动会诊异常同样给失败摘要").toBeTruthy()
+      expect(r2.j.expertPanel.status).toBe("all_failed")
+      expect(String(r2.j.expertPanel.reason)).toContain("会诊异常")
       prompt = s.capturedPrompt()
       expect(prompt).toContain("专家会诊模式(已启用)")
       expect(prompt).toContain("工坊专用规则")
       expect(prompt).toContain("意见仅供参考")
       expect(prompt).toContain("工坊规则优先")
       expect(prompt).toContain("不套用 forge 门禁")
+      expect(prompt).toContain("本轮专家会诊全部失败")
+      expect(prompt).toContain("不要假装引用专家意见")
+      expect(prompt).not.toContain("各专家已并行提交")
       // 非首轮未触发会诊 → 不注入
       const r3 = await task(s, "继续做")
       expect(r3.j.ok, String(r3.j.error)).toBe(true)

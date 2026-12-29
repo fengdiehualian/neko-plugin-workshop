@@ -758,7 +758,7 @@ async function expertsSnapshot() {
   const active = config.expertMode ? pickExpertPack(packs) : null
   const off = new Set(Array.isArray(config.expertDisabled) ? config.expertDisabled : [])
   const map = config.expertModelMap || {}
-  // API 设置里可选项(密钥脱敏,只给尾号);每位专家可从中挑「哪个 API 的哪个模型」
+  // API 设置里可选项(密钥脱敏,只给尾号);每位成员可从中挑「哪个 API 的哪个模型」
   const apiOptions = (apis.items || []).map((a) => ({
     id: a.id,
     name: a.name || a.modelID,
@@ -1079,9 +1079,10 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
     try {
       c = await providerChat(route, prompt, timeoutSec * 1000, maxTokens, budget.signal, budget, opts)
     } catch (e) {
-      c = { ok: false, text: "", error: String((e && e.message) || e), usage: null }
+      c = { ok: false, text: "", error: String((e && e.message) || e), usage: null, usages: [] }
     }
-    recordCallUsage(own, c.usage, route.modelID)
+    // 按实际发出的每个 HTTP 请求逐条计次(含流式兜底/重试);没发请求(usages 为空)不计次,不产生幽灵调用
+    for (const u of (Array.isArray(c.usages) ? c.usages : [])) recordCallUsage(own, u, route.modelID)
     if (c.truncated) return { out: "", err: "专家输出被截断", truncated: true }
     if (c.ok) {
       const out = String(c.text || "").trim()
@@ -1776,13 +1777,17 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   const abortError = () => userStopped() ? "任务已停止" : (deadlineReached() ? "会诊总时限已到" : "响应超时")
   const stopped = () => userStopped() || deadlineReached() || !!(outerSignal && outerSignal.aborted)
   const remainingLeft = () => deadlineAt > 0 ? Math.max(0, deadlineAt - Date.now()) : Infinity
+  // 本次 providerChat 实际发出的每个 HTTP 请求的 usage(拿不到记 null,未发请求不记);由调用方逐条计次
+  const usages = []
+  const done = (r) => { r.usages = usages.slice(); return r }
   // 剩余不足 15 秒不再发起流式兜底;主脑路由等禁用兜底的调用直接关闭
   const canFallback = () => allowStreamFallback && streamable && !stopped() && !(outerSignal && outerSignal.aborted) && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
-  // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏
+  // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏。
+  // sent=true 表示已实际调用 fetch(即使随后被取消/网络失败也算发出过一次请求);未调用 fetch 时 sent=false
   const attempt = async (stream) => {
-    if (stopped()) return { aborted: true, error: abortError(), usage: null }
+    if (stopped()) return { sent: false, aborted: true, error: abortError(), usage: null }
     const left = remainingLeft()
-    if (!(left > 0)) return { aborted: true, error: abortError(), usage: null }
+    if (!(left > 0)) return { sent: false, aborted: true, error: abortError(), usage: null }
     // 非流式尝试按剩余预算算超时并给流式兜底留时间(含安全余量,避免定时器抖动使超时后剩余不足 15 秒);
     // 禁用兜底的调用(如选专家)不扣预留;剩余预算不够预留时兜底不会发起,直接用剩余预算
     const fallbackReserve = EXPERT_STREAM_FALLBACK_RESERVE_MS + EXPERT_STREAM_FALLBACK_SAFETY_MS
@@ -1793,16 +1798,16 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch {} }, ms)
     const onStop = () => { try { ctrl.abort() } catch {} }
     if (outerSignal) {
-      if (outerSignal.aborted) { clearTimeout(timer); return { aborted: true, error: abortError(), usage: null } }
+      if (outerSignal.aborted) { clearTimeout(timer); return { sent: false, aborted: true, error: abortError(), usage: null } }
       outerSignal.addEventListener("abort", onStop, { once: true })
     }
     try {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(stream ? { ...body, stream: true } : body), signal: ctrl.signal })
       const raw = await res.text()
-      return { res, raw }
+      return { sent: true, res, raw }
     } catch (e) {
-      if (stopped() || timedOut || e?.name === "AbortError") return { aborted: true, timedOut, error: abortError(), err: e, usage: null }
-      return { network: true, err: e, usage: null }
+      if (stopped() || timedOut || e?.name === "AbortError") return { sent: true, aborted: true, timedOut, error: abortError(), err: e, usage: null }
+      return { sent: true, network: true, err: e, usage: null }
     } finally {
       clearTimeout(timer)
       if (outerSignal) { try { outerSignal.removeEventListener("abort", onStop) } catch {} }
@@ -1817,6 +1822,7 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   const streamFallback = async () => {
     if (!canFallback()) return null
     const a2 = await attempt(true)
+    if (a2.sent) usages.push(null) // 已发出请求先按「未统计」占位,解析到 usage 后替换
     if (a2.aborted) return { ok: false, text: "", error: a2.error || abortError(), usage: null }
     if (a2.network) return { ok: false, text: "", error: `连接失败:${a2.err?.message || a2.err}`, usage: null }
     const r2 = a2.res
@@ -1825,42 +1831,50 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     if (!r2.ok) {
       let j2 = null
       try { j2 = JSON.parse(raw2) } catch {}
-      return { ok: false, text: "", error: httpErrText(r2, raw2), status: r2.status, usage: parsed.usage || chatUsageOf("openai", j2) || null }
+      const u2 = parsed.usage || chatUsageOf("openai", j2) || null
+      usages[usages.length - 1] = u2
+      return { ok: false, text: "", error: httpErrText(r2, raw2), status: r2.status, usage: u2 }
     }
     const text2 = String(parsed.text || "").trim()
-    if (isTruncatedFinish(parsed.finishReason)) return { ok: false, text: text2, error: "专家输出被截断", usage: parsed.usage || null, finishReason: parsed.finishReason, truncated: true }
-    if (text2) return { ok: true, text: text2, usage: parsed.usage || null, finishReason: parsed.finishReason || "" }
-    return { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: parsed.usage || null }
+    const u2 = parsed.usage || null
+    usages[usages.length - 1] = u2
+    if (isTruncatedFinish(parsed.finishReason)) return { ok: false, text: text2, error: "专家输出被截断", usage: u2, finishReason: parsed.finishReason, truncated: true }
+    if (text2) return { ok: true, text: text2, usage: u2, finishReason: parsed.finishReason || "" }
+    return { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: u2 }
   }
   try {
     // ① 非流式
     const a1 = await attempt(false)
+    if (a1.sent) usages.push(null)
     if (a1.aborted) {
       // 非流式单次超时(外层未停止且剩余预算充足)才允许换新 ctrl 走流式兜底;用户停止/总截止直接返回
       if (a1.timedOut && !stopped() && canFallback()) {
         const s2 = await streamFallback()
-        if (s2) return s2
+        if (s2) return done(s2)
       }
-      return { ok: false, text: "", error: a1.error || abortError(), usage: null }
+      return done({ ok: false, text: "", error: a1.error || abortError(), usage: null })
     }
     if (a1.network) {
       const e = a1.err
       if (/fetch failed|ECONN|socket|terminated|network/i.test(String(e?.message || e || "")) && canFallback()) {
         const s2 = await streamFallback()
-        if (s2) return s2
+        if (s2) return done(s2)
       }
-      return { ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null }
+      return done({ ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null })
     }
     const res = a1.res
     const raw = a1.raw
     if (!res.ok) {
       let j = null
       try { j = JSON.parse(raw) } catch {}
-      return { ok: false, text: "", error: httpErrText(res, raw), status: res.status, usage: chatUsageOf(protocol, j) || null }
+      const u1 = chatUsageOf(protocol, j) || null
+      usages[usages.length - 1] = u1
+      return done({ ok: false, text: "", error: httpErrText(res, raw), status: res.status, usage: u1 })
     }
     let j = null
     try { j = JSON.parse(raw) } catch {}
     const usage = chatUsageOf(protocol, j)
+    usages[usages.length - 1] = usage || null
     const finishReason = chatFinishReasonOf(protocol, j)
     const text = String(
       j?.choices?.[0]?.message?.content
@@ -1869,17 +1883,18 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
       || ""
     ).trim()
     // 命中 token 上限导致句中截断:不算成功,交给上层提高预算重试或按失败处理
-    if (isTruncatedFinish(finishReason)) return { ok: false, text, error: "专家输出被截断", usage: usage || null, finishReason, truncated: true }
-    if (text) return { ok: true, text, usage: usage || null, finishReason }
+    if (isTruncatedFinish(finishReason)) return done({ ok: false, text, error: "专家输出被截断", usage: usage || null, finishReason, truncated: true })
+    if (text) return done({ ok: true, text, usage: usage || null, finishReason })
     // ② 有的中转只在流式下出内容:仅在外层未停止且剩余足够时换新 ctrl 流式兜底
     if (canFallback()) {
       const s2 = await streamFallback()
-      if (s2 && (s2.ok || s2.truncated)) return s2
+      if (s2 && (s2.ok || s2.truncated)) return done(s2)
     }
-    return { ok: false, text: "", error: "服务商返回了空内容", usage: usage || null }
+    // 兜底失败/空内容:前面已解析到的每次请求 usage 都保留(含流式兜底那次),不能丢
+    return done({ ok: false, text: "", error: "服务商返回了空内容", usage: usage || null })
   } catch (e) {
-    if (e?.name === "AbortError") return { ok: false, text: "", error: abortError(), usage: null }
-    return { ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null }
+    if (e?.name === "AbortError") return done({ ok: false, text: "", error: abortError(), usage: null })
+    return done({ ok: false, text: "", error: `连接失败:${e?.message || e}`, usage: null })
   }
 }
 
@@ -3965,7 +3980,7 @@ const srv = createServer(async (req, res) => {
         return json(200, await expertsSnapshot())
       }
     }
-    // ---------- 每位专家的调用来源绑定(直接选 API 设置里的地址+模型) ----------
+    // ---------- 每位成员的调用来源绑定(直接选 API 设置里的地址+模型) ----------
     if (url.pathname === "/api/experts/model") {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(obj)) }
       if (req.method !== "POST") return json(405, { ok: false, error: "只支持 POST" })
@@ -4439,6 +4454,18 @@ const srv = createServer(async (req, res) => {
             panelInfo = await runExpertPanel(text, myAbort.signal, taskId, myToken, s.messages || [])
           } catch (e) {
             console.warn("[wb-studio] 专家会诊失败(继续主任务):", e?.message)
+            // 4C:会诊自身抛异常也要给出失败摘要(响应/历史消息/实时进度/提示词四处同口径),
+            // 不能让界面静默留空,也不能让主模型以为本轮会诊过
+            const reason = "会诊异常:" + maskConsultSecrets(String((e && e.message) || e))
+            panelInfo = {
+              status: "all_failed", reason, members: [], summary: "",
+              ms: 0, skipped: false, routed: false, selected: 0, done: 0, failed: 0,
+            }
+            const now = Date.now()
+            publishExpertProgress({
+              taskId, owner: myToken, phase: "done", status: "all_failed", reason,
+              startedAt: now, finishedAt: now, selected: 0, done: 0, failed: 0, members: [],
+            })
           }
           if (myAbort.signal.aborted) {
             // 停止前已完成的会诊调用(主脑路由/已返回专家)已实际消耗 token:照常落账,但不写消息、不置首轮标记

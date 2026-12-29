@@ -452,7 +452,7 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(prog.failed).toBe(2)
   }, 30000)
 
-  test("400/403/404 直接失败不重试:每位专家只请求 1 次,status=all_failed", async () => {
+  test("400/403/404 直接失败不重试:每位成员只请求 1 次,status=all_failed", async () => {
     for (const [action, want] of [["400", "400"], ["403", "403"], ["model404", "404"], ["path404", "404"]] as const) {
       await newSession(studio)
       studio.setRouter(JSON.stringify(["neko-tdd"]))

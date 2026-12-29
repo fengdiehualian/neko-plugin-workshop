@@ -619,7 +619,7 @@ export const PAGE = `<!doctype html>
     </div>
   </div>
   <div class="sp-body" id="tab-expert" style="display:none">
-    <div class="sp-head">专家会诊 <span class="sp-tip">开启后首轮任务自动让每位专家并行会诊(聊天区实时显示谁在干活),之后可在输入区点「🧠 手动会诊」按需触发;意见由主 Agent 汇总后交付;成员卡片可逐个开关</span></div>
+    <div class="sp-head">专家会诊 <span class="sp-tip">开启后首轮任务自动让最多 5 位专家并行会诊(聊天区实时显示谁在干活),之后可在输入区点「🧠 手动会诊」按需触发;意见由主 Agent 汇总后交付;成员卡片可逐个开关</span></div>
     <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <button type="button" id="expertToggle" style="border:1px solid var(--border);background:var(--tint);color:var(--ink);border-radius:8px;padding:6px 14px;font-size:12.5px;font-weight:700;cursor:pointer">加载中…</button>
       <span id="expertMsg" style="font-size:12px;color:var(--muted)"></span>
@@ -955,7 +955,8 @@ function panelLine(p){
   const ms=p.members||[];
   const uTxt=Object.prototype.hasOwnProperty.call(p,'usage')?(' · '+esc(panelUsageText(p.usage))):'';
   if(!ms.length){
-    if(p.status==='no_experts'||p.status==='no_api')return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 '+esc(panelStatusText(p))+uTxt+'</div>';
+    // 空成员表也可能是会诊自身异常/未完成:失败/停止/限流等结局同样要显示,不能静默留空
+    if(p.status==='no_experts'||p.status==='no_api'||p.status==='all_failed'||p.status==='rate_limited'||p.status==='deadline'||p.status==='stopped')return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 '+esc(panelStatusText(p))+uTxt+'</div>';
     return '';
   }
   return '<div style="margin-top:6px;font-size:11.5px;color:var(--muted-2)">🧠 '+esc(panelStatusText(p))+' · 用时 '+Math.round((p.ms||0)/1000)+'s'+uTxt+'</div>';
@@ -1383,7 +1384,6 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     const taskPayload={text:sendText,sessionId:sentTo,mode:workMode,taskId:taskId,consult:manualConsult};
     const r=await fetch('/api/task',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(taskPayload)});
     const j=await r.json();
-    if(j&&typeof j.expertRoundDone==='boolean')curFirstRound=!j.expertRoundDone; // 以后端为准:停在中途没写入 user 消息时仍算首轮
     taskFinished=true;
     clearInterval(pollTimer);ty.remove();
     if(tyTimer){clearInterval(tyTimer);tyTimer=null}
@@ -1396,11 +1396,17 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     // 只有用户仍停留在发起任务的会话时才把结果渲染进当前聊天区;
     // 若已切走,结果服务端早已存进归属会话,切回时自然可见——绝不能拽回 curSession 或串台渲染(实战踩过:侧边栏与聊天区错位,像"切换失灵")
     if(curSession!==sentTo)return;
+    // 以后端为准:停在中途没写入 user 消息时仍算首轮。必须放在会话检查之后:切走会话时 A 的结果不能改写 B 的首轮标记
+    if(j&&typeof j.expertRoundDone==='boolean')curFirstRound=!j.expertRoundDone;
     if(j.compact){const c=j.compact;add('notice','🗜 上下文接近上限,已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
     if(j.compactAfter){const c=j.compactAfter;add('notice','🗜 本轮结束后上下文已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
     if(j.retries&&j.retries.length){add('notice',retryText(j.retries)+(j.ok?'并恢复':'仍未成功'));}
     if(j.approvals&&j.approvals.length){add('notice',apText(j.approvals));}
-    if(j.stopped){add('err','⏹ 已停止'+(j.expertPanel?panelLine(j.expertPanel):''));}
+    if(j.stopped){
+      // 首轮会诊被停止(未写入 user 消息、expertRoundDone 非 true):把原话填回输入框;用户已输入新内容时不覆盖
+      if(!j.expertRoundDone&&!t.value.trim())t.value=text;
+      add('err','⏹ 已停止'+(j.expertPanel?panelLine(j.expertPanel):''));
+    }
     else if(!j.ok){add('err',errHtml(j.error,j.rawError||j.detail)+(j.expertPanel?panelLine(j.expertPanel):''));if(j.reply)add('bot err',esc(j.reply));}
     else{
       let html='';
@@ -2050,7 +2056,7 @@ async function loadExpertsUi(){
     msg.textContent=!pack?'没有可用的专家包(experts/ 为空)':(pack.problems&&pack.problems.length?('⚠️ 清单有问题:'+pack.problems[0]):('专家会诊:'+((pack.members||[]).length)+' 名专家'+(j.enabled?' · 已接管任务':'')));
     if(pack&&list){
       const opts=j.apiOptions||[];
-      // 每位专家一行:名字/职责 + 开关卡片 + 调用来源选单(数据来自 API 设置)
+      // 每位成员一行:名字/职责 + 开关卡片 + 调用来源选单(数据来自 API 设置)
       const rows=(pack.members||[]).map(function(x){
         const on=x.on!==false;
         let sel='';
@@ -2071,7 +2077,7 @@ async function loadExpertsUi(){
       }).join('');
       list.innerHTML='<div style="font-size:12.5px;color:var(--ink);font-weight:700;margin-bottom:8px">'+esc(pack.desc||'')+'</div>'+rows+
         '<div style="margin-top:8px;color:var(--muted-2);font-size:11.5px">意见由主 Agent 汇总</div>'+
-        '<div style="margin-top:6px;color:var(--muted-2);font-size:11.5px">点成员卡片可单独开启/关闭(划掉的=已关闭);下拉可给每位专家指定用哪套 API 的哪个模型出意见(选项来自 API 设置),不选就跟随当前启用的 API</div>';
+        '<div style="margin-top:6px;color:var(--muted-2);font-size:11.5px">点成员卡片可单独开启/关闭(划掉的=已关闭);下拉可给每位成员指定用哪套 API 的哪个模型出意见(选项来自 API 设置),不选就跟随当前启用的 API</div>';
     }
   }catch(e){btn.disabled=false;btn.textContent='加载失败,点此重试';msg.textContent=''+e;}
 }

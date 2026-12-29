@@ -321,9 +321,10 @@ describe("buildConsultInput(会诊输入 3-2)", () => {
 })
 
 describe("WORKSHOP_INJECTION_TEXT(工坊专用注入 3-4)", () => {
-  test("含意见仅供参考/工坊规则优先/本轮不套用 forge 门禁/大白话;可走 formatExpertBlock 附在块后", () => {
+  test("含意见仅供参考/工坊规则优先/本轮不套用 forge 门禁/大白话;可走 formatExpertBlock 附在块后;不含已删除的「专家会诊宪法」残留", () => {
     expect(WORKSHOP_INJECTION_TEXT).toContain("意见仅供参考")
     expect(WORKSHOP_INJECTION_TEXT).toContain("工坊规则优先")
+    expect(WORKSHOP_INJECTION_TEXT).not.toContain("专家会诊宪法")
     expect(WORKSHOP_INJECTION_TEXT).toContain("不套用 forge 门禁")
     expect(WORKSHOP_INJECTION_TEXT).toContain("不套用 forge 的编制和门禁")
     expect(WORKSHOP_INJECTION_TEXT).toContain("大白话")
@@ -332,6 +333,7 @@ describe("WORKSHOP_INJECTION_TEXT(工坊专用注入 3-4)", () => {
     const s = formatExpertBlock(pack(), WORKSHOP_INJECTION_TEXT)
     expect(s).toContain("【专家会诊模式(已启用)】")
     expect(s).toContain("意见仅供参考")
+    expect(s).not.toContain("专家会诊宪法")
     expect(s.indexOf("【专家会诊模式(已启用)】")).toBeLessThan(s.indexOf("意见仅供参考"))
     expect(s).not.toContain("专家团")
   })

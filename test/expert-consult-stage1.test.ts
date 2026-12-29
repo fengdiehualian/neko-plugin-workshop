@@ -66,8 +66,10 @@ const HARNESS_SOURCE = [
   PLACEHOLDER_LINE,
   sliceRegion("function friendlyApiError(", "async function requestAndJudge("),
   sliceRegion("function buildChatRequest(", "// ---------- 引擎全局 AGENTS.md"),
-  "return { runExpertPanel, runPanelAgent, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers }",
+  "return { runExpertPanel, runPanelAgent, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers, makeUsageBucket, recordCallUsage, snapshotUsage }",
 ].join("\n")
+
+type UsageCfg = { input: number; output: number; reasoning?: number }
 
 type ExpertModule = {
   runExpertPanel: (text: string, signal: AbortSignal | null, taskId?: string, ownerToken?: number, recent?: unknown[]) => Promise<any>
@@ -76,6 +78,9 @@ type ExpertModule = {
   parseRouterIds: (out: string | null | undefined, members: any[]) => string[] | null
   panelDeadlineMs: () => number
   activeExpertMembers: (pack: any) => any[]
+  makeUsageBucket: () => any
+  recordCallUsage: (bucket: any, usage: any, model: string) => void
+  snapshotUsage: (bucket: any) => any
 }
 
 function loadExpertModule(fetchImpl: any, packs: any[]): ExpertModule {
@@ -125,32 +130,39 @@ const NAME_TO_ID: Record<string, string> = {
   "云安": "neko-security",
 }
 
-type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number }
-type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream" | "http"
-type PanelCfg = { mode: PanelMode; delayMs?: number; status?: number; message?: string }
+type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number; usage?: UsageCfg }
+type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream" | "emptyStreamHttp" | "http"
+type PanelCfg = { mode: PanelMode; delayMs?: number; status?: number; message?: string; usage?: UsageCfg; streamUsage?: UsageCfg }
 type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string }
 
-/** 本地假上游(不建真实服务):按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式 */
+/** 本地假上游(不建真实服务):按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式;可带假 usage(阶段4-D) */
 function createFakeUpstream() {
   const calls: Call[] = []
   let router: RouterCfg = { mode: "reply", reply: "[]" }
   let defaultPanel: PanelCfg = { mode: "ok" }
   let panels: Record<string, PanelCfg> = {}
-  const chatJson = (content: string) => ({
+  const toOpenAiUsage = (u: UsageCfg) => ({
+    prompt_tokens: u.input || 0,
+    completion_tokens: (u.output || 0) + (u.reasoning || 0),
+    completion_tokens_details: { reasoning_tokens: u.reasoning || 0 },
+  })
+  const chatJson = (content: string, u?: UsageCfg) => ({
     choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
+    ...(u ? { usage: toOpenAiUsage(u) } : {}),
   })
   const jsonRes = (status: number, obj: unknown) => ({
     ok: status >= 200 && status < 300,
     status,
     async text() { return JSON.stringify(obj) },
   })
-  const sseRes = (content: string) => ({
+  const sseRes = (content: string, u?: UsageCfg) => ({
     ok: true,
     status: 200,
     async text() {
       const frames: string[] = []
       for (const ch of content.match(/.{1,4}/g) || [content]) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
       frames.push(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }))
+      if (u) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
       return frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n"
     },
   })
@@ -198,26 +210,32 @@ function createFakeUpstream() {
         if (isRouter) {
           const r = router
           if (r.mode === "hang") return
-          if (r.mode === "error") return finish(jsonRes(r.status || 500, { error: { message: "fake router error" } }))
+          if (r.mode === "error") return finish(jsonRes(r.status || 500, { error: { message: "fake router error" }, ...(r.usage ? { usage: toOpenAiUsage(r.usage) } : {}) }))
           const text = r.reply || ""
-          return finish(stream ? sseRes(text) : jsonRes(200, chatJson(text)))
+          return finish(stream ? sseRes(text, r.usage) : jsonRes(200, chatJson(text, r.usage)))
         }
         const p = panels[id] || defaultPanel
+        const streamU = p.streamUsage || p.usage
         if (p.mode === "hang") return
-        if (p.mode === "http") return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake http error" } }))
+        if (p.mode === "http") return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake http error" }, ...(p.usage ? { usage: toOpenAiUsage(p.usage) } : {}) }))
         if (p.mode === "streamHang") {
           if (stream) return
-          return finish(jsonRes(200, chatJson("")))
+          return finish(jsonRes(200, chatJson("", p.usage)))
         }
         if (p.mode === "streamOnly") {
           if (!stream) return
-          return finish(sseRes("专家意见:" + id))
+          return finish(sseRes("专家意见:" + id, streamU))
         }
-        if (p.mode === "empty") return finish(stream ? sseRes("") : jsonRes(200, chatJson("")))
+        if (p.mode === "empty") return finish(stream ? sseRes("", streamU) : jsonRes(200, chatJson("", p.usage)))
         if (p.mode === "emptyNonStream") {
-          return finish(stream ? sseRes("专家意见:" + id) : jsonRes(200, chatJson("")))
+          return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson("", p.usage)))
         }
-        return finish(stream ? sseRes("专家意见:" + id) : jsonRes(200, chatJson("专家意见:" + id)))
+        if (p.mode === "emptyStreamHttp") {
+          // 非流式 200 空内容(带 usage) → 流式兜底返回 HTTP 错误(也带 usage,如部分中转在错误体里回 usage)
+          if (stream) return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake stream http error" }, ...(streamU ? { usage: toOpenAiUsage(streamU) } : {}) }))
+          return finish(jsonRes(200, chatJson("", p.usage)))
+        }
+        return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson("专家意见:" + id, p.usage)))
       }
       const delay = Number((cfg as any).delayMs || 0)
       if (delay > 0) timer = setTimeout(respond, delay)
@@ -688,5 +706,109 @@ describe("阶段1-B 选人解析(会诊流程:名字/混合/全部无效/空数�
     expect(r.selected).toBe(1)
     expect(r.done).toBe(1)
     expect(panelIds).toEqual(["neko-tdd"])
+  })
+})
+
+// ---------------------------------------------------------------- 阶段4-D:会诊用量按实际发出的请求记账
+
+describe("阶段4-D 会诊用量漏记修复(假时钟 + 假 fetch)", () => {
+  const ROUTE = { baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage4", modelID: "fake-model", protocol: "openai", apiId: "api_a", apiName: "假上游" }
+  const runAgent = async (up: FakeUpstream, mod: ExpertModule, budget: any, bucket: any) => {
+    // 提示词带专家名(你是「云测」),假上游才会把它识别成 neko-tdd 面板请求
+    const p = mod.runPanelAgent("你是「云测」,请给出结论/依据/风险/建议四段意见", budget, 40, ROUTE, bucket, 0)
+    return await settleWithClock(p, 90_000)
+  }
+
+  test("非流式超时 + 流式兜底成功:两次请求都计次(超时那次记未统计),兜底 usage 计入", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setPanel("neko-tdd", { mode: "streamOnly", usage: { input: 12, output: 3, reasoning: 1 } })
+      const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+      const bucket = mod.makeUsageBucket()
+      try {
+        const r = await runAgent(up, mod, budget, bucket)
+        expect(r.out).toContain("专家意见:neko-tdd")
+        expect(up.callsOf("panel").length, "非流式超时 1 次 + 流式兜底 1 次").toBe(2)
+        const u = mod.snapshotUsage(bucket)
+        expect(u).toMatchObject({ input: 12, output: 3, reasoning: 1, tokens: 16, calls: 2, unknown: 1 })
+        expect(u.byModel["fake-model"]).toMatchObject({ calls: 1, tokens: 16 })
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("非流式空内容带 usage + 流式兜底成功带 usage:两次请求的 usage 相加,不互相覆盖", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setPanel("neko-tdd", { mode: "emptyNonStream", usage: { input: 10, output: 2 }, streamUsage: { input: 20, output: 4 } })
+      const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+      const bucket = mod.makeUsageBucket()
+      try {
+        const r = await runAgent(up, mod, budget, bucket)
+        expect(r.out).toContain("专家意见:neko-tdd")
+        expect(up.callsOf("panel").length).toBe(2)
+        const u = mod.snapshotUsage(bucket)
+        expect(u, "非流式 {10,2} + 流式 {20,4} 都要计入").toMatchObject({ input: 30, output: 6, reasoning: 0, tokens: 36, calls: 2, unknown: 0 })
+        expect(u.byModel["fake-model"]).toMatchObject({ calls: 2, tokens: 36 })
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("非流式空内容带 usage + 流式兜底 500 带 usage:兜底那次 usage 也计入(5xx 短重试一轮同样逐次计)", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setPanel("neko-tdd", { mode: "emptyStreamHttp", status: 500, usage: { input: 10, output: 2 }, streamUsage: { input: 5, output: 1 } })
+      const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+      const bucket = mod.makeUsageBucket()
+      try {
+        const r = await runAgent(up, mod, budget, bucket)
+        expect(r.out).toBe("")
+        // 每次尝试:非流式空内容 1 次 + 流式兜底 500 1 次;5xx 短重试一轮 → 共 4 次请求
+        expect(up.callsOf("panel").length).toBe(4)
+        const u = mod.snapshotUsage(bucket)
+        // 4 次请求都带 usage:{10,2}×2 + {5,1}×2 = {30,6},不能丢掉兜底两次 {5,1}
+        expect(u).toMatchObject({ input: 30, output: 6, reasoning: 0, tokens: 36, calls: 4, unknown: 0 })
+        expect(u.byModel["fake-model"]).toMatchObject({ calls: 4, tokens: 36 })
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("未发请求不计次:预算已截止 / 已停止时不发 fetch,calls 与 unknown 都不增(不产生幽灵调用)", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      // ① runPanelAgent 入口就发现预算不够/已停止:直接返回,不发 fetch,也不计次
+      const budget1 = mod.createPanelBudget(ctrl.signal, 0)
+      const bucket1 = mod.makeUsageBucket()
+      mod.recordCallUsage(bucket1, { input: 1, output: 1, reasoning: 0 }, "fake-model") // 预置 1 次已有 known 调用
+      try {
+        const r1 = await runAgent(up, mod, budget1, bucket1)
+        expect(r1.out).toBe("")
+        expect(up.calls.length, "预算已截止不应发出任何请求").toBe(0)
+        const u1 = mod.snapshotUsage(bucket1)
+        expect(u1, "没发请求不能多出 calls/unknown").toMatchObject({ input: 1, output: 1, tokens: 2, calls: 1, unknown: 0 })
+      } finally {
+        budget1.dispose()
+      }
+      // ② runPanelAgent 入口检查时还剩预算,但进入 providerChat 时已停止/已到总截止(未调用 fetch):
+      //    也不能记成一次未统计调用(旧代码 :1084 仍 recordCallUsage → 幽灵 calls/unknown)
+      const mkStubBudget = (kind: "stopped" | "deadline") => ({
+        signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+        deadlineAt: 0,
+        isUserStopped: () => kind === "stopped",
+        isDeadline: () => kind === "deadline",
+        remainingMs: () => 60_000,
+        dispose() {},
+      })
+      for (const kind of ["stopped", "deadline"] as const) {
+        const bucket2 = mod.makeUsageBucket()
+        mod.recordCallUsage(bucket2, { input: 1, output: 1, reasoning: 0 }, "fake-model")
+        const r2 = await runAgent(up, mod, mkStubBudget(kind), bucket2)
+        expect(r2.out).toBe("")
+        expect(up.calls.length, kind + ":未发 fetch").toBe(0)
+        const u2 = mod.snapshotUsage(bucket2)
+        expect(u2, kind + ":没发请求不能产生幽灵 calls/unknown").toMatchObject({ input: 1, output: 1, tokens: 2, calls: 1, unknown: 0 })
+      }
+    })
   })
 })

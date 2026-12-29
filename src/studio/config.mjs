@@ -44,7 +44,7 @@ export const defaultConfig = {
   strictVerify: false, // 严格校验:warning 一律视为失败(开启后注入 WB_STRICT,插件 CLI 自动加 --strict,须修到零警告)
   expertMode: false, // 专家会诊模式:把 experts/ 专家包(主理人+成员分工+执行纪律)注入任务提示词
   expertDisabled: [], // 用户单独关闭的专家成员 id 列表(设置页可逐个开关)
-  expertModelMap: {}, // 每位专家单独指定的调用来源 { 成员id: { apiId, model } };缺省=跟随当前启用的 API/底座
+  expertModelMap: {}, // 每位成员单独指定的调用来源 { 成员id: { apiId, model } };缺省=跟随当前启用的 API/底座
   contextLimit: 128000, // 上下文容量(tokens):模型上下文窗口大小,用于底部容量显示
   uiFont: "default", // 界面字体预设 id(见页面 FONT_PRESETS)
   uiFontSize: 100, // 界面字号百分比(85~130),用 CSS zoom 整体缩放

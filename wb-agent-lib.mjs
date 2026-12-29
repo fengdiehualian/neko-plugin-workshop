@@ -1509,7 +1509,7 @@ export function buildConsultInput(input, recentArg, limitsArg) {
 export const WORKSHOP_INJECTION_TEXT = [
   "【工坊专用规则(专家会诊时生效)】",
   "- 意见仅供参考:专家意见只供你参考,是否采纳由你判断;有冲突时以工坊规则为准。",
-  "- 工坊规则优先:工坊规则(rules.json 的 R/W 与工坊页面硬规则)优先于专家会诊宪法和 forge 文档。",
+  "- 工坊规则优先:工坊规则(rules.json 的 R/W 与工坊页面硬规则)优先于专家意见和 forge 文档。",
   "- 本轮不套用 forge 门禁(即不套用 forge 的编制和门禁:forge-roles、forge-contract-gate 等),只做专家会诊:由你汇总答复,不搞专家互相对话。",
   "- 对用户说大白话:先说结论,短句列表,不念术语,不复述专家原文。",
 ].join("\n")

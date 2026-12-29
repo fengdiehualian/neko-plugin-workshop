@@ -1050,7 +1050,7 @@ ${AP_PROBE_SRC}
     onOk && offOk
       ? pass('专家会诊开关 开/关往返还原')
       : fail('专家会诊开关 开/关往返还原', 'on=' + onOk + ' off=' + offOk + ' from=' + (j0 && j0.enabled));
-    // 每位专家的调用来源选单:存在、可绑定到某 API 的某模型、可恢复跟随默认
+    // 每位成员的调用来源选单:存在、可绑定到某 API 的某模型、可恢复跟随默认
     {
       const sels = $$('#expertList .memapi');
       const snap0 = await (await fetch('/api/experts')).json();

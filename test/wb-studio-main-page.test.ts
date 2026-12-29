@@ -728,7 +728,9 @@ describe("专家会诊阶段2:触发/任务id/用量展示", () => {
 
   test("手动会诊入口在页面里存在且已接线", () => {
     expect(HTML).toContain('id="consultChip"')
-    expect(HTML).toContain("首轮任务自动让每位专家并行会诊")
+    // 4E(选项 A):实际最多召集 5 位专家,人数说明改成「最多 5 位专家」
+    expect(HTML).toContain("首轮任务自动让最多 5 位专家并行会诊")
+    expect(HTML).not.toContain("首轮任务自动让每位专家并行会诊")
     expect(MAIN_SCRIPT).toContain("consultChip.onclick=")
   })
 
@@ -875,6 +877,189 @@ describe("专家会诊阶段2:触发/任务id/用量展示", () => {
     const n = seenUrls.length
     await sleep(750)
     expect(seenUrls.length, "任务结束后不该再轮询").toBe(n)
+  })
+})
+
+// ---------------------------------------------------------------- 阶段4:收尾(4A 会话隔离 / 4B 停止回填 / 4C 异常失败显示 / 4E 文案)
+
+describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文案", () => {
+  const { panelLine, epHeadText } = panelRuntime()
+  const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
+  const mk = (overrides: Rec) => {
+    const calls: Array<{ url: string; init?: Rec }> = []
+    const taskD = deferred<any>()
+    const rt = submitRuntime(async (url, init) => {
+      calls.push({ url: String(url), init })
+      if (url === "/api/task") return taskD.promise
+      if (url === "/api/experts") return jsonResponse({ enabled: true })
+      if (String(url).startsWith("/api/expert-progress")) return jsonResponse({ ok: true, taskId: "x", phase: "idle", status: "idle", members: [] })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, overrides)
+    return { calls, taskD, rt }
+  }
+
+  test("4A:首轮标记在会话检查之后更新——A 会话的首轮结果不影响 B 会话", async () => {
+    // A 未过首轮,返回 expertRoundDone:true;用户已切到 B(B 仍算首轮)→ 不能把 B 的首轮标记关掉
+    {
+      const f = mk({ curSession: "sA", curFirstRound: true })
+      f.rt.scope.t.value = "A 的首轮任务"
+      const p = run(f.rt)
+      await flush()
+      expect(f.calls.some((c) => c.url === "/api/task")).toBe(true)
+      f.rt.scope.curSession = "sB"
+      f.rt.scope.curFirstRound = true // B 会话 renderMessages 按 B 的状态重算:仍是首轮
+      f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+      expect(f.rt.scope.curFirstRound, "切到 B 后,A 的 expertRoundDone 不能改写 B 的首轮标记").toBe(true)
+      expect(f.rt.messages.map((m) => m.cls)).toEqual(["user"])
+    }
+    // A 已过首轮,返回 expertRoundDone:false(如手动会诊被停止);用户已切到 B(B 已非首轮)→ 不能把 B 改回首轮
+    {
+      const f = mk({ curSession: "sA", curFirstRound: false })
+      f.rt.scope.t.value = "A 的手动会诊"
+      const p = run(f.rt)
+      await flush()
+      f.rt.scope.curSession = "sB"
+      f.rt.scope.curFirstRound = false
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      await p
+      expect(f.rt.scope.curFirstRound, "切到 B 后,A 的 expertRoundDone:false 不能把 B 改回首轮").toBe(false)
+      expect(f.rt.messages.map((m) => m.cls)).toEqual(["user"])
+    }
+    // 对照:仍停留在发起会话 A 时,按后端 expertRoundDone 更新(现有行为保留)
+    {
+      const f = mk({ curSession: "sA", curFirstRound: true })
+      f.rt.scope.t.value = "A 的首轮任务"
+      const p = run(f.rt)
+      await flush()
+      f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", expertRoundDone: true }))
+      await p
+      expect(f.rt.scope.curFirstRound).toBe(false)
+    }
+  })
+
+  test("4B:首轮会诊中点停止把原话填回输入框;输入框已有新内容不覆盖;切走会话不写入;主任务阶段停止不回填", async () => {
+    // ① 首轮会诊被停止(expertRoundDone:false,user 消息没写入):输入框已清空 → 回填原话
+    {
+      const f = mk({ curFirstRound: true })
+      f.rt.scope.t.value = "做个喝水提醒插件"
+      const p = run(f.rt)
+      await flush()
+      expect(f.rt.scope.t.value).toBe("")
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      await p
+      expect(f.rt.scope.t.value, "首轮会诊停止且未写入 user 消息:原话应填回输入框").toBe("做个喝水提醒插件")
+      expect(f.rt.scope.t.disabled).toBe(false)
+      expect(f.rt.messages[1].html).toContain("⏹ 已停止")
+    }
+    // ② 发送后用户已输入新内容:停止返回时不覆盖
+    {
+      const f = mk({ curFirstRound: true })
+      f.rt.scope.t.value = "原来的话"
+      const p = run(f.rt)
+      await flush()
+      f.rt.scope.t.value = "我已经新打的内容"
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      await p
+      expect(f.rt.scope.t.value, "输入框已有新内容时不能被原话覆盖").toBe("我已经新打的内容")
+    }
+    // ③ 切到别的会话后返回停止:不把 A 的原话写进当前(B)的输入框
+    {
+      const f = mk({ curSession: "sA", curFirstRound: true })
+      f.rt.scope.t.value = "A 会话的原话"
+      const p = run(f.rt)
+      await flush()
+      f.rt.scope.curSession = "sB"
+      f.rt.scope.t.value = ""
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      await p
+      expect(f.rt.scope.t.value, "已切走会话时不能把 A 的原话填进 B 的输入框").toBe("")
+    }
+    // ④ 主任务阶段停止(user 消息已写入,expertRoundDone:true):不回填
+    {
+      const f = mk({ curFirstRound: false, consultNext: true })
+      f.rt.scope.t.value = "手动会诊后被停止"
+      const p = run(f.rt)
+      await flush()
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: true }))
+      await p
+      expect(f.rt.scope.t.value, "主任务阶段停止已写入 user 消息,不回填").toBe("")
+    }
+    // ⑤ 停止响应没带 expertRoundDone(stoppedResponse 兜底/异常路径不带该字段):按未过首轮处理,回填
+    {
+      const f = mk({ curFirstRound: true })
+      f.rt.scope.t.value = "会诊异常时停止"
+      const p = run(f.rt)
+      await flush()
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止" }))
+      await p
+      expect(f.rt.scope.t.value, "stopped 响应缺省 expertRoundDone 时按未过首轮处理").toBe("会诊异常时停止")
+    }
+  })
+
+  test("4C:会诊异常失败摘要(空成员 all_failed)在 panelLine / 实时卡 / 聊天消息里显示失败,不静默留空", async () => {
+    const failure = pBase({ status: "all_failed", reason: "会诊异常:fake panel boom", selected: 0, done: 0, failed: 0, members: [] })
+    const line = panelLine(failure)
+    expect(line, "空成员的 all_failed 失败摘要也必须渲染,不能返回空串").toContain("专家会诊未完成")
+    expect(line).toContain("全部失败")
+    expect(line).toContain("会诊异常:fake panel boom")
+    expect(line).not.toContain("无需会诊")
+    const head = epHeadText({ ...failure, phase: "done", startedAt: 1000, finishedAt: 2000 })
+    expect(head).toContain("专家会诊未完成")
+    expect(head).toContain("全部失败")
+    expect(head).toContain("会诊异常:fake panel boom")
+    expect(head).not.toContain("专家会诊中")
+    // 任务成功返回但会诊异常:聊天气泡里也要能看到失败,而不是像没会诊过一样只有正常回复
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") return jsonResponse({
+        ok: true, reply: "主理人直接回答", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 },
+        expertPanel: failure,
+      })
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, { panelLine })
+    rt.scope.t.value = "做个插件"
+    await run(rt)
+    expect(rt.messages.map((m) => m.cls)).toEqual(["user", "ok"])
+    expect(rt.messages[1].html).toContain("专家会诊未完成")
+    expect(rt.messages[1].html).toContain("全部失败")
+    expect(rt.messages[1].html).toContain("会诊异常:fake panel boom")
+    expect(rt.messages[1].html).not.toContain("无需会诊")
+  })
+
+  test("4E:文案按选项 A 收口(会诊人数「最多 5 位专家」/成员绑定不写成「最多 5 位」/注释与测试标题去「每位专家」/删「专家会诊宪法」残留)", () => {
+    const WORD = "每位" + "专家" // 拼出来避免本测试源码自己命中扫描
+    // 会诊人数处(设置页专家会诊说明):改为最多 5 位专家(实际 EXPERT_MAX_SELECTED=5)
+    expect(HTML).toContain("首轮任务自动让最多 5 位专家并行会诊")
+    expect(HTML).not.toContain("首轮任务自动让" + WORD + "并行会诊")
+    // 成员绑定处描述 9 个成员卡片各有下拉:允许改成「每位成员」或保留,但绝不能字面替换成「最多 5 位」
+    const bindTip = HTML.split(/\r?\n/).find((l) => l.includes("下拉可给")) || ""
+    expect(bindTip.length, "找不到成员绑定的界面说明").toBeGreaterThan(0)
+    expect(bindTip, "成员绑定说明不能写成「最多 5 位」(界面是 9 个成员卡片各有下拉)").not.toContain("最多 5 位")
+    const manual = readFileSync(join(ROOT, "使用说明.txt"), "utf8")
+    const bindDoc = manual.split(/\r?\n/).find((l) => l.includes("成员卡片可以逐个开关")) || ""
+    expect(bindDoc.length, "找不到使用说明里的成员绑定说明").toBeGreaterThan(0)
+    expect(bindDoc, "使用说明的成员绑定说明不能写成「最多 5 位」").not.toContain("最多 5 位")
+    // 内部注释/测试标题不再残留「每位专家」:这些生产源码里没有允许保留的用户文案,整文件扫描
+    for (const rel of ["wb-studio.mjs", "src/studio/config.mjs", "tools/check-page.mjs"]) {
+      const txt = readFileSync(join(ROOT, rel), "utf8")
+      expect(txt.includes(WORD), rel + " 仍残留「" + WORD + "」").toBe(false)
+    }
+    // main-page.mjs:用户可见的绑定说明允许保留原样,但注释行必须清理
+    const commentLines = MAIN_SCRIPT.split(/\r?\n/).filter((l) => /^\s*\/\//.test(l))
+    expect(commentLines.some((l) => l.includes(WORD)), "main-page.mjs 注释仍残留「" + WORD + "」").toBe(false)
+    // 测试标题同步:test/expert-consult.test.ts 的旧标题已更新,该文件不再出现该词
+    const ec = readFileSync(join(ROOT, "test", "expert-consult.test.ts"), "utf8")
+    expect(ec.includes(WORD), "test/expert-consult.test.ts 仍残留「" + WORD + "」").toBe(false)
+    // 删除「专家会诊宪法」残留(工坊规则优先保留,不再引用已删除的宪法)
+    for (const rel of ["wb-agent-lib.mjs", "wb-studio.mjs", "src/studio/pages/main-page.mjs", "使用说明.txt"]) {
+      const txt = readFileSync(join(ROOT, rel), "utf8")
+      expect(txt.includes("专家会诊宪法"), rel + " 仍残留「专家会诊宪法」").toBe(false)
+    }
   })
 })
 
