@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildWishPrompt, formatConsultCard, formatExpertBlock, maskConsultSecrets, buildConsultInput, WORKSHOP_INJECTION_TEXT, CONSULT_INPUT_TEXT_MAX, CONSULT_RECENT_MAX_CHARS, CONSULT_RECENT_MAX_MSGS } from "../wb-agent-lib.mjs"
+import { buildWishPrompt, formatConsultCard, formatExpertBlock, maskConsultSecrets, buildConsultInput, WORKSHOP_INJECTION_TEXT, CONSULT_INPUT_TEXT_MAX, CONSULT_RECENT_MAX_CHARS, CONSULT_RECENT_MAX_MSGS, CONSULT_RECENT_MSG_MAX } from "../wb-agent-lib.mjs"
 
 describe("formatConsultCard(会诊卡进入专家提示词 3-1)", () => {
   const card = {
@@ -144,22 +144,96 @@ describe("maskConsultSecrets(会诊输入脱敏 3-2)", () => {
     expect(maskConsultSecrets("monkey=1 notapikey=1")).toBe("monkey=1 notapikey=1")
     expect(maskConsultSecrets(null as any)).toBeNull()
   })
+
+  test("补齐 JSON/YAML 键值写法,普通文本与普通字段不误伤,幂等", () => {
+    const secrets: [string, string][] = [
+      ['{"apiKey":"mysecret123"}', "mysecret123"],
+      ['{"apiKey": "mysecret123"}', "mysecret123"],
+      ['{"api_key": "mysecret123"}', "mysecret123"],
+      ['{"password":"mysecret123"}', "mysecret123"],
+      ['"access_token": "mysecret123"', "mysecret123"],
+      ['"refresh_token": "mysecret123"', "mysecret123"],
+      ["password: mysecret123", "mysecret123"],
+      ["password:mysecret123", "mysecret123"],
+      ["api_key: mysecret123", "mysecret123"],
+      ["secret: mysecret123", "mysecret123"],
+      ["token: mysecret123", "mysecret123"],
+      ['password: "p@ss word"', "p@ss word"],
+      ['db:\n  password: mysecret123\n  host: localhost', "mysecret123"],
+      ['{\n  "api_key": "mysecret123",\n  "model": "fake-model"\n}', "mysecret123"],
+    ]
+    for (const [inp, secret] of secrets) {
+      const out = maskConsultSecrets(inp)
+      expect(out, inp).not.toContain(secret)
+      expect(out, inp).toContain(U)
+      expect(maskConsultSecrets(out), "幂等:" + inp).toBe(out)
+    }
+    expect(maskConsultSecrets('db:\n  password: mysecret123\n  host: localhost')).toContain("host: localhost")
+    expect(maskConsultSecrets('{\n  "api_key": "mysecret123",\n  "model": "fake-model"\n}')).toContain('"model": "fake-model"')
+    // 普通文本、普通字段名不能被当成密钥误伤
+    const normal = [
+      '{"max_tokens": 2048, "model": "fake-model"}',
+      "max_tokens: 2048\nmodel: fake-model",
+      "key = value",
+      "my key = 3",
+      "public_key = abc123",
+      "primary_key = id",
+      "sort_key = name",
+      "public_key: abc123",
+      "sort_key: name",
+      "my secret plan is simple",
+      "token bucket size 10",
+      "做一个喝水提醒插件,定时 30 分钟",
+    ]
+    for (const s of normal) {
+      expect(maskConsultSecrets(s), "正常文本被误伤:" + s).toBe(s)
+    }
+  })
 })
 
 describe("buildConsultInput(会诊输入 3-2)", () => {
-  test("本轮需求先脱敏再截断:截断边界上的密钥不漏半截", () => {
-    const fit = "需".repeat(1400) + " https://bob:SI_SECRET_PW@mirror.invalid/simple " + "尾".repeat(200)
-    const r = buildConsultInput({ text: fit })
+  test("本轮需求先脱敏再截断:头尾都保留、中间标明省略,截断边界上的密钥不漏半截", () => {
+    // 长 Python 报错:异常只在末尾,头尾都要保留,中间标明省略
+    const pyMid = Array.from({ length: 80 }, (_, i) => `  File "fake_pad_${i}.py", line ${i + 1}\n`).join("")
+    const py = "Traceback (most recent call last):\n" + pyMid + "\nModuleNotFoundError: No module named 'fake_missing_module'"
+    const r = buildConsultInput({ text: py })
     expect(r.text.length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
-    expect(r.text).not.toContain("bob:")
-    expect(r.text).not.toContain("SI_SECRET")
-    expect(r.text).toContain("https://<已隐去>@")
-    // 凭据正好跨在截断边界上:占位可能被截断,但用户名/密码片段绝不能露出来
-    const edge = "需".repeat(1490) + " https://bob:SI_SECRET_PW@mirror.invalid/simple " + "尾".repeat(200)
-    const re = buildConsultInput({ text: edge })
-    expect(re.text.length).toBe(CONSULT_INPUT_TEXT_MAX)
-    expect(re.text).not.toContain("bob:")
-    expect(re.text).not.toContain("SI_SECRET")
+    expect(r.text.length).toBeGreaterThan(CONSULT_INPUT_TEXT_MAX * 0.8)
+    expect(r.text).toContain("Traceback (most recent call last):")
+    expect(r.text).toContain("ModuleNotFoundError: No module named 'fake_missing_module'")
+    expect(r.text).toContain("省略")
+    const omitAt = r.text.search(/省略/)
+    expect(r.text.indexOf("Traceback (most recent call last):")).toBeLessThan(omitAt)
+    expect(omitAt).toBeLessThan(r.text.indexOf("ModuleNotFoundError"))
+
+    // 先脱敏再截断:头尾的凭据都变成占位,明文不露
+    const fit = "Traceback (most recent call last):\n https://alice:HEAD_SECRET_PW@mirror.invalid/simple\n" +
+      "需".repeat(1400) +
+      "\n https://bob:TAIL_SECRET_PW@mirror.invalid/simple\nModuleNotFoundError: No module named 'fake_tail_pkg'"
+    const r2 = buildConsultInput({ text: fit })
+    expect(r2.text.length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
+    expect(r2.text).toContain("https://<已隐去>@mirror.invalid/simple")
+    expect(r2.text).toContain("ModuleNotFoundError: No module named 'fake_tail_pkg'")
+    expect(r2.text).not.toContain("alice:")
+    expect(r2.text).not.toContain("HEAD_SECRET_PW")
+    expect(r2.text).not.toContain("bob:")
+    expect(r2.text).not.toContain("TAIL_SECRET_PW")
+
+    // 凭据跨在头部截断边界上:先脱敏再截断,不能露出半截密码
+    const headEdge = "需".repeat(700) + " https://bob:" + "SI_SECRET_PW".repeat(80) + "@mirror.invalid/simple" + "尾".repeat(600)
+    const rhe = buildConsultInput({ text: headEdge })
+    expect(rhe.text.length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
+    expect(rhe.text).not.toContain("bob:")
+    expect(rhe.text).not.toContain("SI_SECRET")
+    expect(rhe.text).toContain("https://<已隐去>@mirror.invalid/simple")
+
+    // 凭据跨在尾部截断边界上:如果先截断再脱敏,尾部会漏出半截密码
+    const tailEdge = "需".repeat(1200) + " https://bob:" + "SI_SECRET_PW".repeat(80) + "@mirror.invalid/simple" + "尾".repeat(300)
+    const rte = buildConsultInput({ text: tailEdge })
+    expect(rte.text.length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
+    expect(rte.text).not.toContain("bob:")
+    expect(rte.text).not.toContain("SI_SECRET")
+
     expect(buildConsultInput({ text: "a".repeat(2000) }).text.length).toBe(CONSULT_INPUT_TEXT_MAX)
   })
 
@@ -186,6 +260,54 @@ describe("buildConsultInput(会诊输入 3-2)", () => {
     expect(big.recent).not.toContain("第0条")
     expect(big.recent).toContain("第19条")
     expect(big.recent.split("\n").length).toBeLessThanOrEqual(CONSULT_RECENT_MAX_MSGS)
+  })
+
+  test("长最近上文与单条消息同样保留头尾并标明省略,先脱敏再截断", () => {
+    const longRecent = "RECENT_HEAD_SENTINEL " + "中".repeat(4000) + " RECENT_TAIL_SENTINEL"
+    const r = buildConsultInput({ text: "继续", recent: longRecent })
+    expect(r.recent.length).toBeLessThanOrEqual(CONSULT_RECENT_MAX_CHARS)
+    expect(r.recent).toContain("RECENT_HEAD_SENTINEL")
+    expect(r.recent).toContain("RECENT_TAIL_SENTINEL")
+    expect(r.recent).toContain("省略")
+    const r2 = buildConsultInput({ text: "继续", recent: [{ role: "user", content: "MSG_HEAD_SENTINEL " + "中".repeat(1200) + " MSG_TAIL_SENTINEL" }], limits: { msgChars: 200 } })
+    const line = r2.recent.split("\n").find((l) => l.startsWith("用户:")) || ""
+    expect(line).toContain("MSG_HEAD_SENTINEL")
+    expect(line).toContain("MSG_TAIL_SENTINEL")
+    expect(line).toContain("省略")
+    expect(line.length - "用户:".length).toBeLessThanOrEqual(200)
+    const tailSecret = "x".repeat(100) + " https://bob:RECENT_SECRET_PW@mirror.invalid/simple " + "尾".repeat(4000)
+    const r3 = buildConsultInput({ text: "继续", recent: tailSecret })
+    expect(r3.recent.length).toBeLessThanOrEqual(CONSULT_RECENT_MAX_CHARS)
+    expect(r3.recent).not.toContain("RECENT_SECRET_PW")
+    expect(r3.recent).not.toContain("bob:")
+    expect(r3.recent).toContain("https://<已隐去>@mirror.invalid/simple")
+  })
+
+  test("上一轮失败只有 error 没有 content:脱敏后的 error 摘要进入最近上文,notice/空消息仍排除", () => {
+    const recent = [
+      { role: "user", content: "帮我做个提醒插件" },
+      { role: "assistant", content: "", error: '服务返回错误(HTTP 401) → {"api_key": "fake-secret-abc"}' },
+      { role: "assistant", content: "", rawError: "raw failure: password: fake-raw-secret" },
+      { role: "assistant", content: "", error: "" },
+      { role: "user", content: "   " },
+      { role: "assistant", content: "", notice: "retry", error: "notice 不该进上文" },
+    ]
+    const r = buildConsultInput({ text: "继续", recent })
+    expect(r.recent).toContain("用户:帮我做个提醒插件")
+    expect(r.recent).toContain("上一轮失败")
+    expect(r.recent).toContain("HTTP 401")
+    expect(r.recent).toContain("raw failure")
+    expect(r.recent).toContain("<已隐去>")
+    expect(r.recent).not.toContain("fake-secret-abc")
+    expect(r.recent).not.toContain("fake-raw-secret")
+    expect(r.recent).not.toContain("notice 不该进上文")
+    expect(r.recent.split("\n").filter((l) => l.startsWith("助手:")).length).toBe(2)
+    const longErr = '{"api_key":"fake-long-start"} ' + "e".repeat(1000) + ' password: fake-long-end'
+    const r2 = buildConsultInput({ text: "继续", recent: [{ role: "assistant", content: "", error: longErr }] })
+    expect(r2.recent).not.toContain("fake-long-start")
+    expect(r2.recent).not.toContain("fake-long-end")
+    expect(r2.recent).toContain("<已隐去>")
+    expect(r2.recent.length).toBeLessThanOrEqual(CONSULT_RECENT_MSG_MAX + 20)
   })
 
   test("无上文/空输入兼容;支持自定义 limits 与位置参数", () => {

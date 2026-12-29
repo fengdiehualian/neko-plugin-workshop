@@ -2,7 +2,7 @@ import { afterEach, describe, expect, jest, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { buildConsultInput, formatConsultCard } from "../wb-agent-lib.mjs"
+import { buildConsultInput, formatConsultCard, maskConsultSecrets } from "../wb-agent-lib.mjs"
 
 // 阶段 1(流程)假时钟测试:
 //   A. 超时分配:选专家单次最多 15 秒、不重试、不走流式兜底;专家单次上限 40 秒并给流式兜底留时间;
@@ -79,13 +79,14 @@ type ExpertModule = {
 }
 
 function loadExpertModule(fetchImpl: any, packs: any[]): ExpertModule {
-  const factory = new Function("fetch", "process", "console", "buildConsultInput", "formatConsultCard", "packs", HARNESS_SOURCE)
+  const factory = new Function("fetch", "process", "console", "buildConsultInput", "formatConsultCard", "maskConsultSecrets", "packs", HARNESS_SOURCE)
   return factory(
     fetchImpl,
     { env: {} }, // 默认值:15s / 40s / 90s,不受 WB_EXPERT_* 环境变量影响
     { warn() {}, log() {}, error() {} },
     buildConsultInput,
     formatConsultCard,
+    maskConsultSecrets,
     packs,
   ) as ExpertModule
 }
@@ -125,8 +126,8 @@ const NAME_TO_ID: Record<string, string> = {
 }
 
 type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number }
-type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream"
-type PanelCfg = { mode: PanelMode; delayMs?: number }
+type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream" | "http"
+type PanelCfg = { mode: PanelMode; delayMs?: number; status?: number; message?: string }
 type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string }
 
 /** 本地假上游(不建真实服务):按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式 */
@@ -203,6 +204,7 @@ function createFakeUpstream() {
         }
         const p = panels[id] || defaultPanel
         if (p.mode === "hang") return
+        if (p.mode === "http") return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake http error" } }))
         if (p.mode === "streamHang") {
           if (stream) return
           return finish(jsonRes(200, chatJson("")))
@@ -346,6 +348,60 @@ describe("阶段1-A 超时分配(假时钟 + 默认 15s / 40s / 90s)", () => {
       expect(r.status).toBe("ok")
       expect(r.routed).toBe(false)
       expect(r.done).toBe(r.selected)
+    })
+  })
+
+  test("专家 400/401/403/404 直接失败:不等 8 秒短重试、不重发请求(默认 8 秒重试、假时钟)", async () => {
+    for (const status of [400, 401, 403, 404]) {
+      await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+        up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd"]) })
+        up.setPanel("neko-tdd", { mode: "http", status })
+        const p = mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-http-" + status, 1)
+        let settled = false
+        let result: any = null
+        p.then((v) => { settled = true; result = v })
+        await flushMicrotasks()
+        await advanceTo(startedAt + 2_000)
+        expect(up.callsOf("panel").length, status + ": 错峰 2 秒后应发出首次专家请求").toBe(1)
+        // 直接失败:不应像 5xx 那样等 8 秒再重试,3 秒内就应结束
+        await advanceTo(startedAt + 3_000)
+        expect(up.callsOf("panel").length, status + ": 不应重试").toBe(1)
+        expect(settled, status + ": 应在首次失败后立即结束,不等 8 秒重试").toBe(true)
+        expect(result.status).toBe("all_failed")
+        expect(result.selected).toBe(1)
+        expect(result.done).toBe(0)
+        expect(result.failed).toBe(1)
+        expect(String(result.reason)).toContain(String(status))
+        expect(up.callsOf("panel").filter((c) => c.stream).length, status + ": 不应走流式兜底").toBe(0)
+        await advanceTo(startedAt + 20_000)
+        expect(up.callsOf("panel").length, status + ": 之后也不应重试").toBe(1)
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      })
+    }
+  })
+
+  test("专家 500 仍按原逻辑等 8 秒短重试一次(假时钟)", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd"]) })
+      up.setPanel("neko-tdd", { mode: "http", status: 500 })
+      const p = mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-http-500", 1)
+      let settled = false
+      let result: any = null
+      p.then((v) => { settled = true; result = v })
+      await flushMicrotasks()
+      await advanceTo(startedAt + 2_000)
+      expect(up.callsOf("panel").length, "错峰 2 秒后应发出首次专家请求").toBe(1)
+      await advanceTo(startedAt + 2_000 + 7_999)
+      expect(up.callsOf("panel").length, "8 秒短重试等待期间不应重发").toBe(1)
+      expect(settled, "500 仍要等 8 秒短重试,不能立即结束").toBe(false)
+      await advanceTo(startedAt + 2_000 + 8_000)
+      expect(up.callsOf("panel").length, "500 失败后应按原逻辑短重试一次").toBe(2)
+      const r = await settleWithClock(p, 5_000)
+      expect(r.status).toBe("all_failed")
+      expect(r.done).toBe(0)
+      expect(r.failed).toBe(1)
+      expect(up.callsOf("panel").length).toBe(2)
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
     })
   })
 

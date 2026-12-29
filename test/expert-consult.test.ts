@@ -6,6 +6,7 @@ import { createServer as createTcpServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { CONSULT_INPUT_TEXT_MAX } from "../wb-agent-lib.mjs"
 
 // 4-1 专家会诊验收测试(模拟接口,不调真实模型):
 //   1) 选专家:主脑 JSON 指定/无效走关键词兜底/选空无需会诊/最多 5 位
@@ -34,7 +35,7 @@ function freePort(): Promise<number> {
   })
 }
 
-type PanelAction = "ok" | "429" | "401" | "hang" | "length" | "lengthOnce" | "model404" | "path404"
+type PanelAction = "ok" | "429" | "400" | "401" | "403" | "401secret" | "hang" | "length" | "lengthOnce" | "model404" | "path404"
 type Scenario = {
   /** 默认专家面板应答;按专家 id 覆盖用 panels */
   defaultPanel?: PanelAction
@@ -116,7 +117,13 @@ async function startFakeUpstream() {
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
     if (action === "hang") { await hang(res); return }
     if (action === "429") { send(res, 429, { error: { message: "rate limit exceeded" } }); return }
+    if (action === "400") { send(res, 400, { error: { message: "invalid request" } }); return }
     if (action === "401") { send(res, 401, { error: { message: "invalid api key" } }); return }
+    if (action === "403") { send(res, 403, { error: { message: "forbidden" } }); return }
+    if (action === "401secret") {
+      send(res, 401, { error: { message: 'bad sk-fake-err-A1B2C3 "api_key":"fake-json-XY" password: fake-yaml-Z9' } })
+      return
+    }
     if (action === "model404") { send(res, 404, { error: { message: 'Model "nonexistent-model-live-test" not found' } }); return }
     if (action === "path404") { send(res, 404, { error: { message: "Not Found" } }); return }
     const content = (sc.panelReplies && sc.panelReplies[id]) || sc.panelReply || ("专家意见:" + id)
@@ -199,6 +206,10 @@ async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promi
       'process.stdin.on("data", (c) => { s += c })',
       'process.stdin.on("end", () => {',
       '  try { writeFileSync(out, s, "utf8") } catch {}',
+      '  if (s.includes("FAIL_CLI_WITH_SECRET")) {',
+      '    process.stderr.write(\'provider failure {"token": "fake-json-prev-secret"} password: fake-yaml-prev-secret\\n\')',
+      '    process.exit(1)',
+      '  }',
       '  process.stdout.write("主理人已完成汇总")',
       "})",
     ].join("\n"), "utf8")
@@ -305,6 +316,12 @@ const newSession = async (s: Studio) => {
   const r = await post(s, "/api/sessions", {})
   return await r.json() as Record<string, any>
 }
+const currentSessionText = async (s: Studio) => {
+  const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+  const sd = await (await fetch(s.base + "/api/sessions/" + cur.current)).json() as Record<string, any>
+  return JSON.stringify(sd)
+}
+const sessionsFileText = (s: Studio) => readFileSync(join(s.dir, "runtime", "sessions.json"), "utf8")
 
 // ---------------------------------------------------------------- 1-3 + 6:选专家 / 全失败 / 部分成功 / 连续两轮
 
@@ -401,7 +418,7 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(upstream.requests.filter((r) => r.kind === "panel").length).toBe(5)
   }, 40000)
 
-  test("全失败:被召集专家全部 401 → status=all_failed,汇总失败原因,提示词说明全部失败且不说无需会诊", async () => {
+  test("全失败:被召集专家全部 401 → 直接失败不重试,status=all_failed,汇总失败原因,提示词说明全部失败且不说无需会诊", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
     upstream.reset({ defaultPanel: "401" })
     const r = await task(studio, "检查安全和测试", { consult: true, taskId: "all-failed-1" })
@@ -417,8 +434,8 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(sel.map((m: any) => m.id).sort()).toEqual(["neko-security", "neko-tdd"])
     expect(sel.every((m: any) => m.status === "error" && String(m.err).includes("401")), JSON.stringify(sel)).toBe(true)
     expect(p.members.filter((m: any) => m.status === "unselected").every((m: any) => m.err === "本次未召集")).toBe(true)
-    // 非限流失败短重试一次:2 位 × 2 次
-    expect(upstream.requests.filter((x) => x.kind === "panel").length).toBe(4)
+    // 400/401/403/404 直接失败,不重试:2 位 × 1 次
+    expect(upstream.requests.filter((x) => x.kind === "panel").length).toBe(2)
     const prompt = studio.capturedPrompt()
     expect(prompt).toContain("本轮专家会诊全部失败")
     expect(prompt).toContain("401")
@@ -433,6 +450,148 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(prog.selected).toBe(2)
     expect(prog.done).toBe(0)
     expect(prog.failed).toBe(2)
+  }, 30000)
+
+  test("400/403/404 直接失败不重试:每位专家只请求 1 次,status=all_failed", async () => {
+    for (const [action, want] of [["400", "400"], ["403", "403"], ["model404", "404"], ["path404", "404"]] as const) {
+      await newSession(studio)
+      studio.setRouter(JSON.stringify(["neko-tdd"]))
+      upstream.reset({ panels: { "neko-tdd": action } })
+      const r = await task(studio, "帮我补测试用例", { consult: true, taskId: "direct-" + action })
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status, action).toBe("all_failed")
+      expect(p.selected, action).toBe(1)
+      expect(p.done, action).toBe(0)
+      expect(p.failed, action).toBe(1)
+      expect(String(p.reason), action).toContain(want)
+      const panelReqs = upstream.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd")
+      expect(panelReqs.length, action + " 不应重试").toBe(1)
+    }
+  }, 40000)
+
+  test("专家上游错误原文带假密钥:提示词、响应、进度、会话文件都先脱敏再落盘", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "401secret" })
+    const r = await task(studio, "帮我补测试用例", { consult: true, taskId: "mask-expert-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const p = r.j.expertPanel
+    expect(p.status).toBe("all_failed")
+    expect(p.selected).toBe(1)
+    expect(p.done).toBe(0)
+    expect(p.failed).toBe(1)
+    expect(String(p.reason)).toContain("401")
+    expect(String(p.reason)).toContain("<已隐去>")
+    const member = p.members.find((m: any) => m.id === "neko-tdd")
+    expect(member).toMatchObject({ status: "error" })
+    expect(String(member.err)).toContain("401")
+    expect(String(member.err)).toContain("<已隐去>")
+    const SECRETS = ["sk-fake-err-A1B2C3", "fake-json-XY", "fake-yaml-Z9"]
+    for (const sec of SECRETS) {
+      expect(String(p.reason), "reason 泄露:" + sec).not.toContain(sec)
+      expect(String(member.err), "member.err 泄露:" + sec).not.toContain(sec)
+      expect(JSON.stringify(r.j), "/api/task 响应泄露:" + sec).not.toContain(sec)
+    }
+    // 401 直接失败:只请求 1 次
+    expect(upstream.requests.filter((x) => x.kind === "panel").length).toBe(1)
+    const prompt = studio.capturedPrompt()
+    expect(prompt).toContain("本轮专家会诊全部失败")
+    expect(prompt).toContain("401")
+    expect(prompt).toContain("<已隐去>")
+    for (const sec of SECRETS) expect(prompt, "主提示词泄露:" + sec).not.toContain(sec)
+    const prog = JSON.stringify(await progress(studio, "mask-expert-1"))
+    expect(prog).toContain("<已隐去>")
+    for (const sec of SECRETS) expect(prog, "进度泄露:" + sec).not.toContain(sec)
+    const sess = await currentSessionText(studio)
+    expect(sess).toContain("<已隐去>")
+    for (const sec of SECRETS) expect(sess, "会话接口泄露:" + sec).not.toContain(sec)
+    const file = sessionsFileText(studio)
+    expect(file).toContain("<已隐去>")
+    for (const sec of SECRETS) expect(file, "sessions.json 泄露:" + sec).not.toContain(sec)
+  }, 30000)
+
+  test("上一轮失败只有 error 没有 content:错误原文先脱敏再写入响应/会话;下一轮会诊上文带上脱敏后的失败摘要", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_RETRY_MAX: "0" } })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok" })
+      const r1 = await task(s, "帮我做插件 FAIL_CLI_WITH_SECRET", { taskId: "mask-main-1" })
+      expect(r1.j.ok, "假 CLI 故意失败").toBe(false)
+      expect(String(r1.j.error || "")).toContain("provider failure")
+      const SECRETS = ["fake-json-prev-secret", "fake-yaml-prev-secret"]
+      expect(JSON.stringify(r1.j)).toContain("<已隐去>")
+      for (const sec of SECRETS) {
+        expect(String(r1.j.error || ""), "/api/task error 泄露:" + sec).not.toContain(sec)
+        expect(String(r1.j.rawError || ""), "/api/task rawError 泄露:" + sec).not.toContain(sec)
+        expect(JSON.stringify(r1.j), "/api/task 响应泄露:" + sec).not.toContain(sec)
+      }
+      const file1 = sessionsFileText(s)
+      expect(file1).toContain("<已隐去>")
+      for (const sec of SECRETS) expect(file1, "sessions.json 泄露:" + sec).not.toContain(sec)
+      const sess1 = await currentSessionText(s)
+      expect(sess1).toContain("<已隐去>")
+      for (const sec of SECRETS) expect(sess1, "会话接口泄露:" + sec).not.toContain(sec)
+      // 下一轮手动会诊:最近上文应带上上一轮失败的脱敏摘要
+      up.reset({ defaultPanel: "ok" })
+      const r2 = await task(s, "再检查一下", { consult: true, taskId: "mask-main-2" })
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      expect(r2.j.expertPanel.status).toBe("ok")
+      const routerReq = up.requests.find((x) => x.kind === "router")
+      const panelReq = up.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")
+      expect(routerReq, "应发出主脑路由请求").toBeTruthy()
+      expect(panelReq, "应发出专家面板请求").toBeTruthy()
+      for (const req of [routerReq!, panelReq!]) {
+        expect(req.prompt).toContain("上一轮失败")
+        expect(req.prompt).toContain("provider failure")
+        expect(req.prompt).toContain("<已隐去>")
+        for (const sec of SECRETS) expect(req.prompt, req.kind + " 提示词泄露:" + sec).not.toContain(sec)
+      }
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 40000)
+
+  test("长 Python 报错输入:会诊提示词保留头尾异常并标明省略,先脱敏再截断不泄露尾部假密钥", async () => {
+    await newSession(studio)
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const pad = Array.from({ length: 80 }, (_, i) => {
+      const mid = i === 40 ? "  # MIDDLE_PADDING_SENTINEL" : ""
+      return `  File "C:\\fake\\pad_${i}.py", line ${i + 10}, in step_${i}\n    value_${i} = ${i}${mid}`
+    }).join("\n")
+    const longText = [
+      "Traceback (most recent call last):",
+      pad,
+      '  File "C:\\fake\\tail.py", line 999, in <module>',
+      '    cfg = {"api_key": "fake-json-tail-secret", "password": "fake-yaml-tail-secret"}  # sk-fake-tail-secret-123456',
+      "ModuleNotFoundError: No module named 'fake_missing_module'",
+    ].join("\n")
+    expect(longText.length).toBeGreaterThan(2000)
+    const r = await task(studio, longText, { consult: true, taskId: "long-traceback-1" })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    expect(r.j.expertPanel.status).toBe("ok")
+    const routerReq = upstream.requests.find((x) => x.kind === "router")
+    const panelReq = upstream.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")
+    expect(routerReq, "应发出主脑路由请求").toBeTruthy()
+    expect(panelReq, "应发出专家面板请求").toBeTruthy()
+    const SECRETS = ["fake-json-tail-secret", "fake-yaml-tail-secret", "sk-fake-tail-secret-123456"]
+    for (const req of [routerReq!, panelReq!]) {
+      expect(req.prompt).toContain("Traceback (most recent call last):")
+      expect(req.prompt).toContain("ModuleNotFoundError: No module named 'fake_missing_module'")
+      expect(req.prompt).toContain("省略")
+      expect(req.prompt).not.toContain("MIDDLE_PADDING_SENTINEL")
+      expect(req.prompt).toContain("<已隐去>")
+      for (const sec of SECRETS) expect(req.prompt, req.kind + " 提示词泄露:" + sec).not.toContain(sec)
+    }
+    const rm = routerReq!.prompt.match(/用户要做的事:([\s\S]*?)\n只输出一个 JSON 数组/)
+    expect(rm, "路由提示词里应能找到本轮需求段").not.toBeNull()
+    expect(rm![1].length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
+    const pm = panelReq!.prompt.match(/用户正在进行的工作\(原话\):([\s\S]*?)\n请只从你的专业角度/)
+    expect(pm, "专家提示词里应能找到本轮需求段").not.toBeNull()
+    expect(pm![1].length).toBeLessThanOrEqual(CONSULT_INPUT_TEXT_MAX)
   }, 30000)
 
   test("部分成功:1 位成功 + 1 位 429 → status=partial,记录参与/失败人数与原因,提示词带成功意见与失败说明", async () => {
@@ -556,6 +715,7 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(member.err).toContain("模型名不对")
     expect(member.err).toContain("nonexistent-model-live-test")
     expect(member.err).not.toContain("Base URL")
+    expect(upstream.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd").length, "404 直接失败不重试").toBe(1)
 
     // 同样 404 上游只说 Not Found 时仍按「接口路径不对」提示
     await newSession(studio)
@@ -567,6 +727,7 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
     expect(p2.status).toBe("all_failed")
     expect(p2.reason).toContain("接口不存在")
     expect(p2.reason).toContain("Base URL")
+    expect(upstream.requests.filter((x) => x.kind === "panel" && x.id === "neko-tdd").length, "404 直接失败不重试").toBe(1)
   }, 30000)
 
   test("连续两轮进度不串:第一轮 neko-tdd、第二轮 neko-security 各自进度/提示词/会话记录独立,旧 taskId 只回空进度", async () => {
@@ -837,6 +998,11 @@ describe("缺专家文件时有提示(4-1)", () => {
       expect(prompt).toContain("帮我补测试用例")
       expect(prompt).not.toContain("主脑判断本轮无需召集专家会诊")
       expect(prompt).not.toContain("专家意见:")
+      // 无可用专家包但本轮触发了会诊(首轮自动):也要注入工坊专用规则
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
       const prog = await progress(s, "no-dir-1")
       expect(prog.phase).toBe("done")
       expect(prog.status).toBe("no_experts")
@@ -849,6 +1015,16 @@ describe("缺专家文件时有提示(4-1)", () => {
       expect(am.length).toBe(1)
       expect(am[0].expertPanel.status).toBe("no_experts")
       expect(am[0].expertPanel.reason).toBe("没有可用的专家成员")
+      // 非首轮手动 consult:true 同样触发会诊但无可用专家包:仍注入工坊专用规则
+      const r2 = await task(s, "再补一个用例", { consult: true, taskId: "no-dir-2" })
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      expect(r2.j.expertPanel.status).toBe("no_experts")
+      expect(up.requests.length, "没有专家包就不该发任何会诊请求").toBe(0)
+      const prompt2 = s.capturedPrompt()
+      expect(prompt2).toContain("工坊专用规则")
+      expect(prompt2).toContain("意见仅供参考")
+      expect(prompt2).toContain("工坊规则优先")
+      expect(prompt2).toContain("不套用 forge 门禁")
     } finally {
       await s.stop()
       await up.close()
@@ -887,6 +1063,10 @@ describe("缺专家文件时有提示(4-1)", () => {
       const prompt = s.capturedPrompt()
       expect(prompt).toContain("帮我补测试用例")
       expect(prompt).not.toContain("主脑判断本轮无需召集专家会诊")
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
       const prog = await progress(s, "no-member-1")
       expect(prog.phase).toBe("done")
       expect(prog.status).toBe("no_experts")
@@ -920,6 +1100,11 @@ describe("缺专家文件时有提示(4-1)", () => {
       expect(p.reason).toBe("没有可用的专家成员")
       expect(p.members).toEqual([])
       expect(up.requests.length).toBe(0)
+      const prompt = s.capturedPrompt()
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
       const prog = await progress(s, "no-manifest-1")
       expect(prog.phase).toBe("done")
       expect(prog.status).toBe("no_experts")

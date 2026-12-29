@@ -217,6 +217,8 @@ type StudioOpts = {
   apis?: unknown
   settings?: Record<string, unknown>
   sessionsSeed?: unknown
+  /** 只在临时副本上改 wb-studio.mjs(用于注入会诊异常等故障,不碰仓库源码) */
+  patchStudio?: (src: string) => string
 }
 
 async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promise<Studio> {
@@ -233,6 +235,10 @@ async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promi
   }
   try {
     copyFileSync(join(ROOT, "wb-studio.mjs"), join(dir, "wb-studio.mjs"))
+    if (opts.patchStudio) {
+      const p = join(dir, "wb-studio.mjs")
+      writeFileSync(p, opts.patchStudio(readFileSync(p, "utf8")), "utf8")
+    }
     copyFileSync(join(ROOT, "wb-agent-lib.mjs"), join(dir, "wb-agent-lib.mjs"))
     cpSync(join(ROOT, "src"), join(dir, "src"), { recursive: true })
     cpSync(join(ROOT, "experts"), join(dir, "experts"), { recursive: true })
@@ -391,6 +397,12 @@ describe("专家会诊结局状态(1-3)", () => {
     const prompt = studio.capturedPrompt()
     expect(prompt).toContain("主脑判断本轮无需召集专家会诊")
     expect(prompt).not.toContain("各专家已并行提交")
+    // 3E:本轮触发了会诊但没拿到意见,也要注入【专家会诊模式】块 + 工坊专用规则
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
     const prog = await progress(studio)
     expect(prog.phase).toBe("done")
     expect(prog.status).toBe("no_experts")
@@ -486,6 +498,12 @@ describe("专家会诊结局状态(1-3)", () => {
     expect(prompt).not.toContain("无需召集专家会诊")
     expect(prompt).not.toContain("主脑判断")
     expect(prompt).not.toContain("各专家已并行提交")
+    // 3E:全部失败没拿到意见,仍注入【专家会诊模式】块 + 工坊专用规则
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
     const prog = await progress(studio)
     expect(prog.phase).toBe("done")
     expect(prog.status).toBe("all_failed")
@@ -512,6 +530,14 @@ describe("专家会诊结局状态(1-3)", () => {
     expect(prompt).toContain("本轮专家会诊因上游限流未能完成")
     expect(prompt).not.toContain("无需召集专家会诊")
     expect(prompt).not.toContain("各专家已并行提交")
+    // 3E:限流没拿到意见,仍注入【专家会诊模式】块 + 工坊专用规则
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    // 429 限流不重试:1 位专家只请求 1 次
+    expect(upstream.requests.filter((r) => r.kind === "panel").length).toBe(1)
   }, 30000)
 
   test("限流熔断(连续 3 位 429):status=rate_limited,剩余成员标「上游限流,已跳过」,skipped=true", async () => {
@@ -638,6 +664,12 @@ describe("专家会诊结局状态(1-3)", () => {
       expect(prompt).toContain("本轮专家会诊到达总时限未能完成")
       expect(prompt).not.toContain("无需召集专家会诊")
       expect(prompt).not.toContain("时间预算用尽")
+      // 3E:到总时限没拿到意见,仍注入【专家会诊模式】块 + 工坊专用规则
+      expect(prompt).toContain("专家会诊模式(已启用)")
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
     } finally {
       await s.stop()
       await up.close()
@@ -660,7 +692,7 @@ describe("专家会诊触发与注入(2-1)", () => {
   })
   beforeEach(() => { upstream.reset({}) })
 
-  test("首轮自动触发并注入纪律块;第二轮默认不触发也不注入;手动 consult 触发且拿到意见才注入", async () => {
+  test("首轮自动触发并注入纪律块;第二轮默认不触发也不注入;手动 consult 触发即注入(拿到意见带意见,没拿到意见带说明与工坊规则)", async () => {
     await newSession(studio)
     studio.setRouter(JSON.stringify(["neko-tdd"]))
     upstream.reset({ defaultPanel: "ok" })
@@ -692,16 +724,20 @@ describe("专家会诊触发与注入(2-1)", () => {
     prompt = studio.capturedPrompt()
     expect(prompt).toContain("专家会诊模式(已启用)")
     expect(prompt).toContain("专家意见:neko-tdd")
-    // 第二轮手动 consult:true 但本轮没选到专家(没拿到意见):不注入任何专家块
+    // 第二轮手动 consult:true 但本轮没选到专家(没拿到意见):3E 选项A 仍注入专家块 + 工坊专用规则 + 跳过说明
     studio.setRouter("[]")
     upstream.reset({ defaultPanel: "ok" })
     const r4 = await task(studio, "随便聊聊", { consult: true })
     expect(r4.j.ok, String(r4.j.error)).toBe(true)
     expect(r4.j.expertPanel.status).toBe("no_experts")
     prompt = studio.capturedPrompt()
-    expect(prompt).not.toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    expect(prompt).toContain("主脑判断本轮无需召集专家会诊")
     expect(prompt).not.toContain("本轮没有可用的专家成员")
-    expect(prompt).not.toContain("主脑判断本轮无需召集专家会诊")
   }, 30000)
 
   test("会诊中途被用户停止、user 消息没写入:会话仍算首轮,下次不传 consult 仍自动会诊", async () => {
@@ -788,6 +824,12 @@ describe("会诊直连 API(2-3)", () => {
       const prompt = s.capturedPrompt()
       expect(prompt).toContain("本轮专家会诊未进行——没有可用的直连 API,已跳过会诊")
       expect(prompt).not.toContain("专家意见:")
+      // 3E:没有可用直连 API(no_api)没拿到意见,仍注入【专家会诊模式】块 + 工坊专用规则
+      expect(prompt).toContain("专家会诊模式(已启用)")
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
       const prog = await progress(s)
       expect(prog.phase).toBe("done")
       expect(prog.status).toBe("no_api")
@@ -1440,7 +1482,7 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     expect(summary.endsWith("…(会诊意见过长已截断)")).toBe(true)
   }, 30000)
 
-  test("3-4:拿到会诊意见时注入工坊专用短文本,不再注入主理人文档的团队总原则;没拿到意见/非首轮默认不注入", async () => {
+  test("3-4:触发会诊就注入工坊专用短文本(拿到意见带意见;没拿到意见也带失败/跳过说明与工坊规则);非首轮默认不注入", async () => {
     studio.setRouter(JSON.stringify(["neko-tdd"]))
     upstream.reset({ defaultPanel: "ok" })
     const r1 = await task(studio, "帮我补测试用例")
@@ -1459,27 +1501,91 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     prompt = studio.capturedPrompt()
     expect(prompt).not.toContain("意见仅供参考")
     expect(prompt).not.toContain("工坊规则优先")
-    // 非首轮手动会诊但主脑没选到专家(没拿到意见):不注入短文本
-    studio.setRouter("[]")
-    upstream.reset({ defaultPanel: "ok" })
-    const r3 = await task(studio, "随便聊聊", { consult: true })
+    expect(prompt).not.toContain("专家会诊模式(已启用)")
+    // 非首轮手动 consult:true 但全部失败(没拿到意见):仍注入专家块 + 工坊专用规则 + 失败说明
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "401" })
+    const r3 = await task(studio, "再检查一下", { consult: true })
     expect(r3.j.ok, String(r3.j.error)).toBe(true)
-    expect(r3.j.expertPanel.status).toBe("no_experts")
+    expect(r3.j.expertPanel.status).toBe("all_failed")
     prompt = studio.capturedPrompt()
-    expect(prompt).not.toContain("工坊专用规则")
-    expect(prompt).not.toContain("意见仅供参考")
-    // 首轮自动会诊但没选到专家(没拿到意见):同样不注入短文本
-    await newSession(studio)
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    expect(prompt).toContain("本轮专家会诊全部失败")
+    // 非首轮手动 consult:true 但主脑没选到专家(没拿到意见):同样注入
     studio.setRouter("[]")
     upstream.reset({ defaultPanel: "ok" })
-    const r4 = await task(studio, "今天随便聊聊天")
+    const r4 = await task(studio, "随便聊聊", { consult: true })
     expect(r4.j.ok, String(r4.j.error)).toBe(true)
     expect(r4.j.expertPanel.status).toBe("no_experts")
     prompt = studio.capturedPrompt()
-    expect(prompt).not.toContain("工坊专用规则")
-    expect(prompt).not.toContain("意见仅供参考")
-    expect(prompt).not.toContain("不套用 forge 门禁")
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    expect(prompt).toContain("主脑判断本轮无需召集专家会诊")
+    // 首轮自动会诊但没选到专家(没拿到意见):同样注入
+    await newSession(studio)
+    studio.setRouter("[]")
+    upstream.reset({ defaultPanel: "ok" })
+    const r5 = await task(studio, "今天随便聊聊天")
+    expect(r5.j.ok, String(r5.j.error)).toBe(true)
+    expect(r5.j.expertPanel.status).toBe("no_experts")
+    prompt = studio.capturedPrompt()
+    expect(prompt).toContain("专家会诊模式(已启用)")
+    expect(prompt).toContain("工坊专用规则")
+    expect(prompt).toContain("意见仅供参考")
+    expect(prompt).toContain("工坊规则优先")
+    expect(prompt).toContain("不套用 forge 门禁")
+    expect(prompt).toContain("主脑判断本轮无需召集专家会诊")
   }, 40000)
+
+  test("3E:会诊异常(runExpertPanel 抛错)时,本轮触发过会诊仍注入【专家会诊模式】块 + 工坊专用规则;非首轮未触发不注入", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, {
+      patchStudio: (src) => {
+        const needle = "panelInfo = await runExpertPanel("
+        if (!src.includes(needle)) throw new Error("wb-studio.mjs 找不到会诊调用点")
+        return src.replace(needle, 'throw new Error("fake panel boom")\n            ' + needle)
+      },
+    })
+    try {
+      // 首轮自动触发会诊 → runExpertPanel 抛错
+      const r1 = await task(s, "帮我补测试用例")
+      expect(r1.j.ok, String(r1.j.error)).toBe(true)
+      expect(r1.j.expertPanel).toBeUndefined()
+      let prompt = s.capturedPrompt()
+      expect(prompt).toContain("专家会诊模式(已启用)")
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
+      // 非首轮手动 consult:true → 同样触发会诊后抛错,仍注入
+      const r2 = await task(s, "再检查一下", { consult: true })
+      expect(r2.j.ok, String(r2.j.error)).toBe(true)
+      expect(r2.j.expertPanel).toBeUndefined()
+      prompt = s.capturedPrompt()
+      expect(prompt).toContain("专家会诊模式(已启用)")
+      expect(prompt).toContain("工坊专用规则")
+      expect(prompt).toContain("意见仅供参考")
+      expect(prompt).toContain("工坊规则优先")
+      expect(prompt).toContain("不套用 forge 门禁")
+      // 非首轮未触发会诊 → 不注入
+      const r3 = await task(s, "继续做")
+      expect(r3.j.ok, String(r3.j.error)).toBe(true)
+      prompt = s.capturedPrompt()
+      expect(prompt).not.toContain("专家会诊模式(已启用)")
+      expect(prompt).not.toContain("工坊专用规则")
+      expect(prompt).not.toContain("意见仅供参考")
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
 })
 
 describe("会诊提示词固定背景(阶段2)", () => {

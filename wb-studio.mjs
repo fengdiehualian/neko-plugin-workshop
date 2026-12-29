@@ -20,7 +20,7 @@ import { join, dirname, basename, normalize, resolve, relative, isAbsolute, deli
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
-import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, formatConsultCard, buildConsultInput, WORKSHOP_INJECTION_TEXT, enginePermissionConfig, pathEscapeKind } from "./wb-agent-lib.mjs"
+import { driveAgent, driveAgentCli, driveZcode, planModelRetry, formatUserMemory, buildWishPrompt, formatExpertBlock, formatConsultCard, buildConsultInput, maskConsultSecrets, WORKSHOP_INJECTION_TEXT, enginePermissionConfig, pathEscapeKind } from "./wb-agent-lib.mjs"
 // 拆分第 1 块:纯工具函数(零状态)。搬走的是定义,调用点一字未改。
 import { THINK_LEVELS, writeJsonAtomic, openaiEffort, estTokens, sessionTokens } from "./src/studio/util.mjs"
 import { loadConfig } from "./src/studio/config.mjs"
@@ -700,19 +700,25 @@ function dropLeadExpertSettings(packs) {
   }
   return changed
 }
-/** 专家会诊提示块(未启用/无可用包 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
- *  首轮之后的轮次默认不注入 formatExpertBlock;只有本轮真的做了会诊、拿到意见(summary 非空)才注入。
- *  工坊专用短文本(3-4)只在拿到会诊意见时随块注入,不再注入主理人文档里的「团队总原则」。 */
-async function expertPrompt(panel, firstRound = false) {
+/** 专家会诊提示块(未启用 → 空串);传 panel 时按会诊结局(status)追加结果或未完成说明。
+ *  首轮自动会诊或本轮手动触发会诊(consult:true)时都注入:拿到意见带意见,没拿到意见也注入【专家会诊模式】块 +
+ *  工坊专用短文本 + 失败/跳过说明;无可用专家包或会诊异常时也注入工坊专用短文本;非首轮未触发会诊不注入。
+ *  不再注入主理人文档里的「团队总原则」。 */
+async function expertPrompt(panel, firstRound = false, consulted = false) {
   if (!config.expertMode) return ""
   const gotOpinions = !!(panel && panel.summary)
-  if (!firstRound && !gotOpinions) return ""
+  const triggered = !!(firstRound || consulted)
+  if (!triggered && !gotOpinions) return ""
   const pack = pickExpertPack(await getExperts())
-  if (!pack) return ""
-  let block = formatExpertBlock(pack, gotOpinions ? WORKSHOP_INJECTION_TEXT : "", 2200, config.expertDisabled || [])
-  if (!block || !panel) return block
+  if (!pack) return WORKSHOP_INJECTION_TEXT
+  let block = formatExpertBlock(pack, WORKSHOP_INJECTION_TEXT, 2200, config.expertDisabled || [])
+  if (!block) return triggered ? WORKSHOP_INJECTION_TEXT : ""
+  if (!panel) {
+    // runExpertPanel 异常/未返回:仍保留【专家会诊模式】块 + 工坊专用规则,并说明本轮没拿到意见
+    return block + "\n\n(注意:本轮专家会诊未能完成,未能取得专家意见,请直接以主理人身份给出高质量回答,不要假装引用专家意见。)"
+  }
   const st = panel.status || ""
-  const why = panel.reason ? "(" + panel.reason + ")" : ""
+  const why = panel.reason ? "(" + maskConsultSecrets(String(panel.reason)) + ")" : ""
   if (panel.summary) {
     if (st === "partial" || st === "deadline") {
       const tag = st === "deadline" ? "已到总时限" : "部分完成"
@@ -916,9 +922,9 @@ function clipErrText(s, max = EXPERT_PANEL_ERR_MAX) {
   }
   return str.slice(0, cut).replace(/[\s,，、;；:：]+$/, "") + "…"
 }
-/** 失败原因归类(短,给用户看) */
+/** 失败原因归类(短,给用户看);上游错误原文先脱敏再归类/截断,避免密钥进提示词、进度与会话文件 */
 function panelErrText(r) {
-  const s = String((r && r.error) || "")
+  const s = maskConsultSecrets(String((r && r.error) || ""))
   if (/tpm|rpm|rate.?limit|429|quota|overloaded|queue_full|限流/i.test(s)) return "上游限流"
   if (/timeout|超时|挂死/i.test(s)) return "响应超时"
   if (/ECONNREFUSED|fetch failed|连接失败|connect/i.test(s)) return "连接失败"
@@ -1086,15 +1092,17 @@ async function runPanelAgent(prompt, budget, timeoutSec = EXPERT_PANEL_TIMEOUT_S
     if (budget.isUserStopped()) err = "用户已停止"
     else if (budget.isDeadline() || c.error === "会诊总时限已到") err = "会诊总时限已到"
     else if (c.error === "任务已停止") err = "任务已停止"
-    return { out: "", err }
+    return { out: "", err, status: c.status }
   }
   let r = await attempt(EXPERT_PANEL_MAX_TOKENS)
   if (opts && opts.noRetry) return finish(r.out, r.err)
   const waitLeft = budget.remainingMs() - EXPERT_PANEL_MIN_LEFT_MS
+  // 3D:400/401/403/404 是请求/鉴权/路径/模型配置问题,重试也不会变,直接失败;429 走限流不重试,5xx/网络/超时仍短重试一次
+  const directFail = r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404
   if (!r.out && r.truncated && !budget.signal.aborted && waitLeft > 0) {
     // 截断:提高预算立刻重试一次,给推理思考留余量、保证可见四段意见完整
     if (budget.remainingMs() > EXPERT_PANEL_MIN_LEFT_MS) r = await attempt(EXPERT_PANEL_RETRY_MAX_TOKENS)
-  } else if (!r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && r.err !== "会诊总时限已到" && !budget.signal.aborted && waitLeft > 0) {
+  } else if (!directFail && !r.out && r.err.indexOf("限流") < 0 && r.err.indexOf("停止") < 0 && r.err !== "会诊总时限已到" && !budget.signal.aborted && waitLeft > 0) {
     // 短重试一次:限流交给熔断、已停止/已到总时限不再敲;等待可被停止/总截止中断,且受剩余预算约束
     const waitMs = Math.min(EXPERT_PANEL_RETRY_MS, waitLeft)
     if (waitMs > 0) await panelSleep(waitMs, budget.signal)
@@ -1817,7 +1825,7 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     if (!r2.ok) {
       let j2 = null
       try { j2 = JSON.parse(raw2) } catch {}
-      return { ok: false, text: "", error: httpErrText(r2, raw2), usage: parsed.usage || chatUsageOf("openai", j2) || null }
+      return { ok: false, text: "", error: httpErrText(r2, raw2), status: r2.status, usage: parsed.usage || chatUsageOf("openai", j2) || null }
     }
     const text2 = String(parsed.text || "").trim()
     if (isTruncatedFinish(parsed.finishReason)) return { ok: false, text: text2, error: "专家输出被截断", usage: parsed.usage || null, finishReason: parsed.finishReason, truncated: true }
@@ -1848,7 +1856,7 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     if (!res.ok) {
       let j = null
       try { j = JSON.parse(raw) } catch {}
-      return { ok: false, text: "", error: httpErrText(res, raw), usage: chatUsageOf(protocol, j) || null }
+      return { ok: false, text: "", error: httpErrText(res, raw), status: res.status, usage: chatUsageOf(protocol, j) || null }
     }
     let j = null
     try { j = JSON.parse(raw) } catch {}
@@ -4441,7 +4449,7 @@ const srv = createServer(async (req, res) => {
             return
           }
         }
-        const expertBlock = await expertPrompt(panelInfo, firstRound) // 首轮注入纪律块;之后只有本轮拿到会诊意见才注入(空串=未启用/不注入)
+        const expertBlock = await expertPrompt(panelInfo, firstRound, willConsult) // 本轮触发会诊就注入专家块与工坊专用规则(拿到意见带意见,没拿到带失败/跳过说明);未触发不注入
         const panelBrief = panelBriefOf(panelInfo)
         const driveOpts = {
           text: buildWishPrompt(text, mode, askCount, memory, userMem, expertBlock), dir: config.workspace, model: config.model,
@@ -4521,6 +4529,9 @@ const srv = createServer(async (req, res) => {
           if (!result.ok && !String(result.error || "").trim() && result.retries && result.retries.length) {
             result.error = noResponseError(result.retries)
           }
+          // 3C:上游错误原文进消息/响应/会话文件前先脱敏(上面的分类/翻译仍用原文)
+          const maskedRawError = maskConsultSecrets(rawErrorText)
+          if (typeof result.error === "string" && result.error) result.error = maskConsultSecrets(result.error)
           recordExpertSessionUsage(s, panelBrief)
           s.messages.push({ role: "user", content: text, at: Date.now(), mode })
           s.expertRoundDone = true // 写入 user 消息即视为已过首轮(之后默认不再注入专家纪律块/自动会诊)
@@ -4536,7 +4547,7 @@ const srv = createServer(async (req, res) => {
               content: result.reply,
               at: Date.now(),
               error: result.ok ? undefined : String(result.error || ""),
-              rawError: result.ok ? undefined : (rawErrorText || undefined),
+              rawError: result.ok ? undefined : (maskedRawError || undefined),
               usage: zTurnTotal > 0 ? zu : undefined,
               model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined,
               artifacts: result.artifacts || [],
@@ -4544,7 +4555,7 @@ const srv = createServer(async (req, res) => {
               expertPanel: panelBrief,
             })
           } else {
-            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error || ""), rawError: rawErrorText || undefined, usage: zTurnTotal > 0 ? zu : undefined, model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
+            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error || ""), rawError: maskedRawError || undefined, usage: zTurnTotal > 0 ? zu : undefined, model: zTurnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
           }
           if (s.title === "新对话" && text) {
             s.title = text.replace(/\s+/g, " ").slice(0, 18) + (text.length > 18 ? "…" : "")
@@ -4557,7 +4568,7 @@ const srv = createServer(async (req, res) => {
             saveSessions()
           }
           result.sessionId = s.id
-          if (!result.ok && rawErrorText) result.rawError = rawErrorText
+          if (!result.ok && maskedRawError) result.rawError = maskedRawError
           if (compactInfo) result.compact = compactInfo
           if (compactAfterCli) result.compactAfter = compactAfterCli
           if (panelBrief) result.expertPanel = panelBrief
@@ -4582,6 +4593,9 @@ const srv = createServer(async (req, res) => {
           s.engineSessionId = result.sessionId || s.engineSessionId
           s.updatedAt = Date.now()
           const rawErrorText = String(result.error || "")
+          // 3C:上游错误原文进消息/响应/会话文件前先脱敏(下面的分类/翻译仍用原文)
+          const maskedRawError = maskConsultSecrets(rawErrorText)
+          const maskedError = maskConsultSecrets(rawErrorText)
           recordExpertSessionUsage(s, panelBrief)
           s.messages.push({ role: "user", content: text, at: Date.now(), mode })
           s.expertRoundDone = true // 写入 user 消息即视为已过首轮
@@ -4603,14 +4617,14 @@ const srv = createServer(async (req, res) => {
               thinking: result.thinking || undefined,
               usage: turnTotal > 0 ? u : undefined,
               model: turnTotal > 0 ? (modelAtStart || undefined) : undefined,
-              error: result.ok ? undefined : String(result.error || ""),
-              rawError: result.ok ? undefined : (rawErrorText || undefined),
+              error: result.ok ? undefined : maskedError,
+              rawError: result.ok ? undefined : (maskedRawError || undefined),
               artifacts: result.artifacts || [],
               modifiedFiles: result.modifiedFiles || [],
               expertPanel: panelBrief,
             })
           } else if (result.error) {
-            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: String(result.error), rawError: rawErrorText || undefined, usage: turnTotal > 0 ? u : undefined, model: turnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
+            s.messages.push({ role: "assistant", content: "", at: Date.now(), error: maskedError, rawError: maskedRawError || undefined, usage: turnTotal > 0 ? u : undefined, model: turnTotal > 0 ? (modelAtStart || undefined) : undefined, expertPanel: panelBrief })
           }
           // 首条用户消息截断为标题
           if (s.title === "新对话" && text) {
@@ -4626,7 +4640,7 @@ const srv = createServer(async (req, res) => {
           }
           if (!result.ok) {
             const raw = rawErrorText
-            if (raw) result.rawError = raw
+            if (raw) result.rawError = maskedRawError
             if (result.stopped) {
               result.error = "任务已停止"
             } else if (/\b401\b|\b403\b|unauthorized|api[\s_-]?key|apikey|incorrect api key|invalid[\s_-]*(?:api[\s_-]*)?(?:key|token)\b/i.test(raw)) {
@@ -4661,6 +4675,8 @@ const srv = createServer(async (req, res) => {
             if (result.retries && result.retries.length && !/已自动重试/.test(result.error)) {
               result.error += `(已自动重试 ${result.retries.length} 次)`
             }
+            // 翻译后的错误可能仍带上游原文(如限流提示里的 message),响应前再脱敏一次
+            if (typeof result.error === "string" && result.error) result.error = maskConsultSecrets(result.error)
             result.sessionId = s.id
           }
           result.sessionId = s.id // 网页层拿到的统一是工坊会话 id
