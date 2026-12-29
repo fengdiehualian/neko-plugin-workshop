@@ -19,6 +19,17 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const SKILL_DIR = join(ROOT, "packs", "neko-plugin", "skill", "neko-plugin-dev")
 const temps: string[] = []
 
+/** 卡片里命中禁用语时,只有同一句前面带否定词(不/别/勿/无需…)才算「提醒不要写」,不算要求 */
+function cardRequires(text: string, re: RegExp): boolean {
+  const g = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")
+  for (const m of text.matchAll(g)) {
+    const idx = m.index ?? 0
+    const sentence = text.slice(Math.max(0, idx - 24), idx).split(/[\n。；;！!，,：:]/).pop() || ""
+    if (!/(?:不|别|勿|无需|无须|不要|不用|不得|避免|禁止)/.test(sentence)) return true
+  }
+  return false
+}
+
 afterAll(async () => {
   for (const d of temps) await rm(d, { recursive: true, force: true })
 })
@@ -192,6 +203,63 @@ describe("会诊卡(3-1)", () => {
       for (const sec of ["结论", "依据", "风险", "建议"]) {
         expect(fmt, id + " 输出格式应对齐四段模板的「" + sec + "」").toContain(sec)
       }
+    }
+  })
+
+  test("9 张会诊卡不含审查报告式要求:不写「通过 / N 严重」「红 / 绿」「文件:行」、行号、测试结果与审查结论", async () => {
+    const packs = await loadExperts()
+    const neko = packs.find((p) => p.id === "neko-plugin-ops")!
+    const lead = neko.manifest!.teamInfo?.leadAgent ?? neko.manifest!.agentName
+    const memberIds = neko.manifest!.members!.map((m) => m.id).filter((id) => id !== lead)
+    expect(memberIds).toHaveLength(9)
+    const forbidden: Array<[string, RegExp]> = [
+      ["通过 / N 严重", /通过\s*[/／]\s*N\s*严重|N\s*严重/],
+      ["红 / 绿", /红\s*[-–—/／]\s*绿/],
+      ["文件:行", /文件\s*[:：]\s*行/],
+      ["行号", /行号/],
+      ["测试结果", /测试[^\n]{0,6}结果/],
+      ["审查结论", /审查结论/],
+      ["严重级/严重度/发现数", /严重级|严重度|发现数/],
+      ["通过/失败数", /通过\s*[/／]\s*失败/],
+      ["代码证据", /代码证据/],
+      ["位置(文件:行) / 位置 + 理由", /位置\s*[+＋（(]/],
+    ]
+    for (const id of memberIds) {
+      const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", "agents", id + ".md")).text()
+      const card = parseConsultCard(text)
+      expect(card, id + " 缺「## 会诊卡」段").not.toBeNull()
+      // 只看「## 会诊卡」段(card.raw):正文里正常审查用的格式不受此限
+      for (const [label, re] of forbidden) {
+        expect(cardRequires(card!.raw, re), id + " 的会诊卡不应要求「" + label + "」(只检查卡片段,不误伤正文)").toBe(false)
+      }
+    }
+  })
+
+  test("neko-plugin-dev 会诊卡写全 plugin.toml 四必填字段 id / name / version / entry", async () => {
+    const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", "agents", "neko-plugin-dev.md")).text()
+    const card = parseConsultCard(text)
+    expect(card, "neko-plugin-dev 缺「## 会诊卡」段").not.toBeNull()
+    for (const field of ["id", "name", "version", "entry"]) {
+      const re = new RegExp("(^|[^A-Za-z0-9_])" + field + "([^A-Za-z0-9_]|$)")
+      expect(card!.raw, "neko-plugin-dev 会诊卡缺 plugin.toml 必填字段「" + field + "」").toMatch(re)
+    }
+  })
+
+  test("只检查会诊卡段:正文里正常审查用的格式保留(不误伤正文)", async () => {
+    const dir = join(EXPERTS_DIR, "neko-plugin-ops", "agents")
+    const bodyCases: Array<[string, string]> = [
+      ["neko-reviewer.md", "通过 / 有 N 个严重 + M 个建议"],
+      ["neko-reviewer.md", "位置(文件:行)"],
+      ["neko-tdd.md", "红-绿-重构"],
+      ["neko-security.md", "位置(文件:行)"],
+      ["neko-security.md", "CWE / OWASP"],
+    ]
+    for (const [file, needle] of bodyCases) {
+      const text = await Bun.file(join(dir, file)).text()
+      const card = parseConsultCard(text)
+      expect(card, file + " 缺「## 会诊卡」段").not.toBeNull()
+      const body = text.replace(card!.raw, "")
+      expect(body, file + " 正文(会诊卡之外)应保留:" + needle).toContain(needle)
     }
   })
 

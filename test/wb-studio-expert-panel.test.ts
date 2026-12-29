@@ -419,7 +419,9 @@ describe("专家会诊结局状态(1-3)", () => {
     for (const label of ["职责:", "不管什么:", "检查要点:", "输出格式:"]) {
       expect(panelReq?.prompt).toContain(label)
     }
-    expect(panelReq?.prompt).toContain("红-绿-重构")
+    // 阶段2:会诊卡改为开工前提醒口径(不再要求「红-绿-重构」),这里改断言新卡仍保留的短语,继续覆盖「卡片内容进入提示词」
+    expect(panelReq?.prompt).toContain("测试先行")
+    expect(panelReq?.prompt).toContain("正常路径")
     expect(panelReq?.prompt).not.toContain("缺会诊卡")
   }, 30000)
 
@@ -1478,6 +1480,64 @@ describe("会诊输出四段模板与工坊专用注入(3-3 / 3-4)", () => {
     expect(prompt).not.toContain("意见仅供参考")
     expect(prompt).not.toContain("不套用 forge 门禁")
   }, 40000)
+})
+
+describe("会诊提示词固定背景(阶段2)", () => {
+  let upstream: FakeUpstream
+  let studio: Studio
+  beforeAll(async () => {
+    upstream = await startFakeUpstream()
+    studio = await startStudio(upstream)
+  })
+  afterAll(async () => {
+    if (studio) await studio.stop()
+    if (upstream) await upstream.close()
+  })
+  beforeEach(async () => {
+    upstream.reset({})
+    await newSession(studio)
+  })
+
+  test("专家提示词带固定背景六项:这是 N.E.K.O 插件、用户零基础、看不到代码不能运行、只给开工前要注意的点、不写行号/测试结果/审查结论、不确定就说不确定", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const r = await task(studio, "帮我补测试用例", { consult: true })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const req = upstream.requests.find((x) => x.kind === "panel" && x.id === "neko-tdd")
+    expect(req, "应发出专家面板请求").toBeTruthy()
+    const p = req!.prompt
+    expect(p, "固定背景缺「这是 N.E.K.O 插件」").toMatch(/N\.?E\.?K\.?O\.?[^\n]{0,4}插件/)
+    expect(p, "固定背景缺「用户零基础」").toContain("零基础")
+    expect(p, "固定背景缺「专家看不到代码」").toMatch(/(?:看不到|看不见|不能看|无法看|没法看)[^\n]{0,6}代码/)
+    expect(p, "固定背景缺「专家不能运行」").toMatch(/(?:不能|无法|没法|不可)[^\n]{0,6}运行/)
+    expect(p, "固定背景缺「开工前」").toContain("开工前")
+    expect(p, "固定背景缺「只给开工前要注意的点」").toMatch(/只[^\n]{0,12}(?:开工前|要注意|注意)/)
+    // 「不写行号、测试结果和审查结论」:三个词都要出现且在同一句否定语境里
+    expect(p, "固定背景缺「不写行号」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}行号/)
+    expect(p, "固定背景缺「不写测试结果」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}测试结果/)
+    expect(p, "固定背景缺「不写审查结论」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}审查结论/)
+    expect(p, "固定背景缺「不确定就说不确定」").toMatch(/不确定就(?:说|写|标明|说明)?不确定|没把握/)
+  }, 30000)
+
+  test("主脑路由提示词同样带固定背景六项:这是 N.E.K.O 插件、用户零基础、看不到代码不能运行、只给开工前要注意的点、不写行号/测试结果/审查结论、不确定就说不确定", async () => {
+    studio.setRouter(JSON.stringify(["neko-tdd"]))
+    upstream.reset({ defaultPanel: "ok" })
+    const r = await task(studio, "帮我补测试用例", { consult: true })
+    expect(r.j.ok, String(r.j.error)).toBe(true)
+    const req = upstream.requests.find((x) => x.kind === "router")
+    expect(req, "应发出主脑路由请求").toBeTruthy()
+    const p = req!.prompt
+    expect(p, "主脑路由固定背景缺「这是 N.E.K.O 插件」").toMatch(/N\.?E\.?K\.?O\.?[^\n]{0,4}插件/)
+    expect(p, "主脑路由固定背景缺「用户零基础」").toContain("零基础")
+    expect(p, "主脑路由固定背景缺「专家看不到代码」").toMatch(/(?:看不到|看不见|不能看|无法看|没法看)[^\n]{0,6}代码/)
+    expect(p, "主脑路由固定背景缺「专家不能运行」").toMatch(/(?:不能|无法|没法|不可)[^\n]{0,6}运行/)
+    expect(p, "主脑路由固定背景缺「开工前」").toContain("开工前")
+    expect(p, "主脑路由固定背景缺「只给开工前要注意的点」").toMatch(/只[^\n]{0,12}(?:开工前|要注意|注意)/)
+    expect(p, "主脑路由固定背景缺「不写行号」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}行号/)
+    expect(p, "主脑路由固定背景缺「不写测试结果」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}测试结果/)
+    expect(p, "主脑路由固定背景缺「不写审查结论」").toMatch(/(?:不|别|勿|无需|无须|不要|不用|不得|禁止)[^\n。；;]{0,40}审查结论/)
+    expect(p, "主脑路由固定背景缺「不确定就说不确定」").toMatch(/不确定就(?:说|写|标明|说明)?不确定|没把握/)
+  }, 30000)
 })
 
 describe("专家模式关闭时不注入工坊专用文本(3-4)", () => {

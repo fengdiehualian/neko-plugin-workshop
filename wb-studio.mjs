@@ -870,12 +870,23 @@ function consultInputParts(input) {
   if (input && typeof input === "object") return { text: String(input.text == null ? "" : input.text), recent: String(input.recent == null ? "" : input.recent) }
   return { text: String(input == null ? "" : input), recent: "" }
 }
+/** 专家会诊固定背景(阶段2):所有构造专家提示词(专家面板/主脑路由)的路径共用同一份,六项缺一不可 */
+const EXPERT_FIXED_BACKGROUND = [
+  "【固定背景】",
+  "· 这是 N.E.K.O 插件:用户要把自己的想法做成 N.E.K.O 插件。",
+  "· 用户零基础:不会写代码,也说不清技术细节,请用中文大白话。",
+  "· 专家看不到代码,也不能运行代码或测试,只能根据用户原话判断。",
+  "· 只给开工前要注意的点:提醒用户动手前最该注意什么、容易踩什么坑。",
+  "· 不写行号、不写测试结果、不写审查结论,也不写代码片段。",
+  "· 不确定就说不确定:没把握或缺少依据时直接写明,并说明原因或待确认点。",
+]
 function panelPrompt(input, m, card) {
   const { text, recent } = consultInputParts(input)
   return [
     `你是「${m.name}」${m.role ? "(" + m.role + ")" : ""}。`,
     formatConsultCard(card),
     "（以上会诊卡的「输出格式」是下面四段模板的补充;如有出入,以四段模板为准。）",
+    ...EXPERT_FIXED_BACKGROUND,
     ...(recent ? [`此前的往来(最近上文,仅供衔接):\n${recent}`] : []),
     `用户正在进行的工作(原话):${text}`,
     "请只从你的专业角度,用中文大白话按「结论、依据、风险、建议」四段输出(每段一行,结论先行;不寒暄、不写代码、不复述愿望):",
@@ -1097,6 +1108,8 @@ function routerPrompt(input, members) {
   const roster = members.map((m) => `${m.id}=${m.name}${m.role ? "(" + m.role + ")" : ""}`).join("、")
   return [
     "你是专家会诊的主脑调度器。根据用户要做的事判断需要召集哪几位专家会诊;不相关的不选,最多选 5 位;确实谁都不需要就选空。",
+    ...EXPERT_FIXED_BACKGROUND,
+    "请按这个场景挑最相关的专家。",
     `可选专家:${roster}`,
     ...(recent ? [`此前的往来(最近上文,供判断上下文):\n${recent}`] : []),
     `用户要做的事:${text}`,
