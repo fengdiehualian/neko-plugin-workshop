@@ -189,6 +189,177 @@ describe("maskConsultSecrets(会诊输入脱敏 3-2)", () => {
       expect(maskConsultSecrets(s), "正常文本被误伤:" + s).toBe(s)
     }
   })
+
+  test("2A 补齐漏掉的写法:驼峰键名/转义 JSON/全角冒号/Cookie 会话键都脱敏且幂等", () => {
+    const cases: [string, string[]][] = [
+      // 驼峰键名:键名不再要求必须有下划线/连字符分隔
+      ["appSecret: fakeAppSecret123", ["fakeAppSecret123"]],
+      ["botToken: fakeBotToken123", ["fakeBotToken123"]],
+      ["authToken: fakeAuthToken123", ["fakeAuthToken123"]],
+      ["openaiApiKey: fakeOpenaiApiKey123", ["fakeOpenaiApiKey123"]],
+      ["userPassword: fakeUserPassword123", ["fakeUserPassword123"]],
+      ['{"appSecret":"fakeJsonAppSecret123"}', ["fakeJsonAppSecret123"]],
+      ['{"botToken":"fakeJsonBotToken123"}', ["fakeJsonBotToken123"]],
+      ['{"openaiApiKey":"fakeJsonOpenaiKey123"}', ["fakeJsonOpenaiKey123"]],
+      ["appSecret=fakeEqAppSecret123", ["fakeEqAppSecret123"]],
+      ["userPassword=fakeEqUserPassword123", ["fakeEqUserPassword123"]],
+      // 转义 JSON:键与值的引号带反斜杠
+      ['{\\"api_key\\":\\"fakeEscapedKey123\\"}', ["fakeEscapedKey123"]],
+      ['\\"api_key\\":\\"fakeEscapedKey456\\"', ["fakeEscapedKey456"]],
+      ['{\\"password\\":\\"fakeEscapedPw123\\"}', ["fakeEscapedPw123"]],
+      ['{\\"appSecret\\":\\"fakeEscapedAppSecret123\\"}', ["fakeEscapedAppSecret123"]],
+      // 全角冒号与中文键名
+      ["密码：fakeFullWidthPw123", ["fakeFullWidthPw123"]],
+      ["password：fakeFullWidthPassword123", ["fakeFullWidthPassword123"]],
+      ["api_key：fakeFullWidthKey123", ["fakeFullWidthKey123"]],
+      ["密码: fakeChineseKeyPw123", ["fakeChineseKeyPw123"]],
+      ["密码=fakeChineseKeyPw456", ["fakeChineseKeyPw456"]],
+      // Cookie/Set-Cookie 头整值与常见会话键
+      ["Cookie: SESSDATA=fakeSessData123; bili_jct=fakeJct123", ["fakeSessData123", "fakeJct123"]],
+      ["Cookie: theme=dark; custom=fakeCookiePref123", ["fakeCookiePref123"]],
+      ["cookie: theme=dark; custom=fakeCookiePref456", ["fakeCookiePref456"]],
+      ["Set-Cookie: sessionid=fakeSession123; Path=/", ["fakeSession123"]],
+      ["Set-Cookie: theme=dark; pref=fakeSetCookie123; Path=/", ["fakeSetCookie123"]],
+      ["SESSDATA=fakeSessData789", ["fakeSessData789"]],
+      ["SESSDATA=fakeSessData111; bili_jct=fakeJct222", ["fakeSessData111", "fakeJct222"]],
+      ["bili_jct=fakeJct333", ["fakeJct333"]],
+      ["JSESSIONID=fakeJsess123", ["fakeJsess123"]],
+      ["PHPSESSID=fakePhp123", ["fakePhp123"]],
+      ["sessionid=fakeSession789", ["fakeSession789"]],
+    ]
+    for (const [inp, secrets] of cases) {
+      const out = maskConsultSecrets(inp)
+      for (const secret of secrets) expect(out, inp).not.toContain(secret)
+      expect(out, inp).toContain(U)
+      expect(maskConsultSecrets(out), "幂等:" + inp).toBe(out)
+    }
+    // Cookie 头只换到行尾,不吞掉后面的正常内容
+    const multi = maskConsultSecrets("请求头:\nCookie: SESSDATA=fakeSessData999; bili_jct=fakeJct999\n其他: ok")
+    expect(multi).not.toContain("fakeSessData999")
+    expect(multi).not.toContain("fakeJct999")
+    expect(multi).toContain(U)
+    expect(multi).toContain("其他: ok")
+    expect(maskConsultSecrets(multi)).toBe(multi)
+  })
+
+  test("2B 正常文本与代码表达式不误伤:max_token 上限/函数调用/环境变量读取保持原样", () => {
+    const normal = [
+      "max_token: 2048",
+      "max_token=2048",
+      "max_token = 4096",
+      '{"max_token": 2048}',
+      "token = get_token()",
+      "token: get_token()",
+      'api_key = os.getenv("X")',
+      "password = get_password()",
+      "secret = load_secret()",
+      "api_key: process.env.OPENAI_API_KEY",
+      "api_key = process.env.OPENAI_API_KEY",
+      'token = os.environ["OPENAI_API_KEY"]',
+      "token = os.environ.get('OPENAI_API_KEY')",
+    ]
+    for (const s of normal) {
+      expect(maskConsultSecrets(s), "正常文本/代码被误伤:" + s).toBe(s)
+    }
+    // 上限字段保留,同一段里的真实密码仍要脱敏
+    const mixed = maskConsultSecrets("max_token: 2048\npassword: mysecret123")
+    expect(mixed).toContain("max_token: 2048")
+    expect(mixed).not.toContain("mysecret123")
+    expect(mixed).toContain(U)
+    expect(maskConsultSecrets(mixed)).toBe(mixed)
+  })
+
+  test("2B 守卫:next_token 与引号字面量仍脱敏,既有敏感键值不放松", () => {
+    const secrets: [string, string][] = [
+      ['api_key = "fakeQuotedKey123"', "fakeQuotedKey123"],
+      ["api_key = 'fakeQuotedKey456'", "fakeQuotedKey456"],
+      ['token = "fakeQuotedToken123"', "fakeQuotedToken123"],
+      ['password = "fakeQuotedPw123"', "fakeQuotedPw123"],
+      ["next_token: fakeNextToken123", "fakeNextToken123"],
+      ["next_token=fakeNextToken456", "fakeNextToken456"],
+      ["next_token = fakeNextToken789", "fakeNextToken789"],
+      ['{"next_token":"fakeNextTokenJson123"}', "fakeNextTokenJson123"],
+      ["password: mysecret123", "mysecret123"],
+      ["token: mysecret123", "mysecret123"],
+      ["OPENAI_API_KEY=plain-secret", "plain-secret"],
+      ["PASSWORD=plain", "plain"],
+    ]
+    for (const [inp, secret] of secrets) {
+      const out = maskConsultSecrets(inp)
+      expect(out, inp).not.toContain(secret)
+      expect(out, inp).toContain(U)
+      expect(maskConsultSecrets(out), "幂等:" + inp).toBe(out)
+    }
+  })
+
+  test("2B 守卫:maxToken/maxTokens 等非敏感驼峰键与普通字段保持原样", () => {
+    const normal = [
+      "maxToken: 2048",
+      "maxTokens: 4096",
+      '{"maxTokens": 4096, "model": "fake-model"}',
+      "publicKey: abc123",
+      "sortKey: name",
+      "token_count: 3",
+    ]
+    for (const s of normal) {
+      expect(maskConsultSecrets(s), "正常驼峰/普通字段被误伤:" + s).toBe(s)
+    }
+    const camel = maskConsultSecrets("apiKey: fakeCamelApiKey123")
+    expect(camel).not.toContain("fakeCamelApiKey123")
+    expect(camel).toContain(U)
+    expect(maskConsultSecrets(camel)).toBe(camel)
+  })
+
+  test("2C 超长连续字母串/引号长串耗时在线性范围,结果正确且幂等", () => {
+    const cases: [string, string, boolean][] = [
+      ["纯字母 100k", "a".repeat(100000), false],
+      ["字母+冒号尾 100k", "a".repeat(100000) + ": 1", false],
+      ["a- 重复 20k", "a-".repeat(10000), false],
+      ["引号+字母 50k", '"' + "a".repeat(50000), false],
+      ["token 未闭合引号+字母 50k", 'token: "' + "a".repeat(50000), true],
+    ]
+    const limitMs = 1000
+    for (const [name, input, masked] of cases) {
+      const t0 = performance.now()
+      const out = maskConsultSecrets(input)
+      const elapsed = performance.now() - t0
+      expect(elapsed, `${name} 耗时 ${elapsed.toFixed(1)}ms 超过 ${limitMs}ms`).toBeLessThan(limitMs)
+      if (masked) {
+        expect(out, name).toContain(U)
+        expect(out, name).not.toContain("a".repeat(64))
+      } else {
+        expect(out, name).toBe(input)
+      }
+      expect(maskConsultSecrets(out), "幂等:" + name).toBe(out)
+    }
+    // 短用例正确性保持不变
+    expect(maskConsultSecrets("password: mysecret123")).toBe("password: <已隐去>")
+    expect(maskConsultSecrets('token: "abc')).toBe('token: "<已隐去>')
+  }, 60000)
+
+  test("2A 守卫:转义 JSON 被截断/引号未闭合时不泄漏明文,双重转义也脱敏,幂等", () => {
+    const cases: [string, string, string[]][] = [
+      ['{\\"api_key\\":\\"fakeTruncated123', '{\\"api_key\\":\\"<已隐去>', ["fakeTruncated123"]],
+      ['password: \\"hunter2', 'password: \\"<已隐去>', ["hunter2"]],
+      ['token: \\"abc', 'token: \\"<已隐去>', ["abc"]],
+      ['{\\\\"api_key\\\\":\\\\"fakeDouble123\\\\"}', '{\\\\"api_key\\\\":\\\\"<已隐去>\\\\"}', ["fakeDouble123"]],
+    ]
+    for (const [inp, want, secrets] of cases) {
+      const out = maskConsultSecrets(inp)
+      for (const secret of secrets) expect(out, inp).not.toContain(secret)
+      expect(out, inp).toBe(want)
+      expect(maskConsultSecrets(out), "幂等:" + inp).toBe(out)
+    }
+  })
+
+  test("2B/2A 守卫:括号包裹的代码表达式保留,Cookie 头只对 key=value 形式整值脱敏,普通文本不误伤", () => {
+    for (const s of ["token = (await get_token())", "token = (get_token())", "Cookie: 巧克力曲奇", "my cookie: 巧克力曲奇"]) {
+      expect(maskConsultSecrets(s), "正常文本/代码被误伤:" + s).toBe(s)
+    }
+    const out = maskConsultSecrets("Cookie: theme=dark; custom=fakeCookieGuard123")
+    expect(out).toBe("Cookie: <已隐去>")
+    expect(maskConsultSecrets(out)).toBe(out)
+  })
 })
 
 describe("buildConsultInput(会诊输入 3-2)", () => {
