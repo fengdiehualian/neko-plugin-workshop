@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer as createHttpServer, request as httpRequest } from "node:http"
 import { createServer as createTcpServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -219,6 +219,8 @@ type StudioOpts = {
   sessionsSeed?: unknown
   /** 只在临时副本上改 wb-studio.mjs(用于注入会诊异常等故障,不碰仓库源码) */
   patchStudio?: (src: string) => string
+  /** 主任务阶段的假 CLI 收到 stdin 后写标记文件并挂住不退出(用于测试主任务停止时消息已保存) */
+  hangCli?: boolean
 }
 
 async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promise<Studio> {
@@ -257,6 +259,21 @@ async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promi
       '  process.stdout.write("主理人已完成汇总")',
       "})",
     ].join("\n"), "utf8")
+    const cliStartedMarker = join(dir, "cli-started.txt")
+    if (opts.hangCli) {
+      // 挂住不返回的假 CLI:收到任务文本先落标记文件,再一直等 /api/stop 杀掉进程树
+      writeFileSync(join(dir, "fake-cli-hang.mjs"), [
+        'import { writeFileSync } from "node:fs"',
+        "const out = process.argv[2]",
+        'let s = ""',
+        'process.stdin.setEncoding("utf8")',
+        'process.stdin.on("data", (c) => { s += c })',
+        'process.stdin.on("end", () => {',
+        '  try { writeFileSync(out, s, "utf8") } catch {}',
+        "  setInterval(() => {}, 1000)",
+        "})",
+      ].join("\n"), "utf8")
+    }
     if (opts.sessionsSeed !== undefined) {
       writeFileSync(join(dir, "runtime", "sessions.json"), JSON.stringify(opts.sessionsSeed), "utf8")
     }
@@ -278,7 +295,9 @@ async function startStudio(upstream: FakeUpstream, opts: StudioOpts = {}): Promi
     writeFileSync(join(dir, "wb-studio.config.json"), JSON.stringify({
       port,
       engineMode: "cli",
-      engineCmd: [process.execPath, join(dir, "fake-cli.mjs"), capturePath, "{stdin}"],
+      engineCmd: opts.hangCli
+        ? [process.execPath, join(dir, "fake-cli-hang.mjs"), cliStartedMarker, "{stdin}"]
+        : [process.execPath, join(dir, "fake-cli.mjs"), capturePath, "{stdin}"],
       openBrowser: false,
       openMode: "browser",
       workspace: "./workspace",
@@ -584,6 +603,8 @@ describe("专家会诊结局状态(1-3)", () => {
       expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
       expect(j!.ok).toBe(false)
       expect(j!.stopped).toBe(true)
+      expect(j!.expertRoundDone, "首轮会诊停止不写 user 消息 → 仍算首轮").toBe(false)
+      expect(j!.messageSaved, "停止响应单独说明本轮消息未保存").toBe(false)
       const p = j!.expertPanel
       expect(p, "停止响应要带上会诊结局").toBeTruthy()
       expect(p.status).toBe("stopped")
@@ -763,6 +784,7 @@ describe("专家会诊触发与注入(2-1)", () => {
       expect(j1, "停止后任务应答应在 15s 内回来").not.toBeNull()
       expect(j1!.stopped).toBe(true)
       expect(j1!.expertRoundDone, "user 消息没写入 → 仍算首轮").toBe(false)
+      expect(j1!.messageSaved, "停止响应单独说明本轮消息未保存").toBe(false)
       const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
       const sd = await (await fetch(s.base + "/api/sessions/" + cur.current)).json() as Record<string, any>
       expect(sd.session.expertRoundDone).toBe(false)
@@ -1096,6 +1118,7 @@ describe("会诊用量(2-5)", () => {
       expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
       expect(j!.ok).toBe(false)
       expect(j!.stopped).toBe(true)
+      expect(j!.messageSaved, "停止响应单独说明本轮消息未保存").toBe(false)
       const p = j!.expertPanel
       expect(p.status).toBe("stopped")
       expect(p.done).toBe(1)
@@ -1250,6 +1273,7 @@ describe("流式兜底与取消(2-6)", () => {
       expect(Date.now() - tStop, "流式请求应被立刻取消").toBeLessThan(3000)
       expect(j!.ok).toBe(false)
       expect(j!.stopped).toBe(true)
+      expect(j!.messageSaved, "停止响应单独说明本轮消息未保存").toBe(false)
       const p = j!.expertPanel
       expect(p).toBeTruthy()
       expect(p.status).toBe("stopped")
@@ -1864,6 +1888,99 @@ describe("专家设置任务中保护(第3轮实测修复)", () => {
       expect(off.status, "任务结束后设置应恢复可改").toBe(200)
       const offJ = await off.json() as Record<string, any>
       expect(offJ.enabled).toBe(false)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 45000)
+})
+
+// ---------------------------------------------------------------- 阶段3:停止响应单独返回消息是否已保存
+
+describe("阶段3:停止响应 messageSaved(与 expertRoundDone 解耦)", () => {
+  test("手动会诊中途停止(会话已过首轮):expertRoundDone:true、messageSaved:false,会话不新增 user 消息", async () => {
+    const up = await startFakeUpstream()
+    const seed = {
+      current: "s_manual",
+      items: [{
+        id: "s_manual", title: "已过首轮", createdAt: Date.now() - 5000, updatedAt: Date.now() - 2000,
+        expertRoundDone: true,
+        messages: [
+          { role: "user", content: "旧问题", at: Date.now() - 4000 },
+          { role: "assistant", content: "旧回答", at: Date.now() - 3000 },
+        ],
+      }],
+    }
+    const s = await startStudio(up, {
+      sessionsSeed: seed,
+      env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "30000" },
+    })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "hang" })
+      const taskP = post(s, "/api/task", { text: "手动会诊中途停止测试", mode: "build", sessionId: "s_manual", consult: true })
+        .then(async (r) => await r.json() as Record<string, any>)
+      const t0 = Date.now()
+      let prog: Record<string, any> = {}
+      for (;;) {
+        prog = await progress(s)
+        if (prog.phase === "running" && (prog.members || []).some((m: any) => m.status === "running")) break
+        if (Date.now() - t0 > 10000) throw new Error("10 秒内没等到专家成员进入 running:" + JSON.stringify(prog).slice(0, 400))
+        await sleep(20)
+      }
+      const stopRes = await post(s, "/api/stop", {})
+      expect(stopRes.status).toBe(200)
+      const j = await Promise.race([taskP, sleep(15000).then(() => null)])
+      expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
+      expect(j!.ok).toBe(false)
+      expect(j!.stopped).toBe(true)
+      expect(j!.expertRoundDone, "会话早已过首轮").toBe(true)
+      const sd = await (await fetch(s.base + "/api/sessions/s_manual")).json() as Record<string, any>
+      const users = (sd.session.messages || []).filter((m: any) => m.role === "user")
+      expect(users.length, "停止不能把本轮 user 消息写进会话").toBe(1)
+      expect(users[0].content).toBe("旧问题")
+      expect(j!.messageSaved, "本轮 user 消息没有保存,停止响应必须单独说明").toBe(false)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 45000)
+
+  test("主任务阶段停止(user 消息已写入):expertRoundDone:true、messageSaved:true,会话有本轮 user 消息", async () => {
+    const up = await startFakeUpstream()
+    const seed = {
+      current: "s_hang",
+      items: [{
+        id: "s_hang", title: "主任务停止", createdAt: Date.now() - 5000, updatedAt: Date.now() - 2000,
+        expertRoundDone: true,
+        messages: [
+          { role: "user", content: "旧问题", at: Date.now() - 4000 },
+          { role: "assistant", content: "旧回答", at: Date.now() - 3000 },
+        ],
+      }],
+    }
+    const s = await startStudio(up, { sessionsSeed: seed, hangCli: true })
+    try {
+      const taskP = post(s, "/api/task", { text: "主任务阶段停止测试", mode: "build", sessionId: "s_hang" })
+        .then(async (r) => await r.json() as Record<string, any>)
+      const marker = join(s.dir, "cli-started.txt")
+      const t0 = Date.now()
+      while (!existsSync(marker)) {
+        if (Date.now() - t0 > 10000) throw new Error("10 秒内没等到主任务 CLI 启动")
+        await sleep(20)
+      }
+      const stopRes = await post(s, "/api/stop", {})
+      expect(stopRes.status).toBe(200)
+      const j = await Promise.race([taskP, sleep(15000).then(() => null)])
+      expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
+      expect(j!.ok).toBe(false)
+      expect(j!.stopped).toBe(true)
+      expect(j!.expertRoundDone, "已写入 user 消息 → 已过首轮").toBe(true)
+      const sd = await (await fetch(s.base + "/api/sessions/s_hang")).json() as Record<string, any>
+      const users = (sd.session.messages || []).filter((m: any) => m.role === "user")
+      expect(users.map((m: any) => m.content)).toContain("主任务阶段停止测试")
+      expect(sd.session.expertRoundDone).toBe(true)
+      expect(j!.messageSaved, "主任务阶段停止时本轮 user 消息已写入会话").toBe(true)
     } finally {
       await s.stop()
       await up.close()

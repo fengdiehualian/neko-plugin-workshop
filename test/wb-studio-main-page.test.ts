@@ -891,6 +891,7 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
     const rt = submitRuntime(async (url, init) => {
       calls.push({ url: String(url), init })
       if (url === "/api/task") return taskD.promise
+      if (url === "/api/upload") return jsonResponse({ ok: true, path: "uploads/fake-note.txt" })
       if (url === "/api/experts") return jsonResponse({ enabled: true })
       if (String(url).startsWith("/api/expert-progress")) return jsonResponse({ ok: true, taskId: "x", phase: "idle", status: "idle", members: [] })
       if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
@@ -898,6 +899,28 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
       return jsonResponse({ ok: true })
     }, overrides)
     return { calls, taskD, rt }
+  }
+  // 附件回填用假 FileReader:不读真文件,readAsDataURL 立即给固定 base64
+  class FakeFileReader {
+    result = ""
+    onload: null | (() => void) = null
+    onerror: null | (() => void) = null
+    readAsDataURL() {
+      this.result = "data:text/plain;base64,ZmFrZQ=="
+      this.onload?.()
+    }
+  }
+  const mkWithAttach = (files: Rec[], overrides: Rec = {}) => {
+    const renders: number[] = []
+    let rtRef: ReturnType<typeof submitRuntime> | null = null
+    const f = mk({
+      FileReader: FakeFileReader,
+      renderAttach: () => { if (rtRef) renders.push(rtRef.scope.pendingFiles.length) },
+      ...overrides,
+      pendingFiles: files,
+    })
+    rtRef = f.rt
+    return { ...f, renders }
   }
 
   test("4A:首轮标记在会话检查之后更新——A 会话的首轮结果不影响 B 会话", async () => {
@@ -941,14 +964,14 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
   })
 
   test("4B:首轮会诊中点停止把原话填回输入框;输入框已有新内容不覆盖;切走会话不写入;主任务阶段停止不回填", async () => {
-    // ① 首轮会诊被停止(expertRoundDone:false,user 消息没写入):输入框已清空 → 回填原话
+    // ① 首轮会诊被停止(expertRoundDone:false,messageSaved:false,user 消息没写入):输入框已清空 → 回填原话
     {
       const f = mk({ curFirstRound: true })
       f.rt.scope.t.value = "做个喝水提醒插件"
       const p = run(f.rt)
       await flush()
       expect(f.rt.scope.t.value).toBe("")
-      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
       await p
       expect(f.rt.scope.t.value, "首轮会诊停止且未写入 user 消息:原话应填回输入框").toBe("做个喝水提醒插件")
       expect(f.rt.scope.t.disabled).toBe(false)
@@ -961,7 +984,7 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
       const p = run(f.rt)
       await flush()
       f.rt.scope.t.value = "我已经新打的内容"
-      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
       await p
       expect(f.rt.scope.t.value, "输入框已有新内容时不能被原话覆盖").toBe("我已经新打的内容")
     }
@@ -973,30 +996,126 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
       await flush()
       f.rt.scope.curSession = "sB"
       f.rt.scope.t.value = ""
-      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false }))
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
       await p
       expect(f.rt.scope.t.value, "已切走会话时不能把 A 的原话填进 B 的输入框").toBe("")
     }
-    // ④ 主任务阶段停止(user 消息已写入,expertRoundDone:true):不回填
+    // ④ 主任务阶段停止(user 消息已写入,expertRoundDone:true,messageSaved:true):不回填
+    //    (原用例把「expertRoundDone:true」当成消息已写入的证明;但手动会诊中途停止同样返回 expertRoundDone:true 且没保存消息,已拆到下面单测)
     {
       const f = mk({ curFirstRound: false, consultNext: true })
       f.rt.scope.t.value = "手动会诊后被停止"
       const p = run(f.rt)
       await flush()
-      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: true }))
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: true, messageSaved: true }))
       await p
       expect(f.rt.scope.t.value, "主任务阶段停止已写入 user 消息,不回填").toBe("")
     }
-    // ⑤ 停止响应没带 expertRoundDone(stoppedResponse 兜底/异常路径不带该字段):按未过首轮处理,回填
+    // ⑤ 停止响应缺省 messageSaved(stoppedResponse 兜底/异常路径不带该字段):不能借 expertRoundDone 判断,按未保存处理回填
     {
-      const f = mk({ curFirstRound: true })
+      const f = mk({ curFirstRound: false })
       f.rt.scope.t.value = "会诊异常时停止"
       const p = run(f.rt)
       await flush()
-      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止" }))
+      f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: true }))
       await p
-      expect(f.rt.scope.t.value, "stopped 响应缺省 expertRoundDone 时按未过首轮处理").toBe("会诊异常时停止")
+      expect(f.rt.scope.t.value, "stopped 响应缺省 messageSaved 时按未保存处理").toBe("会诊异常时停止")
     }
+  })
+
+  test("4B-手动会诊:非首轮手动会诊中途停止(expertRoundDone:true,messageSaved:false)仍回填原话", async () => {
+    const f = mk({ curFirstRound: false, consultNext: true })
+    f.rt.scope.t.value = "帮我审一下安全"
+    const p = run(f.rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: true, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "手动会诊停止未保存消息:只按 messageSaved 决定回填").toBe("帮我审一下安全")
+    expect(f.rt.scope.curFirstRound, "expertRoundDone:true 仍表示会话已过首轮").toBe(false)
+  })
+
+  test("4B-只认 messageSaved:messageSaved:true 时即使 expertRoundDone:false 也不回填", async () => {
+    const f = mk({ curFirstRound: false })
+    f.rt.scope.t.value = "已写入的消息"
+    const p = run(f.rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: true }))
+    await p
+    expect(f.rt.scope.t.value, "messageSaved:true 表示已保存,不能再借 expertRoundDone 回填").toBe("")
+  })
+
+  test("4B-附件:停止且 messageSaved:false 时文字和附件一起恢复", async () => {
+    const file = { name: "note.txt", size: 5 }
+    const f = mkWithAttach([{ name: "note.txt", file }], { curFirstRound: false })
+    f.rt.scope.t.value = "带附件的话"
+    const p = run(f.rt)
+    await flush()
+    expect(f.rt.scope.t.value).toBe("")
+    expect(f.rt.scope.pendingFiles, "发送在即清空待发附件").toEqual([])
+    expect(f.calls.some((c) => c.url === "/api/upload"), "应上传附件").toBe(true)
+    const taskCall = f.calls.find((c) => c.url === "/api/task")
+    expect(String(taskCall?.init?.body || ""), "任务文本应带附件路径").toContain("uploads/fake-note.txt")
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "文字应回填").toBe("带附件的话")
+    expect(f.rt.scope.pendingFiles.map((x: Rec) => x.name), "附件也应一起恢复").toEqual(["note.txt"])
+    expect(f.rt.scope.pendingFiles[0].file).toBe(file)
+    expect(f.renders[f.renders.length - 1], "恢复附件后应重绘附件区").toBe(1)
+  })
+
+  test("4B-附件:输入框已有新内容时不覆盖文字,但附件区为空仍恢复附件", async () => {
+    const file = { name: "a.txt", size: 5 }
+    const f = mkWithAttach([{ name: "a.txt", file }], { curFirstRound: false })
+    f.rt.scope.t.value = "原话"
+    const p = run(f.rt)
+    await flush()
+    f.rt.scope.t.value = "新打的内容"
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "输入框已有新内容不能被覆盖").toBe("新打的内容")
+    expect(f.rt.scope.pendingFiles.map((x: Rec) => x.name), "附件区为空,附件仍应恢复").toEqual(["a.txt"])
+  })
+
+  test("4B-附件:附件区已有新附件时不覆盖,但输入框为空仍回填文字", async () => {
+    const file = { name: "a.txt", size: 5 }
+    const f = mkWithAttach([{ name: "a.txt", file }], { curFirstRound: false })
+    f.rt.scope.t.value = "原话"
+    const p = run(f.rt)
+    await flush()
+    const newFile = { name: "b.txt", size: 6 }
+    f.rt.scope.pendingFiles = [{ name: "b.txt", file: newFile }]
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "输入框为空,文字应回填").toBe("原话")
+    expect(f.rt.scope.pendingFiles.map((x: Rec) => x.name), "附件区已有新附件不能被覆盖").toEqual(["b.txt"])
+    expect(f.rt.scope.pendingFiles[0].file).toBe(newFile)
+  })
+
+  test("4B-附件:messageSaved:true 时文字和附件都不恢复", async () => {
+    const file = { name: "a.txt", size: 5 }
+    const f = mkWithAttach([{ name: "a.txt", file }], { curFirstRound: false })
+    f.rt.scope.t.value = "已保存的话"
+    const p = run(f.rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: true }))
+    await p
+    expect(f.rt.scope.t.value).toBe("")
+    expect(f.rt.scope.pendingFiles).toEqual([])
+  })
+
+  test("4B-附件:停止响应到达前切到别的会话,文字与附件都不填进当前会话", async () => {
+    const file = { name: "a.txt", size: 5 }
+    const f = mkWithAttach([{ name: "a.txt", file }], { curSession: "sA", curFirstRound: false })
+    f.rt.scope.t.value = "A 的话"
+    const p = run(f.rt)
+    await flush()
+    f.rt.scope.curSession = "sB"
+    f.rt.scope.t.value = ""
+    f.rt.scope.pendingFiles = []
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "切走会话后不能把 A 的话填进 B 的输入框").toBe("")
+    expect(f.rt.scope.pendingFiles, "切走会话后不能把 A 的附件填进 B").toEqual([])
   })
 
   test("4C:会诊异常失败摘要(空成员 all_failed)在 panelLine / 实时卡 / 聊天消息里显示失败,不静默留空", async () => {

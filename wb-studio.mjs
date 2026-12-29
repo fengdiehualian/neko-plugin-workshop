@@ -4372,7 +4372,7 @@ const srv = createServer(async (req, res) => {
         releaseTask()
         if (!res.writableEnded) {
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", ...(extra || {}) }))
+          res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", messageSaved: false, ...(extra || {}) }))
         }
       }
       let body = ""
@@ -4479,7 +4479,7 @@ const srv = createServer(async (req, res) => {
             const stoppedBrief = recordStoppedExpertPanel(s, panelInfo)
             releaseTask()
             res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", expertPanel: stoppedBrief, expertRoundDone: !!s.expertRoundDone }))
+            res.end(JSON.stringify({ ok: false, stopped: true, error: "任务已停止", messageSaved: false, expertPanel: stoppedBrief, expertRoundDone: !!s.expertRoundDone }))
             return
           }
         }
@@ -4607,6 +4607,7 @@ const srv = createServer(async (req, res) => {
           if (compactAfterCli) result.compactAfter = compactAfterCli
           if (panelBrief) result.expertPanel = panelBrief
           result.expertRoundDone = !!s.expertRoundDone
+          result.messageSaved = true // 本轮 user 消息已写入会话(与 expertRoundDone 解耦:停止响应据此决定是否回填)
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
           res.end(JSON.stringify(result))
           return
@@ -4718,6 +4719,7 @@ const srv = createServer(async (req, res) => {
           if (compactAfter) result.compactAfter = compactAfter
           if (panelBrief) result.expertPanel = panelBrief
           result.expertRoundDone = !!s.expertRoundDone
+          result.messageSaved = true // 本轮 user 消息已写入会话(与 expertRoundDone 解耦:停止响应据此决定是否回填)
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
           res.end(JSON.stringify(result))
         } finally {

@@ -878,6 +878,8 @@ describe("专家会诊总超时与用户停止(4-1)", () => {
       expect(j, "停止后 /api/task 应答应在 15s 内回来").not.toBeNull()
       expect(j!.ok).toBe(false)
       expect(j!.stopped).toBe(true)
+      expect(j!.expertRoundDone, "首轮会诊停止不写 user 消息 → 仍算首轮").toBe(false)
+      expect(j!.messageSaved, "停止响应单独说明本轮消息未保存").toBe(false)
       const p = j!.expertPanel
       expect(p, "停止响应要带上会诊结局").toBeTruthy()
       expect(p.status).toBe("stopped")

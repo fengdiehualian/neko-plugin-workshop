@@ -1278,6 +1278,7 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     sendText+='\\n\\n[附件文件(相对工作区)]\\n'+uploads.map(function(u){return '- '+u.path+'(原名:'+u.orig+')'}).join('\\n');
   }
   add('user',esc(text)+(uploads.length?'<br>'+uploads.map(function(u){return '📎 '+esc(u.orig)}).join('<br>'):'')+(workMode==='plan'?' <span style="opacity:.75;font-size:11px">[先出方案]</span>':''));t.value='';stopbtn.style.display='';
+  const sentFiles=pendingFiles.slice(); // 停止且消息未保存时用于恢复附件(发送在即,先快照再清空)
   pendingFiles=[];renderAttach(); // 发送在即,清空待发附件(发送失败也不回填:文件已落盘,重新附上即可)
   const ty=document.createElement('div');ty.className='typing';ty.innerHTML='哈基米正在'+(workMode==='plan'?'思考方案':'写插件')+'<span>🐱…</span>';chat.appendChild(ty);chat.scrollTop=chat.scrollHeight;
   // 任务已耗时:每 30 秒把气泡文本刷成「已进行 X 分 Y 秒」,让「到底卡没卡」看得见(大任务常见几分钟)。
@@ -1403,8 +1404,12 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     if(j.retries&&j.retries.length){add('notice',retryText(j.retries)+(j.ok?'并恢复':'仍未成功'));}
     if(j.approvals&&j.approvals.length){add('notice',apText(j.approvals));}
     if(j.stopped){
-      // 首轮会诊被停止(未写入 user 消息、expertRoundDone 非 true):把原话填回输入框;用户已输入新内容时不覆盖
-      if(!j.expertRoundDone&&!t.value.trim())t.value=text;
+      // 停止响应单独返回 messageSaved(本轮 user 消息是否已写入会话):只按它决定回填,不再借用 expertRoundDone;
+      // 缺省按未保存处理。输入框/附件区各自判空,已有新内容不覆盖;本段在会话检查之后,切走会话不会填错地方
+      if(!j.messageSaved){
+        if(!t.value.trim())t.value=text;
+        if(!pendingFiles.length&&sentFiles.length){pendingFiles=sentFiles.slice();renderAttach();}
+      }
       add('err','⏹ 已停止'+(j.expertPanel?panelLine(j.expertPanel):''));
     }
     else if(!j.ok){add('err',errHtml(j.error,j.rawError||j.detail)+(j.expertPanel?panelLine(j.expertPanel):''));if(j.reply)add('bot err',esc(j.reply));}
