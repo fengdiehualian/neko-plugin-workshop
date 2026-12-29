@@ -610,7 +610,9 @@ describe("专家会诊结局状态(1-3)", () => {
 
   test("到总时限(deadline):到点取消在途成员,已成功的意见继续主任务(partial/已到总时限)", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "900", WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
+    // 阶段1:新增最小请求预算门槛(剩余预算不足 1 秒不再发请求),总截止 900ms 时主脑路由/成员都会被判预算不足而不派发;
+    // 这里把总截止提高到 2600ms(仍远小于 20s 单次超时与下方 5000ms 断言上界),断言全部保持不变。
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "2600", WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
       up.reset({ panels: { "neko-tdd": "ok", "neko-security": "hang" } })
@@ -1205,7 +1207,9 @@ describe("流式兜底与取消(2-6)", () => {
 
   test("非流式与流式都挂住:总截止到点取消在途调用,总耗时受上界约束(远小于单次 20s 超时)", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "900" } })
+    // 阶段1:新增最小请求预算门槛(剩余预算不足 1 秒不再发请求),总截止 900ms 时成员请求不会发出;
+    // 这里把总截止提高到 2500ms 并保留 20ms 错峰(仍远小于 20s 单次超时与下方 4000ms 断言上界),断言全部保持不变。
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_DEADLINE_MS: "2500", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd"]))
       up.reset({ defaultPanel: "streamHang" })
@@ -1213,7 +1217,7 @@ describe("流式兜底与取消(2-6)", () => {
       const r = await task(s, "帮我补测试用例")
       const elapsed = Date.now() - t0
       expect(r.j.ok, "主任务不受会诊影响:" + String(r.j.error)).toBe(true)
-      expect(elapsed, "应被总截止 0.9s 取消,而不是等 20s 单次超时").toBeLessThan(4000)
+      expect(elapsed, "应被总截止 2.5s 取消,而不是等 20s 单次超时").toBeLessThan(4000)
       const p = r.j.expertPanel
       expect(p.status).toBe("deadline")
       expect(p.reason).toBe("已到总时限")

@@ -798,7 +798,9 @@ describe("专家会诊核心场景(4-1:选专家、全失败、部分成功、�
 describe("专家会诊总超时与用户停止(4-1)", () => {
   test("总超时:到总截止取消在途专家,已成功意见继续主任务(partial/已到总时限);全部挂住 → deadline", async () => {
     const up = await startFakeUpstream()
-    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "800", WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
+    // 阶段1:新增最小请求预算门槛(剩余预算不足 1 秒不再发请求),总截止 800ms 时主脑路由/成员都会被判预算不足而不派发;
+    // 这里把总截止提高到 2600ms(仍远小于 20s 单次超时与下方 5000ms 断言上界),断言全部保持不变。
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "2600", WB_EXPERT_PANEL_TIMEOUT_SEC: "20", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
     try {
       s.setRouter(JSON.stringify(["neko-tdd", "neko-security"]))
       up.reset({ panels: { "neko-tdd": "ok", "neko-security": "hang" } })

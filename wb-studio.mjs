@@ -840,6 +840,7 @@ const EXPERT_PANEL_CONCURRENCY = 2
 const EXPERT_PANEL_STAGGER_MS = panelMsEnv("WB_EXPERT_PANEL_STAGGER_MS", 2000)
 const EXPERT_PANEL_DEADLINE_MS = 90000 // 会诊总截止:到点取消在途调用,用已有意见继续主任务
 const EXPERT_PANEL_MIN_LEFT_MS = 500 // 剩余预算不足:不再派发新调用/不重试
+const EXPERT_PANEL_MIN_REQUEST_MS = 1000 // 剩余预算(或扣预留后的可用预算)不足 1 秒:不发请求,按超时处理,避免必败的极短请求浪费请求/用量统计
 const panelDeadlineMs = () => panelMsEnv("WB_EXPERT_PANEL_DEADLINE_MS", panelMsEnv("WB_EXPERT_PANEL_BUDGET_MS", EXPERT_PANEL_DEADLINE_MS))
 const EXPERT_PANEL_TIMEOUT_SEC = panelMsEnv("WB_EXPERT_PANEL_TIMEOUT_SEC", 40) // 专家单次超时上限 40 秒(按剩余预算计算)
 const EXPERT_STREAM_FALLBACK_RESERVE_MS = panelMsEnv("WB_EXPERT_PANEL_FALLBACK_RESERVE_MS", 15000) // 非流式超时给流式兜底预留的时间,也是发起兜底所需的最低剩余预算(默认 15 秒)
@@ -926,6 +927,8 @@ function clipErrText(s, max = EXPERT_PANEL_ERR_MAX) {
 function panelErrText(r) {
   const s = maskConsultSecrets(String((r && r.error) || ""))
   if (/tpm|rpm|rate.?limit|429|quota|overloaded|queue_full|限流/i.test(s)) return "上游限流"
+  // 剩余预算不足未发起请求:保留完整原因(含「响应超时」),不能折叠成笼统的「响应超时」
+  if (/未发起请求|剩余预算不足/.test(s)) return clipErrText(s)
   if (/timeout|超时|挂死/i.test(s)) return "响应超时"
   if (/ECONNREFUSED|fetch failed|连接失败|connect/i.test(s)) return "连接失败"
   if (!s.trim()) return "没有输出"
@@ -1780,8 +1783,10 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   // 本次 providerChat 实际发出的每个 HTTP 请求的 usage(拿不到记 null,未发请求不记);由调用方逐条计次
   const usages = []
   const done = (r) => { r.usages = usages.slice(); return r }
+  // 本次协议/配置是否具备走流式兜底的能力(与 canFallback 同源):非 streamable 协议(Anthropic/Google)不能兜底,不预留也不发起
+  const fallbackUsable = () => allowStreamFallback && streamable
   // 剩余不足 15 秒不再发起流式兜底;主脑路由等禁用兜底的调用直接关闭
-  const canFallback = () => allowStreamFallback && streamable && !stopped() && !(outerSignal && outerSignal.aborted) && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
+  const canFallback = () => fallbackUsable() && !stopped() && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
   // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏。
   // sent=true 表示已实际调用 fetch(即使随后被取消/网络失败也算发出过一次请求);未调用 fetch 时 sent=false
   const attempt = async (stream) => {
@@ -1789,9 +1794,11 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     const left = remainingLeft()
     if (!(left > 0)) return { sent: false, aborted: true, error: abortError(), usage: null }
     // 非流式尝试按剩余预算算超时并给流式兜底留时间(含安全余量,避免定时器抖动使超时后剩余不足 15 秒);
-    // 禁用兜底的调用(如选专家)不扣预留;剩余预算不够预留时兜底不会发起,直接用剩余预算
+    // 只有真能走流式兜底时才预留;禁用兜底或非 streamable 协议不扣;扣完预留后非流式可用不足 15 秒也不扣(直接用剩余预算)
     const fallbackReserve = EXPERT_STREAM_FALLBACK_RESERVE_MS + EXPERT_STREAM_FALLBACK_SAFETY_MS
-    const budgetLeft = !stream && allowStreamFallback && left > fallbackReserve ? left - fallbackReserve : left
+    const budgetLeft = !stream && fallbackUsable() && left - fallbackReserve >= EXPERT_STREAM_FALLBACK_RESERVE_MS ? left - fallbackReserve : left
+    // 可用预算不足最小请求门槛:不发 fetch(不产生用量计次),按超时返回并说明原因
+    if (budgetLeft < EXPERT_PANEL_MIN_REQUEST_MS) return { sent: false, aborted: true, error: "响应超时：剩余预算不足，未发起请求", usage: null }
     const ms = Math.max(1, Math.min(timeoutMs, budgetLeft))
     const ctrl = new AbortController()
     let timedOut = false

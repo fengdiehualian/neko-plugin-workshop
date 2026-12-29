@@ -43,21 +43,22 @@ const PLACEHOLDER_LINE = STUDIO_SRC.split(/\r?\n/).find((l) => l.startsWith("con
 if (!PLACEHOLDER_LINE) throw new Error("wb-studio.mjs 里找不到 PLACEHOLDER 常量")
 
 // 被抠出来的函数会引用这些外部东西:按真实实现的语义给最小桩(不碰网络、不读真实配置)
-const PRELUDE = `
+// protocol 可指定 openai / anthropic / google,供阶段1-C 验证不同协议的流式兜底预留判断
+const preludeFor = (protocol: string) => `
 const expertProgress = { taskId: "", phase: "idle", status: "idle", reason: "", startedAt: 0, finishedAt: 0, selected: 0, done: 0, failed: 0, members: [] }
 let expertProgressOwner = 0
 const config = { expertDisabled: [], expertModelMap: {}, expertMode: true }
 const apis = {
   enabledId: "api_a",
-  items: [{ id: "api_a", name: "假上游", baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", models: ["fake-model"], protocol: "openai" }],
+  items: [{ id: "api_a", name: "假上游", baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", models: ["fake-model"], protocol: ${JSON.stringify(protocol)} }],
 }
 function enabledApi() { return apis.items.find((a) => a.id === apis.enabledId) || null }
 function publishExpertProgress() { return true }
 async function getExperts() { return packs }
 `
 
-const HARNESS_SOURCE = [
-  PRELUDE,
+const harnessSourceFor = (protocol: string) => [
+  preludeFor(protocol),
   timingConstantsRegion(),
   sliceRegion("function activeExpertMembers(", "async function runExpertPanel("),
   sliceRegion("async function runExpertPanel(", "function panelBriefOf("),
@@ -66,14 +67,17 @@ const HARNESS_SOURCE = [
   PLACEHOLDER_LINE,
   sliceRegion("function friendlyApiError(", "async function requestAndJudge("),
   sliceRegion("function buildChatRequest(", "// ---------- 引擎全局 AGENTS.md"),
-  "return { runExpertPanel, runPanelAgent, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers, makeUsageBucket, recordCallUsage, snapshotUsage }",
+  "return { runExpertPanel, runPanelAgent, providerChat, panelErrText, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers, makeUsageBucket, recordCallUsage, snapshotUsage }",
 ].join("\n")
 
 type UsageCfg = { input: number; output: number; reasoning?: number }
+type ProtocolName = "openai" | "anthropic" | "google"
 
 type ExpertModule = {
   runExpertPanel: (text: string, signal: AbortSignal | null, taskId?: string, ownerToken?: number, recent?: unknown[]) => Promise<any>
   runPanelAgent: (prompt: string, budget: any, timeoutSec?: number, route?: any, parentBucket?: any, minChars?: number, opts?: any) => Promise<any>
+  providerChat: (api: any, promptText: string, timeoutMs?: number, maxTokens?: number, outerSignal?: AbortSignal | null, budget?: any, opts?: any) => Promise<any>
+  panelErrText: (r: any) => string
   createPanelBudget: (userSignal: AbortSignal | null, deadlineMs: number) => any
   parseRouterIds: (out: string | null | undefined, members: any[]) => string[] | null
   panelDeadlineMs: () => number
@@ -83,11 +87,11 @@ type ExpertModule = {
   snapshotUsage: (bucket: any) => any
 }
 
-function loadExpertModule(fetchImpl: any, packs: any[]): ExpertModule {
-  const factory = new Function("fetch", "process", "console", "buildConsultInput", "formatConsultCard", "maskConsultSecrets", "packs", HARNESS_SOURCE)
+function loadExpertModule(fetchImpl: any, packs: any[], opts: { protocol?: ProtocolName; env?: Record<string, string> } = {}): ExpertModule {
+  const factory = new Function("fetch", "process", "console", "buildConsultInput", "formatConsultCard", "maskConsultSecrets", "packs", harnessSourceFor(opts.protocol || "openai"))
   return factory(
     fetchImpl,
-    { env: {} }, // 默认值:15s / 40s / 90s,不受 WB_EXPERT_* 环境变量影响
+    { env: opts.env || {} }, // 默认值:15s / 40s / 90s,不受 WB_EXPERT_* 环境变量影响
     { warn() {}, log() {}, error() {} },
     buildConsultInput,
     formatConsultCard,
@@ -133,9 +137,9 @@ const NAME_TO_ID: Record<string, string> = {
 type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number; usage?: UsageCfg }
 type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream" | "emptyStreamHttp" | "http"
 type PanelCfg = { mode: PanelMode; delayMs?: number; status?: number; message?: string; usage?: UsageCfg; streamUsage?: UsageCfg }
-type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string }
+type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string; protocol: string }
 
-/** 本地假上游(不建真实服务):按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式;可带假 usage(阶段4-D) */
+/** 本地假上游(不建真实服务):按 URL 识别协议(openai / anthropic / google),按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式;可带假 usage(阶段4-D) */
 function createFakeUpstream() {
   const calls: Call[] = []
   let router: RouterCfg = { mode: "reply", reply: "[]" }
@@ -146,10 +150,26 @@ function createFakeUpstream() {
     completion_tokens: (u.output || 0) + (u.reasoning || 0),
     completion_tokens_details: { reasoning_tokens: u.reasoning || 0 },
   })
-  const chatJson = (content: string, u?: UsageCfg) => ({
-    choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
-    ...(u ? { usage: toOpenAiUsage(u) } : {}),
-  })
+  const chatJson = (proto: string, content: string, u?: UsageCfg) => {
+    if (proto === "anthropic") {
+      return {
+        id: "msg_fake", type: "message", role: "assistant",
+        content: [{ type: "text", text: content }],
+        stop_reason: "end_turn",
+        ...(u ? { usage: { input_tokens: u.input || 0, output_tokens: (u.output || 0) + (u.reasoning || 0) } } : {}),
+      }
+    }
+    if (proto === "google") {
+      return {
+        candidates: [{ content: { role: "model", parts: [{ text: content }] }, finishReason: "STOP" }],
+        ...(u ? { usageMetadata: { promptTokenCount: u.input || 0, candidatesTokenCount: u.output || 0, thoughtsTokenCount: u.reasoning || 0 } } : {}),
+      }
+    }
+    return {
+      choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
+      ...(u ? { usage: toOpenAiUsage(u) } : {}),
+    }
+  }
   const jsonRes = (status: number, obj: unknown) => ({
     ok: status >= 200 && status < 300,
     status,
@@ -166,9 +186,15 @@ function createFakeUpstream() {
       return frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n"
     },
   })
-  const fetchImpl = (_url: string, init: any) => {
+  const okRes = (proto: string, stream: boolean, content: string, u?: UsageCfg) =>
+    stream && proto === "openai" ? sseRes(content, u) : jsonRes(200, chatJson(proto, content, u))
+  const fetchImpl = (url: string, init: any) => {
     const body = JSON.parse(String(init?.body || "{}"))
-    const prompt = String(body?.messages?.[0]?.content || "")
+    // 协议由请求 URL 决定,与真实 buildChatRequest 一致:anthropic /v1/messages、google :generateContent、其余 OpenAI 兼容
+    const protocol = /\/v1\/messages$/.test(String(url)) ? "anthropic" : (String(url).includes(":generateContent") ? "google" : "openai")
+    const prompt = protocol === "google"
+      ? String(body?.contents?.[0]?.parts?.[0]?.text || "")
+      : String(body?.messages?.[0]?.content || "")
     const stream = body?.stream === true
     const isRouter = prompt.includes("主脑调度器")
     let id = "router"
@@ -177,7 +203,7 @@ function createFakeUpstream() {
       const name = m ? m[1] : ""
       id = NAME_TO_ID[name] || name
     }
-    calls.push({ kind: isRouter ? "router" : "panel", id, stream, at: Date.now(), prompt })
+    calls.push({ kind: isRouter ? "router" : "panel", id, stream, at: Date.now(), prompt, protocol })
     const cfg: RouterCfg | PanelCfg = isRouter ? router : (panels[id] || defaultPanel)
     const signal: AbortSignal | undefined = init?.signal
     return new Promise((resolve, reject) => {
@@ -212,7 +238,7 @@ function createFakeUpstream() {
           if (r.mode === "hang") return
           if (r.mode === "error") return finish(jsonRes(r.status || 500, { error: { message: "fake router error" }, ...(r.usage ? { usage: toOpenAiUsage(r.usage) } : {}) }))
           const text = r.reply || ""
-          return finish(stream ? sseRes(text, r.usage) : jsonRes(200, chatJson(text, r.usage)))
+          return finish(okRes(protocol, stream, text, r.usage))
         }
         const p = panels[id] || defaultPanel
         const streamU = p.streamUsage || p.usage
@@ -220,22 +246,22 @@ function createFakeUpstream() {
         if (p.mode === "http") return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake http error" }, ...(p.usage ? { usage: toOpenAiUsage(p.usage) } : {}) }))
         if (p.mode === "streamHang") {
           if (stream) return
-          return finish(jsonRes(200, chatJson("", p.usage)))
+          return finish(jsonRes(200, chatJson(protocol, "", p.usage)))
         }
         if (p.mode === "streamOnly") {
           if (!stream) return
-          return finish(sseRes("专家意见:" + id, streamU))
+          return finish(okRes(protocol, stream, "专家意见:" + id, streamU))
         }
-        if (p.mode === "empty") return finish(stream ? sseRes("", streamU) : jsonRes(200, chatJson("", p.usage)))
+        if (p.mode === "empty") return finish(stream ? sseRes("", streamU) : jsonRes(200, chatJson(protocol, "", p.usage)))
         if (p.mode === "emptyNonStream") {
-          return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson("", p.usage)))
+          return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson(protocol, "", p.usage)))
         }
         if (p.mode === "emptyStreamHttp") {
           // 非流式 200 空内容(带 usage) → 流式兜底返回 HTTP 错误(也带 usage,如部分中转在错误体里回 usage)
           if (stream) return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake stream http error" }, ...(streamU ? { usage: toOpenAiUsage(streamU) } : {}) }))
-          return finish(jsonRes(200, chatJson("", p.usage)))
+          return finish(jsonRes(200, chatJson(protocol, "", p.usage)))
         }
-        return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson("专家意见:" + id, p.usage)))
+        return finish(okRes(protocol, stream, "专家意见:" + id, p.usage))
       }
       const delay = Number((cfg as any).delayMs || 0)
       if (delay > 0) timer = setTimeout(respond, delay)
@@ -285,11 +311,14 @@ async function settleWithClock<T>(p: Promise<T>, maxMs = 90_000, stepMs = 50): P
   return value as T
 }
 
-async function withPanelRun(fn: (ctx: { up: FakeUpstream; mod: ExpertModule; ctrl: AbortController; startedAt: number }) => Promise<void>) {
+async function withPanelRun(
+  fn: (ctx: { up: FakeUpstream; mod: ExpertModule; ctrl: AbortController; startedAt: number }) => Promise<void>,
+  opts: { protocol?: ProtocolName; env?: Record<string, string> } = {},
+) {
   jest.useFakeTimers()
   jest.setSystemTime(T0)
   const up = createFakeUpstream()
-  const mod = loadExpertModule(up.fetchImpl, [PACK])
+  const mod = loadExpertModule(up.fetchImpl, [PACK], opts)
   const ctrl = new AbortController()
   try {
     await fn({ up, mod, ctrl, startedAt: T0 })
@@ -810,5 +839,250 @@ describe("阶段4-D 会诊用量漏记修复(假时钟 + 假 fetch)", () => {
         expect(u2, kind + ":没发请求不能产生幽灵 calls/unknown").toMatchObject({ input: 1, output: 1, tokens: 2, calls: 1, unknown: 0 })
       }
     })
+  })
+})
+
+// ---------------------------------------------------------------- 阶段1-C:流式兜底预留只在可兜底时扣 + 最小请求预算
+
+describe("阶段1-C 超时预留与最小请求预算(假时钟 + 默认 40s / 15s+1s / 90s)", () => {
+  const routeOf = (protocol: ProtocolName) => ({
+    baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage1", modelID: "fake-model", protocol, apiId: "api_a", apiName: "假上游",
+  })
+  const PROTOCOLS3: ProtocolName[] = ["openai", "anthropic", "google"]
+
+  test("剩余 38 秒:仅 OpenAI 兼容扣 16 秒预留(22 秒非流式超时后流式兜底),Anthropic/Google 不扣(25 秒延迟响应成功)", async () => {
+    for (const protocol of PROTOCOLS3) {
+      await withPanelRun(async ({ up, mod, startedAt }) => {
+        const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+        try {
+          expect(mod.panelDeadlineMs(), "总截止默认应为 90 秒").toBe(90_000)
+          jest.advanceTimersByTime(52_000)
+          await flushMicrotasks()
+          expect(budget.remainingMs()).toBe(38_000)
+          if (protocol === "openai") up.setPanel("neko-tdd", { mode: "streamOnly" })
+          else up.setPanel("neko-tdd", { mode: "ok", delayMs: 25_000 })
+          const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, routeOf(protocol))
+          const r = await settleWithClock(p, 40_000)
+          const panel = up.callsOf("panel")
+          expect(panel.length, protocol + ":请求都应走所选协议").toBeGreaterThanOrEqual(1)
+          expect(panel.every((c) => c.protocol === protocol), protocol + ":请求 URL 应对应所选协议").toBe(true)
+          if (protocol === "openai") {
+            expect(panel.length, "openai:非流式超时 + 流式兜底各 1 次").toBe(2)
+            expect(panel[0].stream).toBe(false)
+            expect(panel[0].at - startedAt, "openai:派发即发非流式").toBe(52_000)
+            expect(panel[1].stream, "openai:非流式 22 秒超时后应走流式兜底").toBe(true)
+            expect(panel[1].at - startedAt, "openai:38-16=22 秒后应发起流式兜底").toBe(52_000 + 22_000)
+            expect(r.out).toContain("专家意见:neko-tdd")
+          } else {
+            expect(panel.length, protocol + ":非 streamable 协议不应走流式兜底、不应重试").toBe(1)
+            expect(panel[0].stream).toBe(false)
+            expect(panel[0].at - startedAt, protocol + ":派发即发非流式").toBe(52_000)
+            expect(r.out, protocol + ":不扣 16 秒预留,剩余 38 秒应能等到 25 秒延迟响应").toContain("专家意见:neko-tdd")
+            expect(Date.now() - startedAt, protocol + ":25 秒延迟响应应在 77 秒完成").toBe(52_000 + 25_000)
+          }
+          expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+        } finally {
+          budget.dispose()
+        }
+      })
+    }
+  }, 30000)
+
+  test("剩余 16.5 秒(扣预留后不足 15 秒):不扣预留,三种协议都拿满 16.5 秒等到 16.2 秒响应,不发毫秒级请求", async () => {
+    for (const protocol of PROTOCOLS3) {
+      await withPanelRun(async ({ up, mod, startedAt }) => {
+        const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+        try {
+          jest.advanceTimersByTime(73_500)
+          await flushMicrotasks()
+          expect(budget.remainingMs()).toBe(16_500)
+          up.setPanel("neko-tdd", { mode: "ok", delayMs: 16_200 })
+          const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, routeOf(protocol))
+          const r = await settleWithClock(p, 20_000)
+          const panel = up.callsOf("panel")
+          expect(panel.length, protocol + ":16.5s 预算应一次非流式成功,不重试不兜底").toBe(1)
+          expect(panel[0].stream).toBe(false)
+          expect(panel[0].at - startedAt).toBe(73_500)
+          expect(r.out, protocol + ":16.5-16=0.5s<15s 不扣预留,应能等到 16.2 秒响应").toContain("专家意见:neko-tdd")
+          expect(Date.now() - startedAt, protocol + ":应在 16.2 秒后拿到响应").toBe(73_500 + 16_200)
+          expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+        } finally {
+          budget.dispose()
+        }
+      })
+    }
+  }, 30000)
+
+  test("剩余 16.1 秒(略高于 16 秒):不扣预留,不提前中止、不提前流式兜底,用满 16.1 秒才结束", async () => {
+    for (const protocol of PROTOCOLS3) {
+      await withPanelRun(async ({ up, mod, startedAt }) => {
+        const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+        try {
+          jest.advanceTimersByTime(73_900)
+          await flushMicrotasks()
+          expect(budget.remainingMs()).toBe(16_100)
+          up.setPanel("neko-tdd", { mode: "hang" })
+          const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, routeOf(protocol))
+          let settled = false
+          let result: any = null
+          p.then((v) => { settled = true; result = v })
+          await flushMicrotasks()
+          expect(up.callsOf("panel").length, protocol + ":派发即发非流式").toBe(1)
+          expect(up.callsOf("panel")[0].at - startedAt).toBe(73_900)
+          await advanceTo(startedAt + 73_999)
+          expect(settled, protocol + ":剩余 16.1 秒不能被裁成 99ms 提前超时").toBe(false)
+          await advanceTo(startedAt + 74_000)
+          expect(settled, protocol + ":剩余 16.1 秒不能被裁成 100ms 提前超时").toBe(false)
+          expect(up.callsOf("panel").filter((c) => c.stream).length, protocol + ":16.1 秒时不应发起流式兜底").toBe(0)
+          await advanceTo(startedAt + 73_900 + 16_099)
+          expect(settled, protocol + ":应拿满 16.1 秒预算").toBe(false)
+          await advanceTo(startedAt + 73_900 + 16_100)
+          expect(settled, protocol + ":16.1 秒用满后应结束").toBe(true)
+          expect(result.out).toBe("")
+          expect(["响应超时", "会诊总时限已到"]).toContain(result.err)
+          expect(up.callsOf("panel").length, protocol + ":超时后不应重试或兜底").toBe(1)
+          expect(up.callsOf("panel").filter((c) => c.stream).length).toBe(0)
+          expect(Date.now() - startedAt).toBe(90_000)
+        } finally {
+          budget.dispose()
+        }
+      })
+    }
+  }, 30000)
+
+  test("剩余不足 1 秒(999ms/900ms):三种协议都不发起 fetch,按超时返回并带完整原因,不产生幽灵用量;边界 1000ms 正常发起", async () => {
+    for (const protocol of PROTOCOLS3) {
+      for (const [remaining, shouldSend] of [[1000, true], [999, false], [900, false]] as const) {
+        await withPanelRun(async ({ up, mod, startedAt }) => {
+          const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+          try {
+            jest.advanceTimersByTime(90_000 - remaining)
+            await flushMicrotasks()
+            expect(budget.remainingMs()).toBe(remaining)
+            up.setPanel("neko-tdd", { mode: "ok" })
+            const bucket = mod.makeUsageBucket()
+            mod.recordCallUsage(bucket, { input: 1, output: 1, reasoning: 0 }, "fake-model")
+            const p = mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, routeOf(protocol), bucket)
+            const r = await settleWithClock(p, 5_000)
+            if (shouldSend) {
+              expect(up.callsOf("panel").length, protocol + ":剩余 1000ms 达到最小请求预算,应发起请求").toBe(1)
+              expect(up.callsOf("panel")[0].protocol).toBe(protocol)
+              expect(r.out).toContain("专家意见:neko-tdd")
+              expect(r.err).toBe("")
+            } else {
+              expect(up.calls.length, protocol + ":剩余 " + remaining + "ms 不足 1 秒,不得发起任何 fetch").toBe(0)
+              expect(r.out).toBe("")
+              expect(r.err, protocol + ":按超时返回并带完整原因").toContain("响应超时")
+              expect(r.err, protocol + ":原因要说明剩余预算不足/未发起请求").toMatch(/剩余预算不足|未发起请求/)
+              expect(r.usage, protocol + ":未发请求不计次").toBeNull()
+              const u = mod.snapshotUsage(bucket)
+              expect(u, protocol + ":未发请求不产生幽灵 calls/unknown").toMatchObject({ input: 1, output: 1, tokens: 2, calls: 1, unknown: 0 })
+            }
+            expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+          } finally {
+            budget.dispose()
+          }
+        })
+      }
+    }
+  }, 30000)
+
+  test("剩余 500ms:providerChat 与 runPanelAgent 都不发 fetch(sent:false,usages 为空),按超时返回", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(89_500)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(500)
+        up.setPanel("neko-tdd", { mode: "hang" })
+        const r = await settleWithClock(
+          mod.providerChat(routeOf("openai"), "你是「云测」(测试驱动工程师)。\n请给出意见", 40_000, 2048, budget.signal, budget),
+          5_000,
+        )
+        expect(up.calls.length, "剩余 500ms 不足 1 秒:providerChat 不得发起 fetch").toBe(0)
+        expect(r.ok).toBe(false)
+        expect(r.error).toContain("响应超时")
+        expect(r.error).toMatch(/剩余预算不足|未发起请求/)
+        expect(r.usages, "未发请求:usages 为空(sent:false)").toEqual([])
+        // runPanelAgent 在剩余 500ms 同样不发请求,按超时返回
+        const bucket = mod.makeUsageBucket()
+        mod.recordCallUsage(bucket, { input: 1, output: 1, reasoning: 0 }, "fake-model")
+        const r2 = await mod.runPanelAgent("你是「云测」(测试驱动工程师)。\n请给出意见", budget, undefined, routeOf("openai"), bucket)
+        expect(up.calls.length, "runPanelAgent 也不得发起 fetch").toBe(0)
+        expect(r2.out).toBe("")
+        expect(r2.err).toBe("响应超时")
+        expect(mod.snapshotUsage(bucket), "未发请求不产生幽灵 calls/unknown").toMatchObject({ input: 1, output: 1, tokens: 2, calls: 1, unknown: 0 })
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      } finally {
+        budget.dispose()
+      }
+    })
+  }, 30000)
+
+  test("5 位专家每位 25 秒(并发 2、错峰 2 秒):不支持流式兜底的 Anthropic / Google 都拿到 5/5,总时长不超过 90 秒", async () => {
+    const ids = ["neko-tdd", "neko-security", "neko-plugin-dev", "neko-architect", "neko-reviewer"]
+    for (const protocol of ["anthropic", "google"] as const) {
+      await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+        expect(mod.panelDeadlineMs(), "总截止默认应为 90 秒").toBe(90_000)
+        up.setRouter({ mode: "reply", reply: JSON.stringify(ids) })
+        up.setDefaultPanel({ mode: "ok", delayMs: 25_000 })
+        const p = mod.runExpertPanel("全面检查", ctrl.signal, "task-stage1-5x25-" + protocol, 1)
+        const r = await settleWithClock(p, 90_000)
+        const elapsed = Date.now() - startedAt
+        const panelCalls = up.callsOf("panel")
+        expect(r.selected, protocol + ":应选满 5 位").toBe(5)
+        expect(r.status, protocol + ":5 位都应拿到意见").toBe("ok")
+        expect(r.done, protocol + ":不支持流式兜底的协议不扣 16 秒预留,应拿到 5/5").toBe(5)
+        expect(r.failed).toBe(0)
+        expect(elapsed, protocol + ":总时长不超过 90 秒").toBeLessThanOrEqual(90_000)
+        expect(r.ms, protocol + ":r.ms 不超过 90 秒").toBeLessThanOrEqual(90_000)
+        expect(panelCalls.length, protocol + ":每位专家各 1 次非流式请求").toBe(5)
+        expect(panelCalls.filter((c) => c.stream).length, protocol + ":不应走流式兜底").toBe(0)
+        expect(panelCalls.every((c) => c.protocol === protocol), protocol + ":请求 URL 应对应所选协议").toBe(true)
+        expect(panelCalls[4].at - startedAt, protocol + ":第 5 位应在约 52 秒(剩余约 38 秒)派发").toBeGreaterThanOrEqual(50_000)
+        expect(panelCalls[4].at - startedAt, protocol + ":第 5 位应在约 52 秒(剩余约 38 秒)派发").toBeLessThanOrEqual(55_000)
+        for (const id of ids) {
+          expect(r.members.find((x: any) => x.id === id), protocol + ":" + id + " 应完成").toMatchObject({ status: "done" })
+        }
+      }, { protocol })
+    }
+  }, 30000)
+
+  test("panelErrText 保留「未发起请求/剩余预算不足」完整原因,既有归类不变", () => {
+    const mod = loadExpertModule(() => { throw new Error("panelErrText 不应发请求") }, [PACK])
+    const full = mod.panelErrText({ error: "响应超时：剩余预算不足，未发起请求" })
+    expect(full, "不能折叠成「响应超时」,要保留完整原因").toContain("响应超时")
+    expect(full, "要保留剩余预算不足").toContain("剩余预算不足")
+    expect(full, "要保留未发起请求").toContain("未发起请求")
+    // 守卫:既有归类保持不变
+    expect(mod.panelErrText({ error: "请求 timeout" })).toBe("响应超时")
+    expect(mod.panelErrText({ error: "HTTP 429 rate limit" })).toBe("上游限流")
+    expect(mod.panelErrText({ error: "" })).toBe("没有输出")
+  })
+
+  test("会诊成员剩余预算不足 1 秒:slot.err 与 reason 显示完整原因,全程不发 fetch", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd", "neko-security"]) })
+      up.setDefaultPanel({ mode: "ok" })
+      const p = mod.runExpertPanel("测试与安全", ctrl.signal, "task-minreq-slot", 1)
+      const r = await settleWithClock(p, 5_000)
+      expect(up.calls.length, "剩余预算不足 1 秒:主脑与成员都不应发 fetch").toBe(0)
+      expect(r.selected).toBe(2)
+      expect(r.done).toBe(0)
+      expect(r.failed).toBe(2)
+      expect(r.status).toBe("all_failed")
+      expect(r.reason).toContain("响应超时")
+      expect(r.reason).toMatch(/剩余预算不足|未发起请求/)
+      const sel = r.members.filter((m: any) => m.status !== "unselected")
+      expect(sel.length).toBe(2)
+      for (const m of sel) {
+        expect(m.status).toBe("error")
+        expect(m.err, "slot.err 也要显示完整原因").toContain("响应超时")
+        expect(m.err, "slot.err 要说明未发起请求").toContain("未发起请求")
+        expect(m.err, "slot.err 要说明剩余预算不足").toContain("剩余预算不足")
+      }
+      expect(r.ms).toBeLessThanOrEqual(900)
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(900)
+    }, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "900", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
   })
 })
