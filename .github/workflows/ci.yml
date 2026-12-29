@@ -31,7 +31,10 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
+      # 专家文档守卫(阶段4 4D)要用 git 历史校验「曾发布路径」,浅克隆会丢历史 → 必须检出完整历史
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 安装 bun(单测与 TSX 语法校验都要用)
         # issue #13:钉死版本。`latest` 会让上游一发新版就把 CI 跑法换掉,

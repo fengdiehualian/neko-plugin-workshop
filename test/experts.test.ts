@@ -245,6 +245,22 @@ describe("会诊卡(3-1)", () => {
     }
   })
 
+  test("阶段4:neko-security 会诊卡不再要求 CWE / OWASP 编号,改成零基础用户看得懂的提醒", async () => {
+    const text = await Bun.file(join(EXPERTS_DIR, "neko-plugin-ops", "agents", "neko-security.md")).text()
+    const card = parseConsultCard(text)
+    expect(card, "neko-security 缺「## 会诊卡」段").not.toBeNull()
+    const fmt = String(card!.outputFormat || "")
+    expect(fmt, "会诊卡输出格式不应再要求 CWE / OWASP 编号").not.toMatch(/CWE|OWASP/i)
+    expect(card!.raw, "整张会诊卡(不只输出格式)不应再要求 CWE / OWASP 编号").not.toMatch(/CWE|OWASP/i)
+    for (const sec of ["结论", "依据", "风险", "建议"]) {
+      expect(fmt, "输出格式仍应对齐四段模板的「" + sec + "」").toContain(sec)
+    }
+    expect(fmt, "风险提醒要写成零基础用户看得懂的大白话/通俗说明").toMatch(/大白话|通俗|看得懂|听得懂|零基础/)
+    expect(card!.chars, "改写后整张会诊卡仍不超过 400 字").toBeLessThanOrEqual(CONSULT_CARD_MAX_CHARS)
+    // 正文(会诊卡之外)仍保留 CWE / OWASP(不误伤正文,与「只检查会诊卡段」用例同口径)
+    expect(text.replace(card!.raw, ""), "正文应保留 CWE / OWASP 审查要求").toContain("CWE / OWASP")
+  })
+
   test("只检查会诊卡段:正文里正常审查用的格式保留(不误伤正文)", async () => {
     const dir = join(EXPERTS_DIR, "neko-plugin-ops", "agents")
     const bodyCases: Array<[string, string]> = [
@@ -357,5 +373,43 @@ describe("readFrontmatterName", () => {
 
   test("无 frontmatter 返回 null", () => {
     expect(readFrontmatterName("# 标题\nname: x")).toBeNull()
+  })
+})
+
+describe("阶段4 过时说明更新(4E)", () => {
+  const expertDir = join(ROOT, "experts")
+  const readText = (rel: string) => Bun.file(join(expertDir, rel)).text()
+
+  test("experts/README.md 按现状写明工坊自动加载专家包,不再写只能手动导入", async () => {
+    const readme = await readText("README.md")
+    const row = readme.split(/\r?\n/).find((l) => /^\|\s*`experts\/`\s*\|/.test(l)) || ""
+    expect(row, "experts/README.md 缺 experts/ 表格行").not.toBe("")
+    expect(row, "experts/README.md:10 还写着使用者手动导入到自己的 Agent 底座").not.toContain("使用者手动导入到自己的 Agent 底座")
+    expect(row, "应写明工坊自动加载专家包").toMatch(/工坊/)
+    expect(row, "应写明自动加载/自动读取/直接读取").toMatch(/自动加载|自动读取|直接读取/)
+    expect(row, "应提到专家会诊开关").toMatch(/专家会诊/)
+  })
+
+  test("neko-sources.md 工作坊仓库更正为 fengdiehualian/neko-plugin-workshop,保留 MIT 与 Owner 署名", async () => {
+    const src = await readText("neko-plugin-ops/references/neko-sources.md")
+    expect(src, "不应再引用不存在的 addsas222/neko-plugin-workshop").not.toMatch(/addsas222/i)
+    const line = src.split(/\r?\n/).find((l) => l.includes("neko-plugin-workshop")) || ""
+    expect(line, "缺工作坊仓库地址行").not.toBe("")
+    expect(line).toContain("https://github.com/fengdiehualian/neko-plugin-workshop")
+    expect(line, "保留许可说明").toContain("MIT")
+    expect(line, "保留 Owner 署名").toContain("Owner fengdiehualian")
+  })
+
+  test("intro.html 参考资料把 addsas222/neko-plugin-workshop 更正为 fengdiehualian/neko-plugin-workshop", async () => {
+    const intro = await readText("neko-plugin-ops/intro.html")
+    expect(intro, "不应再引用不存在的 addsas222/neko-plugin-workshop").not.toMatch(/addsas222/i)
+    expect(intro).toContain("fengdiehualian/neko-plugin-workshop")
+  })
+
+  test("守卫:neko-market-patterns.md:3 的 fork 来源署名不在本次修改范围,保持原样", async () => {
+    const patterns = await readText("neko-plugin-ops/references/neko-market-patterns.md")
+    const line3 = patterns.split(/\r?\n/)[2] || ""
+    expect(line3, "第 3 行应保留 addsas222 fork 来源署名").toContain("addsas222/neko-plugin-workshop")
+    expect(line3, "第 3 行应保留 fork of fengdiehualian/neko-plugin-workshop 说明").toContain("fork of `fengdiehualian/neko-plugin-workshop`")
   })
 })

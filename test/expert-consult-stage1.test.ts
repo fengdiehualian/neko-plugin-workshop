@@ -55,6 +55,7 @@ const apis = {
 function enabledApi() { return apis.items.find((a) => a.id === apis.enabledId) || null }
 function publishExpertProgress() { return true }
 async function getExperts() { return packs }
+function saveSessions() { return true }
 `
 
 const harnessSourceFor = (protocol: string) => [
@@ -62,12 +63,13 @@ const harnessSourceFor = (protocol: string) => [
   timingConstantsRegion(),
   sliceRegion("function activeExpertMembers(", "async function runExpertPanel("),
   sliceRegion("async function runExpertPanel(", "function panelBriefOf("),
+  sliceRegion("function panelBriefOf(", "// ---------- 用户长期记忆"),
   sliceRegion("function pickExpertPack(", "function dropLeadExpertSettings("),
   sliceRegion("const PROTOCOLS = {", "function writeProvider("),
   PLACEHOLDER_LINE,
   sliceRegion("function friendlyApiError(", "async function requestAndJudge("),
   sliceRegion("function buildChatRequest(", "// ---------- 引擎全局 AGENTS.md"),
-  "return { runExpertPanel, runPanelAgent, providerChat, panelErrText, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers, makeUsageBucket, recordCallUsage, snapshotUsage }",
+  "return { runExpertPanel, runPanelAgent, providerChat, panelErrText, createPanelBudget, parseRouterIds, panelDeadlineMs, activeExpertMembers, makeUsageBucket, recordCallUsage, snapshotUsage, panelBriefOf, recordStoppedExpertPanel }",
 ].join("\n")
 
 type UsageCfg = { input: number; output: number; reasoning?: number }
@@ -85,6 +87,8 @@ type ExpertModule = {
   makeUsageBucket: () => any
   recordCallUsage: (bucket: any, usage: any, model: string) => void
   snapshotUsage: (bucket: any) => any
+  panelBriefOf: (p: any) => any
+  recordStoppedExpertPanel: (s: any, panel: any) => any
 }
 
 function loadExpertModule(fetchImpl: any, packs: any[], opts: { protocol?: ProtocolName; env?: Record<string, string> } = {}): ExpertModule {
@@ -136,8 +140,23 @@ const NAME_TO_ID: Record<string, string> = {
 
 type RouterCfg = { mode: "reply" | "hang" | "error"; reply?: string; status?: number; delayMs?: number; usage?: UsageCfg }
 type PanelMode = "ok" | "hang" | "streamOnly" | "streamHang" | "empty" | "emptyNonStream" | "emptyStreamHttp" | "http"
-type PanelCfg = { mode: PanelMode; delayMs?: number; status?: number; message?: string; usage?: UsageCfg; streamUsage?: UsageCfg }
-type Call = { kind: "router" | "panel"; id: string; stream: boolean; at: number; prompt: string; protocol: string }
+type PanelCfg = {
+  mode: PanelMode
+  delayMs?: number
+  status?: number
+  message?: string
+  usage?: UsageCfg
+  streamUsage?: UsageCfg
+  /** 模拟网关不认 stream_options:流式 body 带 stream_options 时回 400(可改状态/文案),去掉后正常应答 */
+  rejectStreamOptions?: boolean
+  rejectStatus?: number
+  rejectMessage?: string
+  /** 拒绝应答的延迟(毫秒,模拟网关思考很久才报错,用于验证重试仍受剩余预算/总截止约束) */
+  rejectDelayMs?: number
+  /** 收到拒绝应答前的回调(测试里用来同步触发用户停止) */
+  onStreamReject?: () => void
+}
+type Call = { kind: "router" | "panel"; id: string; stream: boolean; includeUsage: boolean; at: number; prompt: string; protocol: string }
 
 /** 本地假上游(不建真实服务):按 URL 识别协议(openai / anthropic / google),按提示词识别主脑路由/专家,按配置回挂起、错误、空内容或 SSE 流式;可带假 usage(阶段4-D) */
 function createFakeUpstream() {
@@ -175,19 +194,20 @@ function createFakeUpstream() {
     status,
     async text() { return JSON.stringify(obj) },
   })
-  const sseRes = (content: string, u?: UsageCfg) => ({
+  // 阶段4:流式响应只有请求里带 stream_options.include_usage=true 才返回 usage 帧(真实 OpenAI 兼容网关口径)
+  const sseRes = (content: string, u?: UsageCfg, includeUsage = false) => ({
     ok: true,
     status: 200,
     async text() {
       const frames: string[] = []
       for (const ch of content.match(/.{1,4}/g) || [content]) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
       frames.push(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }))
-      if (u) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
+      if (u && includeUsage) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
       return frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n"
     },
   })
-  const okRes = (proto: string, stream: boolean, content: string, u?: UsageCfg) =>
-    stream && proto === "openai" ? sseRes(content, u) : jsonRes(200, chatJson(proto, content, u))
+  const okRes = (proto: string, stream: boolean, content: string, u?: UsageCfg, includeUsage = false) =>
+    stream && proto === "openai" ? sseRes(content, u, includeUsage) : jsonRes(200, chatJson(proto, content, u))
   const fetchImpl = (url: string, init: any) => {
     const body = JSON.parse(String(init?.body || "{}"))
     // 协议由请求 URL 决定,与真实 buildChatRequest 一致:anthropic /v1/messages、google :generateContent、其余 OpenAI 兼容
@@ -196,6 +216,7 @@ function createFakeUpstream() {
       ? String(body?.contents?.[0]?.parts?.[0]?.text || "")
       : String(body?.messages?.[0]?.content || "")
     const stream = body?.stream === true
+    const includeUsage = body?.stream_options?.include_usage === true
     const isRouter = prompt.includes("主脑调度器")
     let id = "router"
     if (!isRouter) {
@@ -203,7 +224,7 @@ function createFakeUpstream() {
       const name = m ? m[1] : ""
       id = NAME_TO_ID[name] || name
     }
-    calls.push({ kind: isRouter ? "router" : "panel", id, stream, at: Date.now(), prompt, protocol })
+    calls.push({ kind: isRouter ? "router" : "panel", id, stream, includeUsage, at: Date.now(), prompt, protocol })
     const cfg: RouterCfg | PanelCfg = isRouter ? router : (panels[id] || defaultPanel)
     const signal: AbortSignal | undefined = init?.signal
     return new Promise((resolve, reject) => {
@@ -238,10 +259,19 @@ function createFakeUpstream() {
           if (r.mode === "hang") return
           if (r.mode === "error") return finish(jsonRes(r.status || 500, { error: { message: "fake router error" }, ...(r.usage ? { usage: toOpenAiUsage(r.usage) } : {}) }))
           const text = r.reply || ""
-          return finish(okRes(protocol, stream, text, r.usage))
+          return finish(okRes(protocol, stream, text, r.usage, includeUsage))
         }
         const p = panels[id] || defaultPanel
         const streamU = p.streamUsage || p.usage
+        // 网关不认 stream_options:流式请求带该参数时回 400(可配置状态/文案/延迟),不带参数的重试正常应答
+        if (p.rejectStreamOptions && stream && includeUsage) {
+          const reject = () => {
+            if (p.onStreamReject) p.onStreamReject()
+            finish(jsonRes(p.rejectStatus || 400, { error: { message: p.rejectMessage || "Unrecognized request argument supplied: stream_options" } }))
+          }
+          if (p.rejectDelayMs && p.rejectDelayMs > 0) { timer = setTimeout(reject, p.rejectDelayMs); return }
+          return reject()
+        }
         if (p.mode === "hang") return
         if (p.mode === "http") return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake http error" }, ...(p.usage ? { usage: toOpenAiUsage(p.usage) } : {}) }))
         if (p.mode === "streamHang") {
@@ -250,18 +280,18 @@ function createFakeUpstream() {
         }
         if (p.mode === "streamOnly") {
           if (!stream) return
-          return finish(okRes(protocol, stream, "专家意见:" + id, streamU))
+          return finish(okRes(protocol, stream, "专家意见:" + id, streamU, includeUsage))
         }
-        if (p.mode === "empty") return finish(stream ? sseRes("", streamU) : jsonRes(200, chatJson(protocol, "", p.usage)))
+        if (p.mode === "empty") return finish(stream ? sseRes("", streamU, includeUsage) : jsonRes(200, chatJson(protocol, "", p.usage)))
         if (p.mode === "emptyNonStream") {
-          return finish(stream ? sseRes("专家意见:" + id, streamU) : jsonRes(200, chatJson(protocol, "", p.usage)))
+          return finish(stream ? sseRes("专家意见:" + id, streamU, includeUsage) : jsonRes(200, chatJson(protocol, "", p.usage)))
         }
         if (p.mode === "emptyStreamHttp") {
-          // 非流式 200 空内容(带 usage) → 流式兜底返回 HTTP 错误(也带 usage,如部分中转在错误体里回 usage)
-          if (stream) return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake stream http error" }, ...(streamU ? { usage: toOpenAiUsage(streamU) } : {}) }))
+          // 非流式 200 空内容(带 usage) → 流式兜底返回 HTTP 错误(也带 usage,如部分中转在错误体里回 usage;流式下仍需 include_usage)
+          if (stream) return finish(jsonRes(p.status || 500, { error: { message: p.message || "fake stream http error" }, ...(streamU && includeUsage ? { usage: toOpenAiUsage(streamU) } : {}) }))
           return finish(jsonRes(200, chatJson(protocol, "", p.usage)))
         }
-        return finish(okRes(protocol, stream, "专家意见:" + id, p.usage))
+        return finish(okRes(protocol, stream, "专家意见:" + id, p.usage, includeUsage))
       }
       const delay = Number((cfg as any).delayMs || 0)
       if (delay > 0) timer = setTimeout(respond, delay)
@@ -1084,5 +1114,246 @@ describe("阶段1-C 超时预留与最小请求预算(假时钟 + 默认 40s / 1
       expect(r.ms).toBeLessThanOrEqual(900)
       expect(Date.now() - startedAt).toBeLessThanOrEqual(900)
     }, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "900", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
+  })
+})
+
+// ---------------------------------------------------------------- 阶段4:流式 include_usage 与网关兼容回退(4A)
+
+describe("阶段4 流式请求 include_usage 与网关不认参数时回退(假时钟 + 假 fetch)", () => {
+  const routeOf = (protocol: ProtocolName = "openai") => ({
+    baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage4a", modelID: "fake-model", protocol, apiId: "api_a", apiName: "假上游",
+  })
+  const runAgent = async (up: FakeUpstream, mod: ExpertModule, budget: any, bucket: any, protocol: ProtocolName = "openai") => {
+    const p = mod.runPanelAgent("你是「云测」,请给出结论/依据/风险/建议四段意见", budget, 40, routeOf(protocol), bucket, 0)
+    return await settleWithClock(p, 90_000)
+  }
+
+  test("流式请求带 stream_options.include_usage,非流式不带;假上游只在收到该参数时才返回 usage", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setPanel("neko-tdd", { mode: "streamOnly", usage: { input: 12, output: 3, reasoning: 1 } })
+      const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+      const bucket = mod.makeUsageBucket()
+      try {
+        const r = await runAgent(up, mod, budget, bucket)
+        expect(r.out).toContain("专家意见:neko-tdd")
+        const panel = up.callsOf("panel")
+        expect(panel.length, "非流式超时 1 次 + 流式兜底 1 次").toBe(2)
+        expect(panel[0].stream).toBe(false)
+        expect(panel[0].includeUsage, "非流式请求不应带 stream_options").toBe(false)
+        expect(panel[1].stream).toBe(true)
+        expect(panel[1].includeUsage, "流式请求必须带 stream_options.include_usage=true").toBe(true)
+        expect(mod.snapshotUsage(bucket), "假上游只在收到 include_usage 时才回 usage:流式 usage 必须计入").toMatchObject({
+          input: 12, output: 3, reasoning: 1, tokens: 16, calls: 2, unknown: 1,
+        })
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("Anthropic / Google 非流式请求不带 stream_options", async () => {
+    for (const protocol of ["anthropic", "google"] as const) {
+      await withPanelRun(async ({ up, mod, ctrl }) => {
+        up.setPanel("neko-tdd", { mode: "ok", usage: { input: 5, output: 2 } })
+        const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+        const bucket = mod.makeUsageBucket()
+        try {
+          const r = await runAgent(up, mod, budget, bucket, protocol)
+          expect(r.out).toContain("专家意见:neko-tdd")
+          const panel = up.callsOf("panel")
+          expect(panel.length).toBe(1)
+          expect(panel[0].stream).toBe(false)
+          expect(panel[0].includeUsage, protocol + ":非流式协议不应带 stream_options").toBe(false)
+          expect(mod.snapshotUsage(bucket)).toMatchObject({ input: 5, output: 2, calls: 1, unknown: 0 })
+        } finally {
+          budget.dispose()
+        }
+      }, { protocol })
+    }
+  })
+
+  test("网关不认 stream_options 报错(400/422):去掉该参数只重试一次,重试成功且按实际请求计次", async () => {
+    const rejectCases = [
+      { status: 400, message: "Unrecognized request argument supplied: stream_options" },
+      { status: 422, message: "extra field not permitted: stream_options" },
+    ]
+    for (const c of rejectCases) {
+      await withPanelRun(async ({ up, mod, ctrl }) => {
+        up.setPanel("neko-tdd", {
+          mode: "emptyNonStream", rejectStreamOptions: true, rejectStatus: c.status, rejectMessage: c.message,
+          usage: { input: 10, output: 2 }, streamUsage: { input: 20, output: 4 },
+        })
+        const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+        const bucket = mod.makeUsageBucket()
+        try {
+          const r = await runAgent(up, mod, budget, bucket)
+          expect(r.out, "去掉 stream_options 后重试应成功").toContain("专家意见:neko-tdd")
+          const panel = up.callsOf("panel")
+          expect(panel.length, "非流式 1 次 + 带参数流式被拒 1 次 + 去掉参数重试 1 次").toBe(3)
+          expect(panel[0]).toMatchObject({ stream: false, includeUsage: false })
+          expect(panel[1]).toMatchObject({ stream: true, includeUsage: true })
+          expect(panel[2], "重试必须去掉 stream_options(includeUsage=false)").toMatchObject({ stream: true, includeUsage: false })
+          // 非流式 {10,2} 已知;流式被拒 1 次 + 去掉参数重试 1 次(假上游只在 include_usage 时回 usage)→ 各计 1 次未统计
+          expect(mod.snapshotUsage(bucket)).toMatchObject({ input: 10, output: 2, tokens: 12, calls: 3, unknown: 2 })
+          expect(Date.now() - T0).toBeLessThanOrEqual(90_000)
+        } finally {
+          budget.dispose()
+        }
+      })
+    }
+  })
+
+  test("流式兜底遇到与 stream_options 无关的 400:不重试", async () => {
+    await withPanelRun(async ({ up, mod }) => {
+      up.setPanel("neko-tdd", { mode: "emptyStreamHttp", status: 400, message: "invalid model", usage: { input: 10, output: 2 } })
+      const budget = mod.createPanelBudget(null, 90_000)
+      try {
+        const r = await settleWithClock(
+          mod.providerChat(routeOf("openai"), "你是「云测」(测试驱动工程师)。\n请给出意见", 40_000, 2048, budget.signal, budget),
+          10_000,
+        )
+        expect(r.ok).toBe(false)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "非流式空内容 1 次 + 流式 400 1 次,不应重试").toBe(2)
+        expect(panel[1]).toMatchObject({ stream: true, includeUsage: true })
+        expect(r.usages.length).toBe(2)
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("去掉 stream_options 的重试仍受总截止约束:重试挂住时到 90 秒总截止即结束,不再重发", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      up.setPanel("neko-tdd", { mode: "streamHang", rejectStreamOptions: true })
+      const budget = mod.createPanelBudget(null, 90_000)
+      try {
+        // 先推进 60 秒:剩余 30 秒,非流式返回空内容 → 流式带参被 400 → 去掉参数重试挂住,只能到 90 秒总截止
+        jest.advanceTimersByTime(60_000)
+        await flushMicrotasks()
+        const p = mod.providerChat(routeOf("openai"), "你是「云测」(测试驱动工程师)。\n请给出意见", 40_000, 2048, budget.signal, budget)
+        const r = await settleWithClock(p, 35_000)
+        expect(Date.now() - startedAt, "总时长必须卡在 90 秒总截止").toBe(90_000)
+        expect(r.ok).toBe(false)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "非流式 1 次 + 流式被拒 1 次 + 去掉参数重试 1 次,到总截止后不再重发").toBe(3)
+        expect(panel[0]).toMatchObject({ stream: false, includeUsage: false })
+        expect(panel[1]).toMatchObject({ stream: true, includeUsage: true })
+        expect(panel[2]).toMatchObject({ stream: true, includeUsage: false })
+        expect(r.usages.length, "按实际发出的 3 次请求逐条占位").toBe(3)
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("网关拒绝后剩余不足 1 秒:不再发起去掉参数的重试", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      up.setPanel("neko-tdd", {
+        mode: "emptyNonStream", rejectStreamOptions: true, rejectDelayMs: 24_500,
+        usage: { input: 10, output: 2 },
+      })
+      const budget = mod.createPanelBudget(null, 90_000)
+      try {
+        jest.advanceTimersByTime(65_000)
+        await flushMicrotasks()
+        const p = mod.providerChat(routeOf("openai"), "你是「云测」(测试驱动工程师)。\n请给出意见", 40_000, 2048, budget.signal, budget)
+        const r = await settleWithClock(p, 30_000)
+        expect(r.ok).toBe(false)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "非流式 1 次 + 流式被拒 1 次;拒绝回来时只剩 500ms,不得再发重试").toBe(2)
+        expect(panel[1]).toMatchObject({ stream: true, includeUsage: true })
+        expect(r.usages.length).toBe(2)
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+
+  test("网关拒绝时用户已停止:不再发起去掉参数的重试", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setPanel("neko-tdd", {
+        mode: "emptyNonStream", rejectStreamOptions: true,
+        onStreamReject: () => ctrl.abort(),
+        usage: { input: 10, output: 2 },
+      })
+      const budget = mod.createPanelBudget(ctrl.signal, 90_000)
+      try {
+        const p = mod.providerChat(routeOf("openai"), "你是「云测」(测试驱动工程师)。\n请给出意见", 40_000, 2048, budget.signal, budget)
+        const r = await settleWithClock(p, 10_000)
+        expect(r.ok).toBe(false)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "用户已停止:带参流式被拒后不得再发去掉参数的重试").toBe(2)
+        expect(panel[1]).toMatchObject({ stream: true, includeUsage: true })
+      } finally {
+        budget.dispose()
+      }
+    })
+  })
+})
+
+// ---------------------------------------------------------------- 阶段4:请求未发出就停止不记账、不算未统计(4B)
+
+describe("阶段4 请求还没发出就停止:不记会诊用量、不算未统计(假时钟 + 假 fetch)", () => {
+  test("入口已停止(signal 已 abort):不发 fetch,runExpertPanel 不带 usage 键;brief 与 recordStoppedExpertPanel 不落账", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      ctrl.abort()
+      const r = await mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-stop-before-req", 1)
+      expect(up.calls.length, "已停止不应发出任何请求").toBe(0)
+      expect(r.status).toBe("stopped")
+      expect(Object.prototype.hasOwnProperty.call(r, "usage"), "没发过请求不应带 usage 键(否则被当成「未统计」)").toBe(false)
+      expect(r.usage).toBeUndefined()
+      const brief = mod.panelBriefOf(r)
+      expect(Object.prototype.hasOwnProperty.call(brief, "usage"), "brief 不应带 usage 键").toBe(false)
+      const session: any = { id: "s_fake_4b_1", messages: [], expertTokens: 0, totalTokens: 0, updatedAt: 1 }
+      const stopped = mod.recordStoppedExpertPanel(session, r)
+      expect(stopped && Object.prototype.hasOwnProperty.call(stopped, "usage"), "停止摘要不应带 usage 键").toBe(false)
+      expect(session.stoppedExpertPanels || [], "没发请求不记 stoppedExpertPanels").toEqual([])
+      expect(session.expertTokens || 0).toBe(0)
+      expect(session.updatedAt, "没发请求不应触发会话落盘(updatedAt 不变)").toBe(1)
+    })
+  })
+
+  test("剩余预算不足 1 秒(全程未发 fetch):runExpertPanel 不带 usage 键,brief/停止落账不计未统计", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd"]) })
+      up.setDefaultPanel({ mode: "ok" })
+      const r = await settleWithClock(mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-min-no-req", 1), 5_000)
+      expect(up.calls.length, "剩余预算不足 1 秒:全程不发 fetch").toBe(0)
+      expect(r.status).toBe("all_failed")
+      expect(Object.prototype.hasOwnProperty.call(r, "usage"), "没发请求不应带 usage 键").toBe(false)
+      expect(r.usage).toBeUndefined()
+      const brief = mod.panelBriefOf(r)
+      expect(Object.prototype.hasOwnProperty.call(brief, "usage")).toBe(false)
+      const session: any = { id: "s_fake_4b_2", messages: [], updatedAt: 1 }
+      mod.recordStoppedExpertPanel(session, r)
+      expect(session.stoppedExpertPanels || []).toEqual([])
+    }, { env: { WB_EXPERT_PANEL_DEADLINE_MS: "900", WB_EXPERT_PANEL_STAGGER_MS: "20" } })
+  })
+
+  test("守卫:发过请求但拿不到 usage 时仍带 usage:null(真实未统计不因 4B 被误删)", async () => {
+    await withPanelRun(async ({ up, mod, ctrl }) => {
+      up.setRouter({ mode: "reply", reply: JSON.stringify(["neko-tdd"]) })
+      up.setDefaultPanel({ mode: "ok" }) // 假上游不带 usage
+      const r = await settleWithClock(mod.runExpertPanel("帮我补测试用例", ctrl.signal, "task-sent-no-usage", 1), 90_000)
+      expect(up.calls.length, "主脑路由 + 1 位专家 = 2 次请求").toBe(2)
+      expect(Object.prototype.hasOwnProperty.call(r, "usage")).toBe(true)
+      expect(r.usage).toBeNull()
+      const brief = mod.panelBriefOf(r)
+      expect(Object.prototype.hasOwnProperty.call(brief, "usage")).toBe(true)
+      expect(brief.usage).toBeNull()
+      const session: any = { id: "s_fake_4b_3", messages: [], updatedAt: 1 }
+      mod.recordStoppedExpertPanel(session, r)
+      expect((session.stoppedExpertPanels || []).length, "发过请求的停止仍要落账").toBe(1)
+      expect(session.stoppedExpertPanels[0].expertPanel.usage).toBeNull()
+    })
+  })
+
+  test("守卫:panelBriefOf 对没有 usage 键的摘要不补 null", () => {
+    const mod = loadExpertModule(() => { throw new Error("不应发请求") }, [PACK])
+    const brief = mod.panelBriefOf({ status: "stopped", reason: "用户已停止", selected: 0, done: 0, failed: 0, members: [], ms: 0, skipped: false, routed: false })
+    expect(brief).toBeTruthy()
+    expect(Object.prototype.hasOwnProperty.call(brief, "usage")).toBe(false)
   })
 })

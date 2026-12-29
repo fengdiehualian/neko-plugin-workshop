@@ -29,7 +29,7 @@
 - `neko-plugin-dev` skill（本机，含官方 SDK 文档快照）：`plugin.toml`、NekoPluginBase、装饰器（`@plugin_entry` / `@lifecycle` / `@timer_interval` / `@message` / `@llm_tool`）、`Ok` / `Err` 结果类型、stub-SDK 测试模式、常见故障 `entry-404` / `startup-failed` / `model-403`、模型网关 `ctx.models.get_client()`（`model` 填 `plugin.toml` `[plugin.models.<用途名>]` 里声明的用途名；出处：N.E.K.O 仓库 `docs/zh-CN/plugins/models.md`、`plugin/sdk/shared/core/models.py`）。
 
 ## 4. 实战工作坊（补充源）
-- **仓库**：https://github.com/addsas222/neko-plugin-workshop —— N.E.K.O. 插件工坊（一句话生成猫娘计划插件的 AI 工坊；MIT，Owner fengdiehualian）。
+- **仓库**：https://github.com/fengdiehualian/neko-plugin-workshop —— N.E.K.O. 插件工坊（一句话生成猫娘计划插件的 AI 工坊；MIT，Owner fengdiehualian）。
 - **定位**：面向"零代码"用户的插件生成器，但对插件开发者是**真实插件范式语料库**：内置官方插件规范 skill（`packs/`，含 15 页官方文档引用 + 15 条铁律）、市场能力使用率统计与全量插件卡片。
 - **数据时效警告（勿引用旧值）**：工作坊 README 所称「46 个官方市场插件源码（`market-corpus/`）」及旧统计 `llm_tool` 50% / `push_message` 57% / `store` 37% 均已过时且与实测冲突；当前主分支已无 `market-corpus/` 与根级 `references/`，真实统计文件位于 `packs/neko-plugin/skill/neko-plugin-dev/references/market-patterns.md`，覆盖 **127 个在架插件（126 份可读源码）**。使用率一律以本包 `references/neko-market-patterns.md` 为准（`@llm_tool` 52% / `push_message` v2 44% / `store` 15% 等，2026-10-26 抓取）。
 - **工具链（可借鉴定）**：`cli.mjs`（scaffold/verify）、`mcp.mjs`（MCP：`wb_scaffold` / `wb_verify` / `wb_install_skill`）、`wb-studio.mjs`（网页工坊）、`src/index.ts`（生成→check→build 闭环内核 + 错误解析器）。

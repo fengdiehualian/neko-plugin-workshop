@@ -1353,12 +1353,15 @@ async function runExpertPanel(text, signal, taskId, ownerToken, recent = []) {
     state.done = doneSlots.length
     state.failed = failedSlots.length
     publishExpertProgress(state)
-    return {
+    const panelOut = {
       status, reason, members: briefOf(state.members), summary, ms: state.finishedAt - startedAll,
       skipped: breaker.tripped, routed: routedOk && selSlots.length > 0,
       selected: selSlots.length, done: doneSlots.length, failed: failedSlots.length,
-      usage: snapshotUsage(panelBucket),
     }
+    // 4B:一次请求都没发出(入口已停止/剩余预算不足)时不带 usage 键:不计次、不算「未统计」、不落 stoppedExpertPanels;
+    // 发过请求但拿不到 usage 仍写 usage:null,保留真实「未统计」
+    if (panelBucket.calls > 0) panelOut.usage = snapshotUsage(panelBucket)
+    return panelOut
   } finally {
     budget.dispose()
   }
@@ -1370,7 +1373,7 @@ function panelBriefOf(p) {
     status: p.status, reason: p.reason || "", selected: p.selected || 0, done: p.done || 0, failed: p.failed || 0,
     members: p.members, ms: p.ms, skipped: p.skipped, routed: p.routed,
   }
-  if (Object.prototype.hasOwnProperty.call(p, "usage")) brief.usage = p.usage === undefined ? null : p.usage
+  if (Object.prototype.hasOwnProperty.call(p, "usage") && p.usage !== undefined) brief.usage = p.usage
   return brief
 }
 /** 把本轮会诊用量并入会话累计(总 Token 与会诊 Token 各记一次)。
@@ -1789,7 +1792,9 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   const canFallback = () => fallbackUsable() && !stopped() && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
   // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏。
   // sent=true 表示已实际调用 fetch(即使随后被取消/网络失败也算发出过一次请求);未调用 fetch 时 sent=false
-  const attempt = async (stream) => {
+  // includeUsage:流式请求是否带 stream_options.include_usage(OpenAI 兼容网关只有带它才在流式帧里回 usage;
+  // 网关不认该参数时 streamFallback 会去掉它重试一次)
+  const attempt = async (stream, includeUsage = true) => {
     if (stopped()) return { sent: false, aborted: true, error: abortError(), usage: null }
     const left = remainingLeft()
     if (!(left > 0)) return { sent: false, aborted: true, error: abortError(), usage: null }
@@ -1809,7 +1814,10 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
       outerSignal.addEventListener("abort", onStop, { once: true })
     }
     try {
-      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(stream ? { ...body, stream: true } : body), signal: ctrl.signal })
+      const reqBody = stream
+        ? { ...body, stream: true, ...(includeUsage ? { stream_options: { include_usage: true } } : {}) }
+        : body
+      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(reqBody), signal: ctrl.signal })
       const raw = await res.text()
       return { sent: true, res, raw }
     } catch (e) {
@@ -1826,28 +1834,49 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     const errMsg = j?.error?.message || j?.error?.code || j?.error?.type || ""
     return friendlyApiError(res.status, String(errMsg || raw.slice(0, 200) || "空响应"), api.modelID)
   }
+  // 网关不认 stream_options 的 400/422:错误文案指向该参数,或是通用「多传了未知参数」说法
+  const isStreamOptionsReject = (status, raw) => {
+    if (status !== 400 && status !== 422) return false
+    const text = String(raw || "")
+    if (/stream_options|include_usage/i.test(text)) return true
+    return /unrecognized|unknown|unsupported|extra|not permitted|not allowed|additional/i.test(text)
+      && /parameter|argument|field|property/i.test(text)
+  }
+  // 单次流式尝试:已发出请求先占位,解析到 usage 后替换;httpFail 带回原始状态/文本供判断是否去掉 stream_options 重试
+  const streamOnce = async (includeUsage) => {
+    const a = await attempt(true, includeUsage)
+    if (a.sent) usages.push(null)
+    if (a.aborted) return { terminal: { ok: false, text: "", error: a.error || abortError(), usage: null } }
+    if (a.network) return { terminal: { ok: false, text: "", error: `连接失败:${a.err?.message || a.err}`, usage: null } }
+    const r = a.res
+    const raw = a.raw
+    const parsed = sseParse(raw, "openai")
+    if (!r.ok) {
+      let j = null
+      try { j = JSON.parse(raw) } catch {}
+      const u = parsed.usage || chatUsageOf("openai", j) || null
+      usages[usages.length - 1] = u
+      return { httpFail: { ok: false, text: "", error: httpErrText(r, raw), status: r.status, usage: u, raw, statusCode: r.status } }
+    }
+    const text = String(parsed.text || "").trim()
+    const u = parsed.usage || null
+    usages[usages.length - 1] = u
+    if (isTruncatedFinish(parsed.finishReason)) return { terminal: { ok: false, text, error: "专家输出被截断", usage: u, finishReason: parsed.finishReason, truncated: true } }
+    if (text) return { terminal: { ok: true, text, usage: u, finishReason: parsed.finishReason || "" } }
+    return { terminal: { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: u } }
+  }
   const streamFallback = async () => {
     if (!canFallback()) return null
-    const a2 = await attempt(true)
-    if (a2.sent) usages.push(null) // 已发出请求先按「未统计」占位,解析到 usage 后替换
-    if (a2.aborted) return { ok: false, text: "", error: a2.error || abortError(), usage: null }
-    if (a2.network) return { ok: false, text: "", error: `连接失败:${a2.err?.message || a2.err}`, usage: null }
-    const r2 = a2.res
-    const raw2 = a2.raw
-    const parsed = sseParse(raw2, "openai")
-    if (!r2.ok) {
-      let j2 = null
-      try { j2 = JSON.parse(raw2) } catch {}
-      const u2 = parsed.usage || chatUsageOf("openai", j2) || null
-      usages[usages.length - 1] = u2
-      return { ok: false, text: "", error: httpErrText(r2, raw2), status: r2.status, usage: u2 }
+    let res = await streamOnce(true)
+    // 网关因不认 stream_options 报错:去掉该参数只重试一次;仍受停止/总截止/最小请求预算约束
+    if (res.httpFail && isStreamOptionsReject(res.httpFail.statusCode, res.httpFail.raw)) {
+      const { statusCode, raw, ...firstFail } = res.httpFail
+      if (stopped() || remainingLeft() < EXPERT_PANEL_MIN_REQUEST_MS) return firstFail
+      res = await streamOnce(false)
     }
-    const text2 = String(parsed.text || "").trim()
-    const u2 = parsed.usage || null
-    usages[usages.length - 1] = u2
-    if (isTruncatedFinish(parsed.finishReason)) return { ok: false, text: text2, error: "专家输出被截断", usage: u2, finishReason: parsed.finishReason, truncated: true }
-    if (text2) return { ok: true, text: text2, usage: u2, finishReason: parsed.finishReason || "" }
-    return { ok: false, text: "", error: "流式响应为空:服务商未返回内容", usage: u2 }
+    if (res.terminal) return res.terminal
+    const { statusCode, raw, ...fail } = res.httpFail
+    return fail
   }
   try {
     // ① 非流式

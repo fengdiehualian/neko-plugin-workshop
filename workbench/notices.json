@@ -901,7 +901,7 @@
     },
     {
      "path": "references/neko-sources.md",
-     "sha256": "a8a706e36ff829b33daafb92b45df538bdb682adca76a3540c057bfd5b18a16a"
+     "sha256": "30656045b149b4bccb7aa1bb9b438c27693920b76a77c6b00ed5e34d150054b4"
     },
     {
      "path": "references/plugin-system-prompt-template.md",
@@ -933,7 +933,7 @@
     },
     {
      "path": "agents/neko-security.md",
-     "sha256": "83b66e3af69517d5ec3bb98ffd12de3d9ab531e70a5c6705bce7f04316dc4eb2"
+     "sha256": "8b80b3fcfe46fe51b3ddfca6a8b3277781f170f55458fbc4ab651c1e9d2db22e"
     },
     {
      "path": "agents/neko-simplifier.md",

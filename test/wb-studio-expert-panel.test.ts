@@ -52,8 +52,10 @@ type Scenario = {
   finishReasons?: Record<string, string>
   /** 流式兜底里先吐的 reasoning_content(思考过程,不应混进专家意见) */
   streamReasoning?: string
+  /** 模拟网关不认 stream_options:流式请求带 stream_options.include_usage 时回 400 */
+  rejectStreamOptions?: boolean
 }
-type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; model: string; maxTokens: number; at: number }
+type Req = { kind: "panel" | "router"; id: string; prompt: string; stream: boolean; includeUsage: boolean; model: string; maxTokens: number; at: number }
 
 const NAME_TO_ID: Record<string, string> = {
   "云雨": "neko-plugin-dev",
@@ -96,7 +98,8 @@ async function startFakeUpstream() {
     res.writeHead(status, { "content-type": "application/json; charset=utf-8" })
     res.end(JSON.stringify(obj))
   }
-  const sendSse = (res: any, content: string, u?: UsageSpec | null, finishReason?: string, reasoning?: string) => {
+  // 阶段4:流式响应只有请求里带 stream_options.include_usage=true 才返回 usage 帧(真实 OpenAI 兼容网关口径)
+  const sendSse = (res: any, content: string, u?: UsageSpec | null, finishReason?: string, reasoning?: string, includeUsage = false) => {
     if (res.writableEnded || res.destroyed) return
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" })
     const frames: string[] = []
@@ -104,7 +107,7 @@ async function startFakeUpstream() {
     const parts = content.match(/.{1,4}/g) || [content]
     for (const ch of parts) frames.push(JSON.stringify({ choices: [{ delta: { content: ch } }] }))
     if (finishReason) frames.push(JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] }))
-    if (u) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
+    if (u && includeUsage) frames.push(JSON.stringify({ choices: [], usage: toOpenAiUsage(u) }))
     res.end(frames.map((f) => "data: " + f + "\n\n").join("") + "data: [DONE]\n\n")
   }
   // 挂住不回,直到客户端超时/停止断开;15s 兜底避免处理函数泄漏
@@ -147,6 +150,7 @@ async function startFakeUpstream() {
     let body: any = {}
     try { body = JSON.parse(raw) } catch {}
     const stream = body?.stream === true
+    const includeUsage = body?.stream_options?.include_usage === true
     const proto = protoOf(url)
     const model = String(body?.model || "")
     const prompt = String(body?.messages?.[0]?.content || body?.contents?.[0]?.parts?.[0]?.text || "")
@@ -154,24 +158,28 @@ async function startFakeUpstream() {
     const sc = scenario
     // 主脑路由也走直连 API:提示词含「主脑调度器」→ 按 router 配置应答
     if (prompt.includes("主脑调度器")) {
-      requests.push({ kind: "router", id: "router", prompt, stream, model, maxTokens, at: Date.now() })
+      requests.push({ kind: "router", id: "router", prompt, stream, includeUsage, model, maxTokens, at: Date.now() })
       if (router.hang) { await hang(res); return }
       if (router.delayMs > 0) await waitOrClose(res, router.delayMs)
       if (res.destroyed || res.writableEnded) return
-      if (stream) { sendSse(res, router.reply, sc.routerUsage); return }
+      if (stream) { sendSse(res, router.reply, sc.routerUsage, undefined, undefined, includeUsage); return }
       send(res, 200, chatOf(proto, router.reply, sc.routerUsage))
       return
     }
     const nameHit = prompt.match(/你是「([^」]+)」/)
     const name = nameHit ? nameHit[1] : ""
     const id = NAME_TO_ID[name] || name
-    requests.push({ kind: "panel", id, prompt, stream, model, maxTokens, at: Date.now() })
+    requests.push({ kind: "panel", id, prompt, stream, includeUsage, model, maxTokens, at: Date.now() })
     panelCalls[id] = (panelCalls[id] || 0) + 1
     const action: PanelAction = (sc.panels && sc.panels[id]) || sc.defaultPanel || "ok"
+    if (sc.rejectStreamOptions && stream && includeUsage) {
+      send(res, 400, { error: { message: "Unrecognized request argument supplied: stream_options" } })
+      return
+    }
     if (action === "hang" || action === "streamHang") { await hang(res); return }
     if (action === "streamOnly") {
       if (!stream) { await hang(res); return }
-      sendSse(res, "专家意见:" + id, sc.usage, sc.finishReason, sc.streamReasoning)
+      sendSse(res, "专家意见:" + id, sc.usage, sc.finishReason, sc.streamReasoning, includeUsage)
       return
     }
     if (action === "emptyStreamHang") {
@@ -1193,6 +1201,60 @@ describe("会诊用量(2-5)", () => {
       await up.close()
     }
   }, 45000)
+
+  test("阶段4:请求还没发出就停止:不记会诊用量、不算「未统计」,不写 stoppedExpertPanels", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, {
+      // 只改临时副本:让 getExperts 在会诊真正发出任何 fetch 之前停住,便于确定性地"还没发请求就停止"
+      patchStudio: (src) => {
+        const needle = "async function getExperts() {"
+        if (!src.includes(needle)) throw new Error("wb-studio.mjs 找不到 getExperts")
+        return src.replace(needle, needle + `
+  {
+    const __fs = await import("node:fs")
+    __fs.writeFileSync("runtime/panel-gate-entered.flag", "1")
+    while (!__fs.existsSync("runtime/panel-gate-release.flag")) await new Promise((__r) => setTimeout(__r, 10))
+  }`)
+      },
+    })
+    try {
+      await newSession(s)
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ defaultPanel: "ok", usage: { input: 20, output: 6 }, routerUsage: { input: 10, output: 4 } })
+      const taskP = post(s, "/api/task", { text: "帮我补测试用例", mode: "build" }).then(async (r) => await r.json() as Record<string, any>)
+      const entered = join(s.dir, "runtime", "panel-gate-entered.flag")
+      const t0 = Date.now()
+      while (!existsSync(entered)) {
+        if (Date.now() - t0 > 10000) throw new Error("10 秒内没等到会诊进入 getExperts")
+        await sleep(20)
+      }
+      const stopRes = await post(s, "/api/stop", {})
+      expect(stopRes.status).toBe(200)
+      writeFileSync(join(s.dir, "runtime", "panel-gate-release.flag"), "1")
+      const j = await Promise.race([taskP, sleep(10000).then(() => null)])
+      expect(j, "停止后 /api/task 应答应在 10s 内回来").not.toBeNull()
+      expect(j!.ok).toBe(false)
+      expect(j!.stopped).toBe(true)
+      expect(j!.messageSaved).toBe(false)
+      const p = j!.expertPanel
+      expect(p, "停止响应要带上会诊结局").toBeTruthy()
+      expect(p.status).toBe("stopped")
+      expect(up.requests.length, "请求还没发出就停止:不应发出任何上游请求").toBe(0)
+      expect(Object.prototype.hasOwnProperty.call(p, "usage"), "没发请求不应带 usage 键(否则界面显示「未统计」)").toBe(false)
+      expect(p.usage).toBeUndefined()
+      const cur = await (await fetch(s.base + "/api/sessions")).json() as Record<string, any>
+      const sd = await (await fetch(s.base + "/api/sessions/" + cur.current)).json() as Record<string, any>
+      expect((sd.session.stoppedExpertPanels || []).length, "没发请求不记 stoppedExpertPanels").toBe(0)
+      expect((sd.session.messages || []).length, "停止不写消息").toBe(0)
+      expect(sd.session.expertTokens || 0).toBe(0)
+      const st = await (await fetch(s.base + "/api/usage/stats")).json() as Record<string, any>
+      expect(st.total.expert, "没发请求不算「未统计」").toMatchObject({ calls: 0, unknown: 0, input: 0, output: 0, reasoning: 0, tokens: 0 })
+      expect(st.total.tokens).toBe(0)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 40000)
 })
 
 // ---------------------------------------------------------------- 阶段2:2-6 流式兜底与取消
@@ -1287,6 +1349,58 @@ describe("流式兜底与取消(2-6)", () => {
       await up.close()
     }
   }, 40000)
+
+  test("阶段4:流式兜底请求带 stream_options.include_usage,非流式不带;假上游只在收到该参数时返回 usage", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000", WB_EXPERT_PANEL_FALLBACK_RESERVE_MS: "500" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({ panels: { "neko-tdd": "streamOnly" }, usage: { input: 12, output: 3, reasoning: 1 } })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.usage, "流式帧 usage 只在带 include_usage 时返回,必须计入").toMatchObject({ input: 12, output: 3, reasoning: 1, tokens: 16 })
+      const panelReqs = up.requests.filter((x) => x.kind === "panel")
+      const nonStream = panelReqs.filter((x) => !x.stream)
+      const stream = panelReqs.filter((x) => x.stream)
+      expect(nonStream.length).toBe(1)
+      expect(stream.length).toBe(1)
+      expect(nonStream[0].includeUsage, "非流式请求不应带 stream_options").toBe(false)
+      expect(stream[0].includeUsage, "流式兜底请求必须带 stream_options.include_usage=true").toBe(true)
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
+
+  test("阶段4:网关不认 stream_options(400) 时去掉该参数重试一次,流式兜底成功且按实际请求计次", async () => {
+    const up = await startFakeUpstream()
+    const s = await startStudio(up, { env: { WB_EXPERT_PANEL_TIMEOUT_SEC: "0.3", WB_EXPERT_PANEL_DEADLINE_MS: "6000", WB_EXPERT_PANEL_FALLBACK_RESERVE_MS: "500" } })
+    try {
+      s.setRouter(JSON.stringify(["neko-tdd"]))
+      up.reset({
+        panels: { "neko-tdd": "streamOnly" }, rejectStreamOptions: true,
+        routerUsage: { input: 10, output: 4 }, usage: { input: 12, output: 3 },
+      })
+      const r = await task(s, "帮我补测试用例")
+      expect(r.j.ok, String(r.j.error)).toBe(true)
+      const p = r.j.expertPanel
+      expect(p.status).toBe("ok")
+      expect(p.members.find((m: any) => m.id === "neko-tdd")).toMatchObject({ status: "done" })
+      const panelReqs = up.requests.filter((x) => x.kind === "panel")
+      expect(panelReqs.length, "非流式超时 1 次 + 带参数流式被 400 1 次 + 去掉参数重试 1 次").toBe(3)
+      expect(panelReqs[0]).toMatchObject({ stream: false, includeUsage: false })
+      expect(panelReqs[1]).toMatchObject({ stream: true, includeUsage: true })
+      expect(panelReqs[2], "重试必须去掉 stream_options").toMatchObject({ stream: true, includeUsage: false })
+      expect(s.capturedPrompt()).toContain("专家意见:neko-tdd")
+      // 用量:主脑路由 {10,4} 已知;非流式超时 1 次 + 400 1 次 + 去掉参数重试 1 次(假上游只在 include_usage 时回 usage)→ 3 次未统计
+      expect(p.usage).toMatchObject({ input: 10, output: 4, reasoning: 0, tokens: 14, calls: 4, unknown: 3 })
+    } finally {
+      await s.stop()
+      await up.close()
+    }
+  }, 30000)
 })
 
 // ---------------------------------------------------------------- 第1轮真实 API 修复:截断 / 推理 token / 流式思考

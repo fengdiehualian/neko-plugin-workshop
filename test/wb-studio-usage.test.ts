@@ -236,4 +236,35 @@ describe("wb-studio /api/usage/stats", () => {
       await s.stop()
     }
   })
+
+  test("阶段4:expertPanel 没有 usage 键(请求还没发出就停止/到总时限)不计未统计、不算调用", async () => {
+    const day = Date.now()
+    const seed = {
+      current: "s1",
+      items: [
+        {
+          id: "s1", title: "会话一", createdAt: day, updatedAt: day,
+          messages: [
+            { role: "assistant", content: "a1", at: day, expertPanel: { status: "deadline", reason: "已到总时限" } },
+          ],
+          stoppedExpertPanels: [
+            { at: day, expertPanel: { status: "stopped", reason: "用户已停止", selected: 0, done: 0, failed: 0, members: [] } },
+          ],
+        },
+      ],
+    }
+    const s = await startStudio(seed)
+    try {
+      const r = await stats(s)
+      expect(r.status).toBe(200)
+      const j = await r.json() as Record<string, any>
+      expect(j.total.expert, "没有 usage 键的会诊记录不应被计成未统计").toMatchObject({
+        calls: 0, unknown: 0, input: 0, output: 0, reasoning: 0, tokens: 0,
+      })
+      expect(j.total.tokens).toBe(0)
+      expect(j.total.messages).toBe(0)
+    } finally {
+      await s.stop()
+    }
+  }, 30000)
 })

@@ -390,7 +390,7 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 | 文件 | 字节 | SHA-256(现算) |
 |---|---|---|
 | `experts/neko-plugin-ops/references/neko-market-patterns.md` | 4548 | `3d894196387c8d073d24e3f5ad1c2a5c7754f09a4bd6157d658a5ead1fd97d4b` |
-| `experts/neko-plugin-ops/references/neko-sources.md` | 4757 | `a8a706e36ff829b33daafb92b45df538bdb682adca76a3540c057bfd5b18a16a` |
+| `experts/neko-plugin-ops/references/neko-sources.md` | 4762 | `30656045b149b4bccb7aa1bb9b438c27693920b76a77c6b00ed5e34d150054b4` |
 | `experts/neko-plugin-ops/references/plugin-system-prompt-template.md` | 5912 | `fd989713804d3e4f3ea806cc5d7a57d4494c9dd1c3f4c1e2ba8f4ab86de71b7e` |
 | `experts/neko-plugin-ops/agents/neko-architect.md` | 3536 | `79af641101507d421f6aef53c20ed128dd6d2ac09fa5bc11d2747b9dc2f2ecb1` |
 | `experts/neko-plugin-ops/agents/neko-planner.md` | 2792 | `7b93bf50962b51a3cfbc6511eacae5e7d4a25043609bfb049476bef7ec466408` |
@@ -398,7 +398,7 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 | `experts/neko-plugin-ops/agents/neko-plugin-ops-team-lead.md` | 10617 | `c365f4fd20269f94d74b1314d58c2270f6ce0596f6e56720537cbcfcf3e5d082` |
 | `experts/neko-plugin-ops/agents/neko-reliability.md` | 3390 | `502e17318471d04e617a1c79751e58bdea7ad65c790af9d7dfc176fff86dc020` |
 | `experts/neko-plugin-ops/agents/neko-reviewer.md` | 2949 | `a862b5a8696bd867079cf8169b9a1e1662b5c9f91bbfeb2d8ad0d173e3f8a128` |
-| `experts/neko-plugin-ops/agents/neko-security.md` | 3904 | `83b66e3af69517d5ec3bb98ffd12de3d9ab531e70a5c6705bce7f04316dc4eb2` |
+| `experts/neko-plugin-ops/agents/neko-security.md` | 4035 | `8b80b3fcfe46fe51b3ddfca6a8b3277781f170f55458fbc4ab651c1e9d2db22e` |
 | `experts/neko-plugin-ops/agents/neko-simplifier.md` | 2955 | `0905e2e89d26d077f56b262d01f54ec18b17aaa2db7bb24794f5d77f0df2e655` |
 | `experts/neko-plugin-ops/agents/neko-skill-ops.md` | 3018 | `ed287aff0f2e40ede2d5618317242931e27756e7d7428ebee014cce0fef589b3` |
 | `experts/neko-plugin-ops/agents/neko-tdd.md` | 2938 | `73e0c6d7caa5308c03e678929a42e6f0fbfa9fd8ad8fa8753e3d6840e4524d6f` |
