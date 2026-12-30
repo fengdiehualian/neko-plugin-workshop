@@ -1389,33 +1389,52 @@ export const CONSULT_RECENT_MAX_MSGS = 10
 export const CONSULT_RECENT_MSG_MAX = 500
 export const CONSULT_RECENT_MAX_CHARS = 3000
 /** 敏感键名(归一为小写+下划线后):支持 snake/kebab 与 camelCase 前缀,含 Cookie 常见会话键 */
-const CONSULT_SENSITIVE_KEY_RE = /^(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|password|passphrase|passwd|pwd|authorization|sess_?data|session_?id|jsession_?id|phpsess_?id|bili_?jct|secret|token)$/
-/** 键名归一:小写/数字后接大写的驼峰边界插入下划线并转小写(appSecret -> app_secret),线性扫描避免正则回溯 */
+const CONSULT_SENSITIVE_KEY_RE = /^(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|password|passphrase|passwd|pwd|authorization|sess_?data|session_?id|jsession_?id|phpsess_?id|bili_?jct|secret|token|cookie)$/
+/** 键名归一:小写/数字后接大写的驼峰边界、连续大写缩写后接大写+小写的边界插入下划线并转小写(DBPassword -> db_password),去掉前导下划线(self._token -> token),线性扫描避免正则回溯 */
 function consultNormalizeKey(name) {
   let out = ""
   for (let i = 0; i < name.length; i++) {
     const c = name[i]
     if (i > 0 && c >= "A" && c <= "Z") {
       const p = name[i - 1]
+      const n = name[i + 1]
       if ((p >= "a" && p <= "z") || (p >= "0" && p <= "9")) out += "_"
+      else if (p >= "A" && p <= "Z" && n >= "a" && n <= "z") out += "_"
     }
     out += c
   }
-  return out.toLowerCase()
+  return out.toLowerCase().replace(/^_+/, "")
+}
+/** 中文键「密码」(可带前导下划线) */
+function consultIsChinesePwKey(name) {
+  return name.replace(/^_+/, "") === "密码"
 }
 /** 键名是否敏感;中文键「密码」直接认 */
 function consultIsSensitiveKey(name) {
-  if (name === "密码") return true
+  if (consultIsChinesePwKey(name)) return true
   return CONSULT_SENSITIVE_KEY_RE.test(consultNormalizeKey(name))
 }
 /** max_token / max_tokens(含驼峰 maxToken/maxTokens)是上限字段,不按密钥脱敏 */
 function consultIsMaxTokenKey(name) {
   return /^max_?tokens?$/.test(consultNormalizeKey(name))
 }
-/** 未加引号的值若是函数/方法调用或环境变量读取(代码表达式),保留原样 */
-function consultIsCodeValue(value) {
-  if (/^\(*[A-Za-z_$][\w$.]*\s*\(/.test(value)) return true
-  return /^\(*(?:process\.env|os\.environ)\b/.test(value)
+/** Cookie / Set-Cookie 键:带引号字典写法整值隐去,未加引号只在值含 key=value 时整值隐去(普通文本不误伤) */
+function consultIsCookieKey(name) {
+  return /^(?:set[_-]?)?cookie$/.test(consultNormalizeKey(name))
+}
+/** 未加引号的值只有明确的已知安全代码表达式才保留原样(get_*()/load_*() 无参 getter、os.getenv(...)、
+ *  os.environ.get(...)/os.environ[...]、process.env.X、可选 await/括号包裹);其余分不清是代码还是凭据时按值隐去 */
+const CONSULT_SAFE_CODE_RE = /^\(*(?:await\s+)?\(*(?:(?:get|load)_[A-Za-z0-9_$]*\s*\(\s*\)(?![A-Za-z0-9_$])|os\.getenv\s*\(|os\.environ(?:\[|\.get\s*\(|(?![A-Za-z0-9_$]))|process\.env(?:\.|\[|(?![A-Za-z0-9_$])))/
+function consultIsCodeValue(expr) {
+  return CONSULT_SAFE_CODE_RE.test(expr)
+}
+/** 受限模式(中文键「密码」或全角冒号):只隐去值的 ASCII 前缀,遇中文/中文标点停;已是占位符或非 ASCII 开头则不动 */
+function consultMaskAsciiPrefix(val) {
+  if (val.startsWith(CONSULT_SECRET_MASK)) return null
+  let i = 0
+  while (i < val.length && val.charCodeAt(i) < 0x80) i++
+  if (i === 0) return null
+  return CONSULT_SECRET_MASK + val.slice(i)
 }
 /** 把关键字里的字母转成大小写都认的字符类(不用 i 标志,避免影响驼峰边界的 [A-Z]/[a-z]) */
 function consultKeyCi(word) {
@@ -1426,12 +1445,12 @@ const CONSULT_KEY_ALT = [
   "access[_-]?key", "secret[_-]?key", "private[_-]?key", "client[_-]?secret",
   "password", "passphrase", "passwd", "pwd", "authorization",
   "sess_?data", "session_?id", "jsession_?id", "phpsess_?id", "bili_?jct",
-  "secret", "token", "密码",
+  "secret", "token", "cookie", "密码",
 ].map(consultKeyCi).join("|")
-// 键名只匹配敏感键(snake/kebab 前缀 + 驼峰前缀 + 关键字),普通键值不会被匹配吃掉,避免漏掉其后的敏感键。
+// 键名只匹配敏感键(snake/kebab 前缀 + 驼峰/连续大写缩写前缀 + 可选前导下划线 + 关键字),普通键值不会被匹配吃掉,避免漏掉其后的敏感键。
 // 前导边界排除字母数字/下划线/连字符/反斜杠;连字符单独用 lookbehind 放行(--password 仍脱敏,a-a- 串不反复回溯)。
 const CONSULT_KEY_LEAD = String.raw`(^|[^A-Za-z0-9_\\-]|(?<![A-Za-z0-9_])-)`
-const CONSULT_KEY = String.raw`(?:(?:[A-Za-z0-9]+[_-])*(?:[A-Z]?[a-z0-9]+(?=[A-Z]))*)(?:${CONSULT_KEY_ALT})`
+const CONSULT_KEY = String.raw`_*(?:(?:[A-Za-z0-9]+[_-])*(?:[A-Z]?[a-z0-9]+(?=[A-Z])|[A-Z]+(?=[A-Z][a-z]))*)(?:${CONSULT_KEY_ALT})`
 // 键值写法(JSON/YAML/赋值/转义 JSON):键名可带引号(含转义 \",也支持多重转义),分隔符支持 : = 全角冒号,
 // 值支持双引号/单引号/转义引号(1 个或多个反斜杠)/未加引号。前缀量词与关键字分段固定,避免超长连续字母串/「a-」串上的二次方回溯。
 const CONSULT_KV_RE = new RegExp(
@@ -1443,18 +1462,28 @@ const CONSULT_KV_RE = new RegExp(
   String.raw`(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\\+)"([^"\r\n]+)\8"|(\\+)'([^'\r\n]+)\10'|([^\s"',;}\]&]+))`,
   "g",
 )
-// 引号没合上的尾巴(常见于上游截断):键值同 CONSULT_KV_RE,到行尾
-const CONSULT_UNCLOSED_RE = new RegExp(
+// 引号没合上的尾巴(常见于上游截断):键值同 CONSULT_KV_RE,到行尾。
+// 单双引号拆成两条规则且值里不允许出现同种引号:前面已闭合的敏感键不会一路吞到行尾,后面被截断的敏感值仍能被扫描到。
+const CONSULT_UNCLOSED_DQ_RE = new RegExp(
   CONSULT_KEY_LEAD +
   String.raw`((?:\\*["'])?)` +
   `(${CONSULT_KEY})` +
   String.raw`(\2)` +
   String.raw`([ \t]*[:=：][ \t]*)` +
-  String.raw`(\\*["'])([^\r\n]*)$`,
+  String.raw`(\\*")([^"\r\n]*)$`,
+  "gm",
+)
+const CONSULT_UNCLOSED_SQ_RE = new RegExp(
+  CONSULT_KEY_LEAD +
+  String.raw`((?:\\*["'])?)` +
+  `(${CONSULT_KEY})` +
+  String.raw`(\2)` +
+  String.raw`([ \t]*[:=：][ \t]*)` +
+  String.raw`(\\*')([^'\r\n]*)$`,
   "gm",
 )
 // Cookie / Set-Cookie 头整值(到行尾)
-const CONSULT_COOKIE_RE = /(^|[^A-Za-z0-9_"'])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]+)/gim
+const CONSULT_COOKIE_RE = /(^|[^A-Za-z0-9_"'])((?:set-)?cookie)([ \t]*[:=：][ \t]*)([^\r\n]+)/gim
 /**
  * 会诊专用脱敏(独立规则,不依赖、不混用 sandbox-events 的部署脱敏)。非字符串原样返回,幂等。
  * 覆盖:网址里的「用户名:密码@」、网址查询参数里的 token/key 等、Bearer、Authorization、
@@ -1475,38 +1504,89 @@ export function maskConsultSecrets(text) {
     .replace(/\bsk-[A-Za-z0-9_\-]{6,}/g, U)
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,})/g, U)
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/gi, U)
-    // Cookie / Set-Cookie 头:含 key=value 时整个头值换到行尾(不吞后续行);不含 = 的普通文本不误伤
-    .replace(CONSULT_COOKIE_RE, (m, lead, name, sep, value) => (value.includes("=") ? `${lead}${name}${sep}${U}` : m))
+    // Cookie / Set-Cookie 头:含 key=value 时整个头值换到行尾(不吞后续行);不含 = 的普通文本不误伤;全角冒号同 1A 只隐去 ASCII 前缀
+    .replace(CONSULT_COOKIE_RE, (m, lead, name, sep, value) => {
+      if (!value.includes("=")) return m
+      if (sep.includes("：")) {
+        const p = consultMaskAsciiPrefix(value)
+        return p === null ? m : `${lead}${name}${sep}${p}`
+      }
+      return `${lead}${name}${sep}${U}`
+    })
     // JSON / YAML / 赋值写法:敏感键名(可带引号/转义引号)后接 : = 或全角冒号,值为带引号或不带引号的单个值。
-    // 只认明确的敏感键名(含 *_API_KEY / *_PASSWORD / *_TOKEN 与驼峰 appSecret/botToken 等),不误伤 key/public_key/sort_key/max_tokens。
+    // 只认明确的敏感键名(含 *_API_KEY / *_PASSWORD / *_TOKEN 与驼峰 appSecret/botToken、缩写 DBPassword/GHToken 等),不误伤 key/public_key/sort_key/max_tokens。
     .replace(
       CONSULT_KV_RE,
       (m, lead, q, name, _qc, eq, dq, sq, edqBs, edq, esqBs, esq, uq, offset, str) => {
         if (!consultIsSensitiveKey(name) || consultIsMaxTokenKey(name)) return m
-        if (dq !== undefined) return `${lead}${q}${name}${q}${eq}"${U}"`
-        if (sq !== undefined) return `${lead}${q}${name}${q}${eq}'${U}'`
-        if (edq !== undefined) return `${lead}${q}${name}${q}${eq}${edqBs}"${U}${edqBs}"`
-        if (esq !== undefined) return `${lead}${q}${name}${q}${eq}${esqBs}'${U}${esqBs}'`
-        // 未加引号的值:函数/方法调用(get_token()、os.getenv(...))与环境变量读取(process.env.X、os.environ[...])保留原样
-        if (consultIsCodeValue(uq)) return m
+        const head = `${lead}${q}${name}${q}${eq}`
+        // 中文键「密码」或全角冒号:只隐去 ASCII 值,遇中文/中文标点停,避免把整句中文误伤
+        const asciiOnly = consultIsChinesePwKey(name) || eq.includes("：")
+        if (dq !== undefined) {
+          if (asciiOnly) {
+            const p = consultMaskAsciiPrefix(dq)
+            return p === null ? m : `${head}"${p}"`
+          }
+          return `${head}"${U}"`
+        }
+        if (sq !== undefined) {
+          if (asciiOnly) {
+            const p = consultMaskAsciiPrefix(sq)
+            return p === null ? m : `${head}'${p}'`
+          }
+          return `${head}'${U}'`
+        }
+        if (edq !== undefined) {
+          if (asciiOnly) {
+            const p = consultMaskAsciiPrefix(edq)
+            return p === null ? m : `${head}${edqBs}"${p}"`
+          }
+          return `${head}${edqBs}"${U}${edqBs}"`
+        }
+        if (esq !== undefined) {
+          if (asciiOnly) {
+            const p = consultMaskAsciiPrefix(esq)
+            return p === null ? m : `${head}${esqBs}'${p}'`
+          }
+          return `${head}${esqBs}'${U}${esqBs}'`
+        }
+        // 未加引号的 Cookie/Set-Cookie:只在值含 key=value 时整值隐去(普通文本不误伤)
+        if (consultIsCookieKey(name)) return uq.includes("=") ? `${head}${U}` : m
         const tail = str.slice(offset + m.length, offset + m.length + 256)
-        // 值只剩反斜杠、后随引号(转义 JSON 被截断):交给 CONSULT_UNCLOSED_RE 按未闭合引号处理,避免只吃掉反斜杠漏明文
+        // 值只剩反斜杠、后随引号(转义 JSON 被截断):交给 CONSULT_UNCLOSED_* 按未闭合引号处理,避免只吃掉反斜杠漏明文
         if (/^\\+$/.test(uq) && /^["']/.test(tail)) return m
-        // 函数名与括号之间有空格(get_token ()):值只截到函数名,看后文是否紧跟调用
-        if (/^[A-Za-z_$][\w$.]*$/.test(uq) && /^\s*\(/.test(tail)) return m
-        // await get_token() / (await get_token()):值只截到 await 或 (await,看后文是否紧跟调用
-        if (/^\(*await$/.test(uq) && /^\s+[A-Za-z_$][\w$.]*\s*\(/.test(tail)) return m
-        // ( await get_token()):值只截到左括号,看后文是否紧跟调用
-        if (/^\(+$/.test(uq) && /^\s*(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(/.test(tail)) return m
-        return `${lead}${q}${name}${q}${eq}${U}`
+        // 未加引号的值:只有明确的已知安全代码表达式保留原样,其余(分不清是代码还是凭据)一律按值隐去
+        if (consultIsCodeValue(uq + tail)) return m
+        if (asciiOnly) {
+          const p = consultMaskAsciiPrefix(uq)
+          return p === null ? m : `${head}${p}`
+        }
+        return `${head}${U}`
       },
     )
-    // 引号没合上的尾巴(常见于上游截断):从开引号后到行尾整段换掉;引号合上了或已换过的不动
+    // 引号没合上的尾巴(常见于上游截断):单双引号分开,从开引号后到行尾整段换掉;引号合上了的不动
     .replace(
-      CONSULT_UNCLOSED_RE,
+      CONSULT_UNCLOSED_DQ_RE,
       (m, lead, q, name, _qc, eq, oq, rest) => {
         if (!consultIsSensitiveKey(name) || consultIsMaxTokenKey(name)) return m
-        return rest.includes(oq) ? m : `${lead}${q}${name}${q}${eq}${oq}${U}`
+        const head = `${lead}${q}${name}${q}${eq}${oq}`
+        if (consultIsChinesePwKey(name) || eq.includes("：")) {
+          const p = consultMaskAsciiPrefix(rest)
+          return p === null ? m : `${head}${p}`
+        }
+        return `${head}${U}`
+      },
+    )
+    .replace(
+      CONSULT_UNCLOSED_SQ_RE,
+      (m, lead, q, name, _qc, eq, oq, rest) => {
+        if (!consultIsSensitiveKey(name) || consultIsMaxTokenKey(name)) return m
+        const head = `${lead}${q}${name}${q}${eq}${oq}`
+        if (consultIsChinesePwKey(name) || eq.includes("：")) {
+          const p = consultMaskAsciiPrefix(rest)
+          return p === null ? m : `${head}${p}`
+        }
+        return `${head}${U}`
       },
     )
 }
