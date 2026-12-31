@@ -1117,6 +1117,198 @@ describe("阶段1-C 超时预留与最小请求预算(假时钟 + 默认 40s / 1
   })
 })
 
+// ---------------------------------------------------------------- 阶段2-A:同一轮同路由非流式成功后不再预留流式兜底
+
+describe("阶段2-A 同一轮同路由非流式已成功后不再预留(假时钟 + 默认 40s / 15s+1s / 90s)", () => {
+  const routeOf = (overrides: Record<string, any> = {}) => ({
+    baseURL: "http://127.0.0.1:9/v1", apiKey: "sk-fake-stage2a", modelID: "fake-model", protocol: "openai" as ProtocolName, apiId: "api_a", apiName: "假上游",
+    ...overrides,
+  })
+  const PANEL_PROMPT = (name: string) => `你是「${name}」(专家)。\n请给出意见`
+  const IDS5 = ["neko-tdd", "neko-security", "neko-plugin-dev", "neko-architect", "neko-reviewer"]
+
+  test("OpenAI 兼容 5 位专家每位 25 秒(并发 2、错峰 2 秒):同路由非流式已成功后不再预留,拿到 5/5、总时长不超过 90 秒", async () => {
+    await withPanelRun(async ({ up, mod, ctrl, startedAt }) => {
+      expect(mod.panelDeadlineMs(), "总截止默认应为 90 秒").toBe(90_000)
+      up.setRouter({ mode: "reply", reply: JSON.stringify(IDS5) })
+      up.setDefaultPanel({ mode: "ok", delayMs: 25_000 })
+      const p = mod.runExpertPanel("全面检查", ctrl.signal, "task-stage2-openai-5x25", 1)
+      const r = await settleWithClock(p, 90_000)
+      const elapsed = Date.now() - startedAt
+      const panelCalls = up.callsOf("panel")
+      expect(r.selected, "应选满 5 位").toBe(5)
+      expect(r.status, "OpenAI 兼容 5 位都应拿到意见(修前第 5 位只剩 22 秒非流式预算,4/5 partial)").toBe("ok")
+      expect(r.done, "应拿到 5/5").toBe(5)
+      expect(r.failed).toBe(0)
+      expect(elapsed, "总时长不超过 90 秒").toBeLessThanOrEqual(90_000)
+      expect(r.ms, "r.ms 不超过 90 秒").toBeLessThanOrEqual(90_000)
+      expect(panelCalls.length, "每位专家各 1 次非流式请求").toBe(5)
+      expect(panelCalls.filter((c) => c.stream).length, "不应走流式兜底").toBe(0)
+      expect(panelCalls.every((c) => c.protocol === "openai"), "请求 URL 应对应 OpenAI 兼容").toBe(true)
+      expect(panelCalls[4].at - startedAt, "第 5 位应在约 52 秒(剩余约 38 秒)派发").toBeGreaterThanOrEqual(50_000)
+      expect(panelCalls[4].at - startedAt, "第 5 位应在约 52 秒(剩余约 38 秒)派发").toBeLessThanOrEqual(55_000)
+      for (const id of IDS5) {
+        expect(r.members.find((x: any) => x.id === id), id + " 应完成").toMatchObject({ status: "done" })
+      }
+    }, { protocol: "openai" })
+  }, 30000)
+
+  test("同轮同路由非流式成功后:剩余 38 秒直接拿满 38 秒,25 秒延迟响应成功,不再扣 16 秒预留", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(52_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(38_000)
+        const route = routeOf()
+        up.setPanel("neko-tdd", { mode: "ok" })
+        const r1 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, route), 5_000)
+        expect(r1.out).toContain("专家意见:neko-tdd")
+        up.setPanel("neko-tdd", { mode: "ok", delayMs: 25_000 })
+        const r2 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, route), 40_000)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "两次都是非流式成功,不应发流式兜底").toBe(2)
+        expect(panel[1].stream).toBe(false)
+        expect(panel[1].at - startedAt).toBe(52_000)
+        expect(r2.out, "同路由非流式已成功过:剩余 38 秒应能等到 25 秒响应").toContain("专家意见:neko-tdd")
+        expect(Date.now() - startedAt, "应在 52+25=77 秒完成").toBe(77_000)
+        expect(panel.filter((c) => c.stream).length).toBe(0)
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      } finally {
+        budget.dispose()
+      }
+    })
+  }, 30000)
+
+  test("同轮同路由非流式从未成功过(仅流式兜底成功)时:后续仍保留 16 秒预留与流式兜底", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(52_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(38_000)
+        const route = routeOf()
+        // 第一次:非流式 200 空内容(不算成功) → 流式兜底成功;非流式从未成功过
+        up.setPanel("neko-tdd", { mode: "emptyNonStream" })
+        const r1 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, route), 5_000)
+        expect(r1.out).toContain("专家意见:neko-tdd")
+        expect(up.callsOf("panel").map((c) => c.stream)).toEqual([false, true])
+        // 第二次:仍应扣 16 秒预留 → 38-16=22 秒非流式超时后走流式兜底
+        up.setPanel("neko-tdd", { mode: "streamOnly" })
+        const r2 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, route), 30_000)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "第二次:非流式 + 流式兜底各 1 次").toBe(4)
+        expect(panel[2].stream).toBe(false)
+        expect(panel[2].at - startedAt, "第二次非流式在 52 秒派发").toBe(52_000)
+        expect(panel[3].stream, "仅流式成功不算非流式成功过,仍应走流式兜底").toBe(true)
+        expect(panel[3].at - startedAt, "38-16=22 秒后发起流式兜底").toBe(52_000 + 22_000)
+        expect(r2.out).toContain("专家意见:neko-tdd")
+        expect(Date.now() - startedAt).toBeLessThanOrEqual(90_000)
+      } finally {
+        budget.dispose()
+      }
+    })
+  }, 30000)
+
+  test("禁用流式兜底的调用(主脑路由 allowStreamFallback:false)非流式成功:不减免后续同路由的 16 秒预留", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(52_000)
+        await flushMicrotasks()
+        expect(budget.remainingMs()).toBe(38_000)
+        const route = routeOf()
+        up.setRouter({ mode: "reply", reply: "[]" })
+        const r1 = await settleWithClock(
+          mod.runPanelAgent("你是专家会诊的主脑调度器。只输出一个 JSON 数组。", budget, 15, route, null, 0, { noRetry: true, allowStreamFallback: false }),
+          5_000,
+        )
+        expect(r1.out).toBe("[]")
+        up.setPanel("neko-tdd", { mode: "streamOnly" })
+        const r2 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, route), 30_000)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "专家:非流式超时 + 流式兜底各 1 次").toBe(2)
+        expect(panel[0].stream).toBe(false)
+        expect(panel[0].at - startedAt).toBe(52_000)
+        expect(panel[1].stream, "主脑路由禁用兜底,其成功不应减免专家路由的预留").toBe(true)
+        expect(panel[1].at - startedAt, "38-16=22 秒后发起流式兜底").toBe(52_000 + 22_000)
+        expect(r2.out).toContain("专家意见:neko-tdd")
+      } finally {
+        budget.dispose()
+      }
+    })
+  }, 30000)
+
+  test("同 budget 内路由 A 非流式成功不减免路由 B(仅换 modelID / apiId / baseURL 任一都算不同路由),路由 B 仍保留 16 秒预留", async () => {
+    const variants: Array<[string, Record<string, any>]> = [
+      ["modelID", { modelID: "model-B" }],
+      ["apiId", { apiId: "api_b", apiName: "假上游B" }],
+      ["baseURL", { baseURL: "http://127.0.0.1:10/v1" }],
+    ]
+    for (const [label, patch] of variants) {
+      await withPanelRun(async ({ up, mod, startedAt }) => {
+        const budget = mod.createPanelBudget(null, mod.panelDeadlineMs())
+        try {
+          jest.advanceTimersByTime(52_000)
+          await flushMicrotasks()
+          expect(budget.remainingMs()).toBe(38_000)
+          const routeA = routeOf()
+          const routeB = routeOf(patch)
+          up.setPanel("neko-tdd", { mode: "ok" })
+          const r1 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), budget, undefined, routeA), 5_000)
+          expect(r1.out).toContain("专家意见:neko-tdd")
+          up.setPanel("neko-security", { mode: "streamOnly" })
+          const r2 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云安"), budget, undefined, routeB), 30_000)
+          const panel = up.callsOf("panel")
+          expect(panel.length, label + ":路由 B 应非流式超时 + 流式兜底各 1 次").toBe(3)
+          expect(panel[1].id).toBe("neko-security")
+          expect(panel[1].stream).toBe(false)
+          expect(panel[1].at - startedAt, label + ":路由 B 在 52 秒派发").toBe(52_000)
+          expect(panel[2].stream, label + ":换 " + label + " 后仍应保留 16 秒预留并走流式兜底").toBe(true)
+          expect(panel[2].at - startedAt, label + ":38-16=22 秒后发起流式兜底").toBe(52_000 + 22_000)
+          expect(r2.out).toContain("专家意见:neko-security")
+        } finally {
+          budget.dispose()
+        }
+      })
+    }
+  }, 30000)
+
+  test("下一轮(新建 budget)同路由仍保留 16 秒预留与流式兜底,记录不串轮", async () => {
+    await withPanelRun(async ({ up, mod, startedAt }) => {
+      const route = routeOf()
+      const b1 = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(52_000)
+        await flushMicrotasks()
+        expect(b1.remainingMs()).toBe(38_000)
+        up.setPanel("neko-tdd", { mode: "ok" })
+        const r1 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), b1, undefined, route), 5_000)
+        expect(r1.out).toContain("专家意见:neko-tdd")
+      } finally {
+        b1.dispose()
+      }
+      const b2 = mod.createPanelBudget(null, mod.panelDeadlineMs())
+      try {
+        jest.advanceTimersByTime(52_000)
+        await flushMicrotasks()
+        expect(b2.remainingMs()).toBe(38_000)
+        up.setPanel("neko-tdd", { mode: "streamOnly" })
+        const r2 = await settleWithClock(mod.runPanelAgent(PANEL_PROMPT("云测"), b2, undefined, route), 30_000)
+        const panel = up.callsOf("panel")
+        expect(panel.length, "下一轮:非流式超时 + 流式兜底各 1 次").toBe(3)
+        expect(panel[1].stream).toBe(false)
+        expect(panel[1].at - startedAt, "下一轮在 104 秒派发").toBe(104_000)
+        expect(panel[2].stream, "上一轮的非流式成功不能串到下一轮").toBe(true)
+        expect(panel[2].at - startedAt, "38-16=22 秒后发起流式兜底").toBe(104_000 + 22_000)
+        expect(r2.out).toContain("专家意见:neko-tdd")
+      } finally {
+        b2.dispose()
+      }
+    })
+  }, 30000)
+})
+
 // ---------------------------------------------------------------- 阶段4:流式 include_usage 与网关兼容回退(4A)
 
 describe("阶段4 流式请求 include_usage 与网关不认参数时回退(假时钟 + 假 fetch)", () => {

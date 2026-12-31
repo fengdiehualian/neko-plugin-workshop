@@ -1055,6 +1055,9 @@ function createPanelBudget(userSignal, deadlineMs) {
     isUserStopped: () => !!(userSignal && userSignal.aborted),
     isDeadline: () => !(userSignal && userSignal.aborted) && (deadlineHit || Date.now() >= deadlineAt),
     remainingMs: () => Math.max(0, deadlineAt - Date.now()),
+    // 本轮(这份 budget)内非流式已经成功过的路由 key:成功后后续同路由不再预留流式兜底时间;
+    // 只挂在单轮 budget 上,不跨路由、不跨轮(每轮会诊新建一份)
+    nonStreamOk: new Set(),
     dispose: () => {
       clearTimeout(timer)
       if (userSignal) { try { userSignal.removeEventListener("abort", onUser) } catch {} }
@@ -1788,6 +1791,9 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
   const done = (r) => { r.usages = usages.slice(); return r }
   // 本次协议/配置是否具备走流式兜底的能力(与 canFallback 同源):非 streamable 协议(Anthropic/Google)不能兜底,不预留也不发起
   const fallbackUsable = () => allowStreamFallback && streamable
+  // 路由身份(不含 apiKey):同一轮里这条路由的非流式已经成功过,后续不再预留流式兜底时间
+  const routeKey = [api.apiId || "", api.baseURL || "", api.modelID || "", protocol].join("|")
+  const nonStreamKnownOk = () => !!(budget && budget.nonStreamOk && typeof budget.nonStreamOk.has === "function" && budget.nonStreamOk.has(routeKey))
   // 剩余不足 15 秒不再发起流式兜底;主脑路由等禁用兜底的调用直接关闭
   const canFallback = () => fallbackUsable() && !stopped() && remainingLeft() >= EXPERT_STREAM_FALLBACK_RESERVE_MS
   // 单次网络尝试:独立 ctrl/timer;outerSignal 监听在本尝试结束的 finally 里摘掉,不泄漏。
@@ -1801,7 +1807,7 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     // 非流式尝试按剩余预算算超时并给流式兜底留时间(含安全余量,避免定时器抖动使超时后剩余不足 15 秒);
     // 只有真能走流式兜底时才预留;禁用兜底或非 streamable 协议不扣;扣完预留后非流式可用不足 15 秒也不扣(直接用剩余预算)
     const fallbackReserve = EXPERT_STREAM_FALLBACK_RESERVE_MS + EXPERT_STREAM_FALLBACK_SAFETY_MS
-    const budgetLeft = !stream && fallbackUsable() && left - fallbackReserve >= EXPERT_STREAM_FALLBACK_RESERVE_MS ? left - fallbackReserve : left
+    const budgetLeft = !stream && fallbackUsable() && !nonStreamKnownOk() && left - fallbackReserve >= EXPERT_STREAM_FALLBACK_RESERVE_MS ? left - fallbackReserve : left
     // 可用预算不足最小请求门槛:不发 fetch(不产生用量计次),按超时返回并说明原因
     if (budgetLeft < EXPERT_PANEL_MIN_REQUEST_MS) return { sent: false, aborted: true, error: "响应超时：剩余预算不足，未发起请求", usage: null }
     const ms = Math.max(1, Math.min(timeoutMs, budgetLeft))
@@ -1920,7 +1926,11 @@ async function providerChat(api, promptText, timeoutMs = 60000, maxTokens = EXPE
     ).trim()
     // 命中 token 上限导致句中截断:不算成功,交给上层提高预算重试或按失败处理
     if (isTruncatedFinish(finishReason)) return done({ ok: false, text, error: "专家输出被截断", usage: usage || null, finishReason, truncated: true })
-    if (text) return done({ ok: true, text, usage: usage || null, finishReason })
+    if (text) {
+      // 非流式成功过且本来能走流式兜底:记在本轮 budget 上,同轮同路由后续请求不再预留兜底时间(禁用兜底的调用不记)
+      if (fallbackUsable() && budget && budget.nonStreamOk && typeof budget.nonStreamOk.add === "function") budget.nonStreamOk.add(routeKey)
+      return done({ ok: true, text, usage: usage || null, finishReason })
+    }
     // ② 有的中转只在流式下出内容:仅在外层未停止且剩余足够时换新 ctrl 流式兜底
     if (canFallback()) {
       const s2 = await streamFallback()

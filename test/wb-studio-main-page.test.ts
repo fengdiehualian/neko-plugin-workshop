@@ -228,6 +228,7 @@ function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, ove
     curFirstRound: true,
     expertOn: false,
     pendingFiles: [] as Rec[],
+    sessionDrafts: {} as Rec,
     tyTimer: null,
     workMode: "build",
     ctxUsed: 0,
@@ -264,6 +265,51 @@ function submitRuntime(fetchImpl: (url: string, init?: Rec) => Promise<any>, ove
     scope,
   ) as (e: any) => Promise<void>
   return { onsubmit, scope, messages, chat }
+}
+
+/** 阶段2-C:从主页脚本里抠出 restoreSessionDraft 与 renderMessages(切回会话时恢复草稿的接线),
+ *  放进带 with(scope) 的最小运行环境;scope 可与 submitRuntime 共用(t/pendingFiles/sessionDrafts 等是同一份)。 */
+function sessionDraftRuntime(overrides: Rec = {}) {
+  const fnStart = MAIN_SCRIPT.indexOf("function restoreSessionDraft(")
+  if (fnStart < 0) throw new Error("主页脚本缺少 restoreSessionDraft(切回会话恢复草稿)")
+  const fnEnd = MAIN_SCRIPT.indexOf("\n}", fnStart)
+  if (fnEnd < 0) throw new Error("restoreSessionDraft 源码没有收尾")
+  const restoreSrc = MAIN_SCRIPT.slice(fnStart, fnEnd + 2)
+  const rmStart = MAIN_SCRIPT.indexOf("function renderMessages(s){")
+  const rmEnd = MAIN_SCRIPT.indexOf("async function loadCurrent(){", rmStart)
+  if (rmStart < 0 || rmEnd < 0) throw new Error("找不到 renderMessages")
+  const renderSrc = MAIN_SCRIPT.slice(rmStart, rmEnd)
+  const chat = new El("chat")
+  const renders: number[] = []
+  const scope: Rec = {
+    t: new El("textarea"),
+    pendingFiles: [] as Rec[],
+    sessionDrafts: {} as Rec,
+    curSession: "sA",
+    curFirstRound: true,
+    tyTimer: null,
+    ctxUsed: 0,
+    chat,
+    renderAttach: () => { renders.push(scope.pendingFiles.length) },
+    add: () => {},
+    esc: (s: any) => String(s),
+    parseExtras: (s: any) => ({ text: String(s == null ? "" : s), qOpts: null, isPlan: false }),
+    modFilesHtml: () => "",
+    extrasHtml: () => "",
+    panelLine: () => "",
+    usageLine: () => "",
+    fmtCtx: (n: any) => String(n),
+    updateCtxBar: () => {},
+    clearInterval: () => {},
+    ...overrides,
+  }
+  const doc = { createElement: (tag: string) => new El(tag) }
+  const factory = new Function(
+    "document", "__scope",
+    "with(__scope){return (function(){" + restoreSrc + "\n" + renderSrc + "\nreturn {restoreSessionDraft, renderMessages};})()}",
+  )
+  const api = factory(doc, scope) as { restoreSessionDraft: (sid: string) => void; renderMessages: (s: any) => void }
+  return { ...api, scope, renders, chat }
 }
 
 describe("form.onsubmit 收尾(K03)", () => {
@@ -348,6 +394,88 @@ describe("form.onsubmit 收尾(K03)", () => {
     expect(rt.messages.map((m) => m.cls)).toEqual(["err"])
     expect(rt.messages[0].html).toContain("太大")
     expect(f.calls).not.toContain("/api/task")
+  })
+})
+
+// ---------------------------------------------------------------- 阶段2-D:任务收尾刷新「让 AI 帮我修」按钮状态
+
+describe("阶段2-D form.onsubmit 收尾调 sbFixRefresh(成功/停止/异常/切走会话)", () => {
+  const run = (rt: ReturnType<typeof submitRuntime>) => rt.onsubmit({ preventDefault() {} })
+  const mk = (overrides: Rec = {}) => {
+    const calls: string[] = []
+    const taskD = deferred<any>()
+    const impl = async (url: string) => {
+      calls.push(String(url))
+      if (url === "/api/task") return taskD.promise
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }
+    const refreshes: boolean[] = []
+    let rtRef: ReturnType<typeof submitRuntime> | null = null
+    const rt = submitRuntime(impl, {
+      sbFixRefresh: () => { if (rtRef) refreshes.push(!!rtRef.scope.b.disabled) },
+      ...overrides,
+    })
+    rtRef = rt
+    return { calls, taskD, rt, refreshes }
+  }
+
+  test("任务成功结束:finally 调 sbFixRefresh,且调用时发送按钮已恢复可点", async () => {
+    const f = mk()
+    f.rt.scope.t.value = "做个插件"
+    const p = run(f.rt)
+    await flush()
+    expect(f.rt.scope.b.disabled).toBe(true)
+    f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
+    await p
+    expect(f.refreshes.length, "任务结束后应调 sbFixRefresh 刷新「让 AI 帮我修」按钮").toBeGreaterThan(0)
+    expect(f.refreshes[f.refreshes.length - 1], "调 sbFixRefresh 时发送按钮应已恢复(b.disabled=false)").toBe(false)
+    expect(f.rt.scope.b.disabled).toBe(false)
+  })
+
+  test("任务被停止(stopped):finally 调 sbFixRefresh,且调用时发送按钮已恢复可点", async () => {
+    const f = mk()
+    f.rt.scope.t.value = "做个插件"
+    const p = run(f.rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.refreshes.length, "停止返回后也应调 sbFixRefresh").toBeGreaterThan(0)
+    expect(f.refreshes[f.refreshes.length - 1], "调 sbFixRefresh 时发送按钮应已恢复").toBe(false)
+    expect(f.rt.scope.b.disabled).toBe(false)
+  })
+
+  test("任务请求异常(断网):finally 调 sbFixRefresh,且调用时发送按钮已恢复可点", async () => {
+    const refreshes: boolean[] = []
+    let rtRef: ReturnType<typeof submitRuntime> | null = null
+    const rt = submitRuntime(async (url: string) => {
+      if (url === "/api/task") throw new TypeError("Failed to fetch")
+      if (url === "/api/experts") return jsonResponse({ enabled: false })
+      if (String(url).startsWith("/api/approvals")) return jsonResponse({ items: [] })
+      if (String(url).startsWith("/api/thinking")) return jsonResponse({})
+      return jsonResponse({ ok: true })
+    }, { sbFixRefresh: () => { if (rtRef) refreshes.push(!!rtRef.scope.b.disabled) } })
+    rtRef = rt
+    rt.scope.t.value = "做个插件"
+    await run(rt)
+    expect(refreshes.length, "异常收尾也应调 sbFixRefresh").toBeGreaterThan(0)
+    expect(refreshes[refreshes.length - 1], "调 sbFixRefresh 时发送按钮应已恢复").toBe(false)
+    expect(rt.scope.b.disabled).toBe(false)
+  })
+
+  test("任务进行中切走会话(提前 return):finally 仍调 sbFixRefresh,且调用时发送按钮已恢复可点", async () => {
+    const f = mk({ curSession: "sA" })
+    f.rt.scope.t.value = "做个插件"
+    const p = run(f.rt)
+    await flush()
+    f.rt.scope.curSession = "sB"
+    f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
+    await p
+    expect(f.refreshes.length, "切走会话提前 return 的收尾也要调 sbFixRefresh").toBeGreaterThan(0)
+    expect(f.refreshes[f.refreshes.length - 1], "调 sbFixRefresh 时发送按钮应已恢复").toBe(false)
+    expect(f.rt.scope.b.disabled).toBe(false)
   })
 })
 
@@ -1063,7 +1191,7 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
     expect(f.renders[f.renders.length - 1], "恢复附件后应重绘附件区").toBe(1)
   })
 
-  test("4B-附件:输入框已有新内容时不覆盖文字,但附件区为空仍恢复附件", async () => {
+  test("4B-附件(阶段2-B):输入框已有新内容时不覆盖文字,旧附件也不能挂到新草稿上", async () => {
     const file = { name: "a.txt", size: 5 }
     const f = mkWithAttach([{ name: "a.txt", file }], { curFirstRound: false })
     f.rt.scope.t.value = "原话"
@@ -1073,7 +1201,26 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
     f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
     await p
     expect(f.rt.scope.t.value, "输入框已有新内容不能被覆盖").toBe("新打的内容")
-    expect(f.rt.scope.pendingFiles.map((x: Rec) => x.name), "附件区为空,附件仍应恢复").toEqual(["a.txt"])
+    // 旧断言(输入框有字仍把旧附件挂回 pendingFiles)允许旧附件挂到新草稿上;按阶段2-B 新要求改为:文字和旧附件都不恢复,附件区保持为空
+    expect(f.rt.scope.pendingFiles, "输入框已有新字时旧附件不能挂到新草稿上").toEqual([])
+    expect(f.renders, "不恢复附件时不应重绘附件区(只有发送清空时那一次)").toEqual([0])
+  })
+
+  test("4B-附件(阶段2-B):输入框和附件区都已有新内容时,原话与旧附件都不覆盖", async () => {
+    const oldFile = { name: "a.txt", size: 5 }
+    const newFile = { name: "b.txt", size: 6 }
+    const f = mkWithAttach([{ name: "a.txt", file: oldFile }], { curFirstRound: false })
+    f.rt.scope.t.value = "原话"
+    const p = run(f.rt)
+    await flush()
+    f.rt.scope.t.value = "新打的内容"
+    f.rt.scope.pendingFiles = [{ name: "b.txt", file: newFile }]
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "输入框已有新内容不能被覆盖").toBe("新打的内容")
+    expect(f.rt.scope.pendingFiles.map((x: Rec) => x.name), "附件区已有新附件不能被覆盖").toEqual(["b.txt"])
+    expect(f.rt.scope.pendingFiles[0].file).toBe(newFile)
+    expect(f.renders, "不恢复附件时不应重绘附件区(只有发送清空时那一次)").toEqual([0])
   })
 
   test("4B-附件:附件区已有新附件时不覆盖,但输入框为空仍回填文字", async () => {
@@ -1116,6 +1263,113 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
     await p
     expect(f.rt.scope.t.value, "切走会话后不能把 A 的话填进 B 的输入框").toBe("")
     expect(f.rt.scope.pendingFiles, "切走会话后不能把 A 的附件填进 B").toEqual([])
+  })
+
+  test("阶段2-C:切走会话后停止,原话和附件留给原会话;切回原会话恢复;不填错会话", async () => {
+    const file = { name: "a.txt", size: 5 }
+    const f = mkWithAttach([{ name: "a.txt", file }], { curSession: "sA", curFirstRound: false })
+    f.rt.scope.t.value = "A 的话"
+    const p = run(f.rt)
+    await flush()
+    f.rt.scope.curSession = "sB"
+    f.rt.scope.t.value = ""
+    f.rt.scope.pendingFiles = []
+    f.taskD.resolve(jsonResponse({ ok: false, stopped: true, error: "任务已停止", expertRoundDone: false, messageSaved: false }))
+    await p
+    expect(f.rt.scope.t.value, "B 的输入框不被 A 的原话污染").toBe("")
+    expect(f.rt.scope.pendingFiles, "B 的附件区不被 A 的附件污染").toEqual([])
+    // 原话和附件暂存在原会话名下(切回时按会话恢复)
+    expect(f.rt.scope.sessionDrafts && f.rt.scope.sessionDrafts.sA, "A 的原话和附件应留给 A 会话").toBeTruthy()
+    expect(f.rt.scope.sessionDrafts.sA.text).toBe("A 的话")
+    expect(f.rt.scope.sessionDrafts.sA.files.map((x: Rec) => x.name)).toEqual(["a.txt"])
+    expect(f.rt.scope.sessionDrafts.sA.files[0].file).toBe(file)
+    // 用同一份页面状态(输入框/附件区/草稿表)切会话:切到 B 不恢复 A 的草稿,不填错会话
+    const renders: number[] = []
+    const draftRt = sessionDraftRuntime({
+      t: f.rt.scope.t,
+      pendingFiles: f.rt.scope.pendingFiles,
+      sessionDrafts: f.rt.scope.sessionDrafts,
+      curSession: "sB",
+      renderAttach: () => { renders.push(draftRt.scope.pendingFiles.length) },
+    })
+    draftRt.renderMessages({ title: "新对话", messages: [] })
+    expect(draftRt.scope.t.value, "B 没有草稿,不能恢复 A 的原话").toBe("")
+    expect(draftRt.scope.pendingFiles, "B 没有草稿,不能恢复 A 的附件").toEqual([])
+    expect(renders).toEqual([])
+    // 切回 A:恢复原话和附件,草稿清掉;再次渲染(输入框/附件区已清空)不会重复恢复
+    draftRt.scope.curSession = "sA"
+    draftRt.renderMessages({ title: "新对话", messages: [] })
+    expect(draftRt.scope.t.value, "切回 A 应恢复原话").toBe("A 的话")
+    expect(draftRt.scope.pendingFiles.map((x: Rec) => x.name), "切回 A 应恢复附件").toEqual(["a.txt"])
+    expect(draftRt.scope.pendingFiles[0].file).toBe(file)
+    expect(renders, "恢复附件后重绘一次附件区").toEqual([1])
+    draftRt.scope.t.value = ""
+    draftRt.scope.pendingFiles = []
+    draftRt.renderMessages({ title: "新对话", messages: [] })
+    expect(draftRt.scope.t.value, "恢复后草稿应删除,不重复恢复").toBe("")
+    expect(draftRt.scope.pendingFiles).toEqual([])
+    expect(renders).toEqual([1])
+  })
+
+  test("阶段2-C:restoreSessionDraft 只在输入框与附件区都为空时恢复;已有新字或新附件不覆盖且草稿保留;无草稿的会话不动", () => {
+    const file = { name: "a.txt", size: 5 }
+    // 已有新字:不覆盖文字,不恢复附件,不重绘,草稿保留
+    {
+      const r = sessionDraftRuntime({ sessionDrafts: { sA: { text: "A 的话", files: [{ name: "a.txt", file }] } } })
+      r.scope.t.value = "新打的内容"
+      r.restoreSessionDraft("sA")
+      expect(r.scope.t.value).toBe("新打的内容")
+      expect(r.scope.pendingFiles).toEqual([])
+      expect(r.renders).toEqual([])
+      expect(r.scope.sessionDrafts.sA, "已有新内容时草稿保留").toBeTruthy()
+    }
+    // 已有新附件:不覆盖附件,不回填文字,不重绘,草稿保留
+    {
+      const newFile = { name: "b.txt", size: 6 }
+      const r = sessionDraftRuntime({
+        sessionDrafts: { sA: { text: "A 的话", files: [{ name: "a.txt", file }] } },
+        pendingFiles: [{ name: "b.txt", file: newFile }],
+      })
+      r.restoreSessionDraft("sA")
+      expect(r.scope.t.value).toBe("")
+      expect(r.scope.pendingFiles.map((x: Rec) => x.name)).toEqual(["b.txt"])
+      expect(r.scope.pendingFiles[0].file).toBe(newFile)
+      expect(r.renders).toEqual([])
+      expect(r.scope.sessionDrafts.sA, "已有新附件时草稿保留").toBeTruthy()
+    }
+    // 都为空:恢复文字和附件,重绘一次,草稿删除
+    {
+      const r = sessionDraftRuntime({ sessionDrafts: { sA: { text: "A 的话", files: [{ name: "a.txt", file }] } } })
+      r.restoreSessionDraft("sA")
+      expect(r.scope.t.value).toBe("A 的话")
+      expect(r.scope.pendingFiles.map((x: Rec) => x.name)).toEqual(["a.txt"])
+      expect(r.scope.pendingFiles[0].file).toBe(file)
+      expect(r.renders).toEqual([1])
+      expect(r.scope.sessionDrafts.sA).toBeUndefined()
+    }
+    // 没有该会话草稿:不动,也不影响别的会话草稿
+    {
+      const r = sessionDraftRuntime({ sessionDrafts: { sA: { text: "A 的话", files: [] } } })
+      r.restoreSessionDraft("sB")
+      expect(r.scope.t.value).toBe("")
+      expect(r.scope.pendingFiles).toEqual([])
+      expect(r.renders).toEqual([])
+      expect(r.scope.sessionDrafts.sA).toBeTruthy()
+    }
+  })
+
+  test("阶段2-C:该会话发出新消息时作废旧草稿", async () => {
+    const oldFile = { name: "old.txt", size: 1 }
+    const f = mk({
+      curSession: "s1",
+      sessionDrafts: { s1: { text: "旧草稿", files: [{ name: "old.txt", file: oldFile }] } },
+    })
+    f.rt.scope.t.value = "新消息"
+    const p = run(f.rt)
+    await flush()
+    f.taskD.resolve(jsonResponse({ ok: true, reply: "完成", modifiedFiles: [], artifacts: [], usage: { input: 1, output: 1 } }))
+    await p
+    expect(f.rt.scope.sessionDrafts.s1, "发送新消息后该会话的旧草稿应作废").toBeUndefined()
   })
 
   test("4C:会诊异常失败摘要(空成员 all_failed)在 panelLine / 实时卡 / 聊天消息里显示失败,不静默留空", async () => {

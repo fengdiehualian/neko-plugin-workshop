@@ -144,7 +144,8 @@ function collectGitHistoryExpertPaths(root: string, gitBin?: string): string[] {
   if (shallow === "true") {
     throw new Error("专家文档守卫需要完整 git 历史,当前是浅克隆:请设置 fetch-depth: 0 或 git fetch --unshallow")
   }
-  const out = run(["-C", root, "-c", "core.quotepath=false", "log", "--all", "--no-renames", "--pretty=format:", "--name-only", "--", "experts"])
+  // 只看当前检出提交(HEAD)的历史:其他分支/标签独有的路径不在当前发布线上,不能算曾发布路径(避免被别的分支污染)
+  const out = run(["-C", root, "-c", "core.quotepath=false", "log", "HEAD", "--no-renames", "--pretty=format:", "--name-only", "--", "experts"])
   const paths = new Set<string>()
   for (const line of out.split(/\r?\n/)) {
     const p = line.trim()
@@ -289,6 +290,47 @@ describe("专家文档守卫(阶段4 4D 方案1:git 历史校验曾发布路径)
       expect(() => collectGitHistoryExpertPaths(shallow, git)).toThrow(/浅克隆|完整 git 历史|fetch-depth/)
     } finally {
       for (const d of [plain, src, shallow, full]) rmSync(d, { recursive: true, force: true })
+    }
+  }, 60000)
+
+  test("守卫(方案1,阶段2-E):只看 HEAD 历史,其他分支的删除/改名不污染;基线旧路径被换成新路径仍被拦住", () => {
+    const git = resolveGit()
+    const src = mkdtempSync(join(tmpdir(), "expert-guard-head-src-"))
+    const full = mkdtempSync(join(tmpdir(), "expert-guard-head-full-"))
+    const run = (args: string[], cwd: string) => {
+      const r = spawnSync(git, args, { cwd, encoding: "utf8", windowsHide: true, timeout: 30000 })
+      if (r.status !== 0) throw new Error("git " + args.join(" ") + " 失败:" + String(r.stderr || r.stdout || r.error))
+      return r
+    }
+    try {
+      // HEAD 分支:提交 1 新增 experts/a.md;提交 2 改名为 experts/a-v2.md
+      run(["init"], src)
+      mkdirSync(join(src, "experts"), { recursive: true })
+      writeFileSync(join(src, "experts", "a.md"), "a\n", "utf8")
+      run(["add", "."], src)
+      run(["-c", "user.name=guard-test", "-c", "user.email=guard-test@example.invalid", "commit", "-m", "add a"], src)
+      const headBranch = run(["rev-parse", "--abbrev-ref", "HEAD"], src).stdout.trim()
+      run(["mv", "experts/a.md", "experts/a-v2.md"], src)
+      run(["-c", "user.name=guard-test", "-c", "user.email=guard-test@example.invalid", "commit", "-m", "rename a"], src)
+      // 另一分支:曾提交 experts/ghost.md,但不在当前检出分支(HEAD)的历史里
+      run(["checkout", "-b", "other"], src)
+      writeFileSync(join(src, "experts", "ghost.md"), "ghost\n", "utf8")
+      run(["add", "."], src)
+      run(["-c", "user.name=guard-test", "-c", "user.email=guard-test@example.invalid", "commit", "-m", "ghost on other"], src)
+      run(["checkout", headBranch], src)
+
+      const url = "file:///" + src.replace(/\\/g, "/")
+      run(["clone", "--quiet", url, full], tmpdir())
+      const history = collectGitHistoryExpertPaths(full, git)
+      expect(history, "HEAD 历史里改名前的旧路径应被收集").toContain("experts/a.md")
+      expect(history).toContain("experts/a-v2.md")
+      expect(history, "其他分支独有的路径不在当前检出历史里,不应算曾发布路径").not.toContain("experts/ghost.md")
+      // 防绕过效果仍在:基线里的旧路径被直接换成新路径,HEAD 历史仍能拦住旧路径
+      const problems = findUnregisteredExpertRetirements(["experts/a-v2.md"], ["experts/a-v2.md"], { files: [] }, history)
+      expect(problems.join("\n"), "真实 git 历史 + 被替换的基线也要拦住旧路径").toContain("experts/a.md")
+      expect(problems.join("\n"), "其他分支独有的路径不应触发未登记报错").not.toContain("experts/ghost.md")
+    } finally {
+      for (const d of [src, full]) rmSync(d, { recursive: true, force: true })
     }
   }, 60000)
 

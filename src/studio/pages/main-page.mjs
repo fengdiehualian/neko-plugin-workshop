@@ -1092,7 +1092,7 @@ function renderSessList(){
     });
     d.querySelector('.del').onclick=async e=>{e.stopPropagation();
       if(!confirm('删除对话「'+(s.title||'新对话')+'」?其记忆将一并删除。'))return;
-      await fetch('/api/sessions/'+s.id,{method:'DELETE'});refreshList();loadCurrent();
+      await fetch('/api/sessions/'+s.id,{method:'DELETE'});delete sessionDrafts[s.id];refreshList();loadCurrent();
     };
     slist.appendChild(d);
   }
@@ -1113,6 +1113,14 @@ async function newChat(){
   curSession=j.current;
   renderMessages(j.session);
   refreshList();t.focus();
+}
+function restoreSessionDraft(sid){
+  const d=sessionDrafts[sid];
+  if(!d)return;
+  if(t.value.trim()||pendingFiles.length)return; // 输入框或附件区已有新内容:不覆盖,草稿留着
+  if(d.text)t.value=d.text;
+  if(d.files&&d.files.length){pendingFiles=d.files.slice();renderAttach();}
+  delete sessionDrafts[sid];
 }
 function renderMessages(s){
   // 会话切换/重开:旧任务的耗时计时器一并停掉(气泡已被 innerHTML 冲掉,计时器不清就成泄漏)
@@ -1144,6 +1152,7 @@ function renderMessages(s){
   ctxUsed=0;
   for(let i=(s.messages||[]).length-1;i>=0;i--){const u=s.messages[i].usage;if(u){ctxUsed=(u.input||0)+(u.output||0);break;}}
   updateCtxBar();
+  restoreSessionDraft(curSession);
 }
 async function loadCurrent(){
   const j=await(await fetch('/api/sessions')).json();
@@ -1166,7 +1175,7 @@ loadCurrent();
     const ty=document.createElement('div');ty.className='typing';ty.innerHTML='上一条任务还在进行…<span>🐱…</span>';chat.appendChild(ty);chat.scrollTop=chat.scrollHeight;
     const bk=setInterval(async()=>{
       try{const p=await(await fetch('/api/health')).json();
-        if(p&&!p.busy){clearInterval(bk);ty.remove();stopbtn.style.display='none';b.disabled=false;loadCurrent();t.focus();}
+        if(p&&!p.busy){clearInterval(bk);ty.remove();stopbtn.style.display='none';b.disabled=false;if(typeof sbFixRefresh==='function')sbFixRefresh();loadCurrent();t.focus();}
       }catch(e){}
     },1200);
   }
@@ -1175,6 +1184,7 @@ loadCurrent();
 // ---------- 附件:发消息时顺带把文件交给 AI(经 /api/upload 落到工作区 uploads/) ----------
 const attachBtn=document.getElementById('attachBtn'),attachFile=document.getElementById('attachFile'),attachChips=document.getElementById('attachChips'),attachWrap=document.getElementById('attachWrap');
 let pendingFiles=[]; // 待发附件 [{name:展示名(带序号去重), file:File}]
+let sessionDrafts={}; // 按会话暂存的停止草稿 {sid:{text,files}}:切走会话后停止时留给原会话,切回时恢复(仅页面内存,刷新即失)
 function seqName(name,seq){const d=name.lastIndexOf('.');return d>0?name.slice(0,d)+'('+seq+')'+name.slice(d):name+'('+seq+')'}
 function addAttach(list){
   let n=0;
@@ -1237,6 +1247,7 @@ document.getElementById('modeBuild').onclick=()=>{workMode='build';document.getE
 document.getElementById('modePlan').onclick=()=>{workMode='plan';document.getElementById('modePlan').classList.add('on');document.getElementById('modeBuild').classList.remove('on');};
 form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)return;
   const sentTo=curSession; // 本条任务归属的会话;期间用户可能切走
+  delete sessionDrafts[sentTo]; // 该会话发出新消息:旧草稿作废
   const taskId='t'+Date.now().toString(36)+Math.random().toString(36).slice(2,10); // 本次任务 id:发送与轮询共用,旧任务进度不串台
   const manualConsult=!!consultNext; // 用户是否点了「手动会诊」:只作用于下一条
   const wantConsult=!!(manualConsult||curFirstRound); // 首轮自动会诊;之后仅手动触发
@@ -1396,7 +1407,11 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     refreshList();
     // 只有用户仍停留在发起任务的会话时才把结果渲染进当前聊天区;
     // 若已切走,结果服务端早已存进归属会话,切回时自然可见——绝不能拽回 curSession 或串台渲染(实战踩过:侧边栏与聊天区错位,像"切换失灵")
-    if(curSession!==sentTo)return;
+    if(curSession!==sentTo){
+      // 切走会话后停止且消息未保存:原话和附件留给归属会话(切回时由 restoreSessionDraft 恢复),不填进当前会话
+      if(j&&j.stopped&&!j.messageSaved&&sentTo&&(text||sentFiles.length))sessionDrafts[sentTo]={text:text,files:sentFiles.slice()};
+      return;
+    }
     // 以后端为准:停在中途没写入 user 消息时仍算首轮。必须放在会话检查之后:切走会话时 A 的结果不能改写 B 的首轮标记
     if(j&&typeof j.expertRoundDone==='boolean')curFirstRound=!j.expertRoundDone;
     if(j.compact){const c=j.compact;add('notice','🗜 上下文接近上限,已自动压缩('+fmtCtx(c.before)+' → ~'+fmtCtx(c.after)+' tokens) · 摘要已保留(就是把前面聊过的总结成一页纸,任务不受影响)');}
@@ -1407,8 +1422,11 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
       // 停止响应单独返回 messageSaved(本轮 user 消息是否已写入会话):只按它决定回填,不再借用 expertRoundDone;
       // 缺省按未保存处理。输入框/附件区各自判空,已有新内容不覆盖;本段在会话检查之后,切走会话不会填错地方
       if(!j.messageSaved){
-        if(!t.value.trim())t.value=text;
-        if(!pendingFiles.length&&sentFiles.length){pendingFiles=sentFiles.slice();renderAttach();}
+        if(!t.value.trim()){
+          t.value=text;
+          // 输入框已有新字时文字与旧附件都不恢复,避免旧附件挂到新草稿上
+          if(!pendingFiles.length&&sentFiles.length){pendingFiles=sentFiles.slice();renderAttach();}
+        }
       }
       add('err','⏹ 已停止'+(j.expertPanel?panelLine(j.expertPanel):''));
     }
@@ -1438,7 +1456,10 @@ form.onsubmit=async e=>{e.preventDefault();const text=t.value.trim();if(!text)re
     // 无论任务是否正常结束、请求是否出错,还是任务期间切走了会话(上面提前 return),收尾都要复原发送按钮、收起停止键并恢复焦点;
     // 输入框也兜底恢复可用(上传失败那条提前 return 同样走到这里),否则页面会卡在发不出消息的状态,只能刷新
     t.disabled=false;
-    b.disabled=false;stopbtn.style.display='none';t.focus();
+    b.disabled=false;stopbtn.style.display='none';
+    // 发送按钮恢复后刷新「让 AI 帮我修」相关按钮(试运行/部署结果卡与预览),避免任务期间灰着的按钮一直灰着
+    if(typeof sbFixRefresh==='function')sbFixRefresh();
+    t.focus();
   }
 };
 // 回车发送(Shift+回车换行;中文输入法选词的回车不发送)
@@ -4389,6 +4410,13 @@ function sbFixOffered(v){
  *  替身 DOM 里没有主页的变量,所以先用 typeof 守住。正在做任务时不放进输入框:这时放进去的话要等上一个任务结束才发得出去,
  *  而且发送按钮灰着的这一小段里输入框是禁用的,随后会被清空。 */
 function sbFixBusy(){return typeof b!=='undefined'&&!!(b&&b.disabled)}
+/** 任务收尾(成功/停止/异常/切走会话)后发送按钮恢复时调用:重画试运行结果卡与预览、一键部署结果卡与预览,
+ *  让任务期间灰着的「让 AI 帮我修」按钮和预览主按钮自动恢复可点;没打开过的面板与预览各自直接返回。 */
+function sbFixRefresh(){
+  if(sbRun)sbRender();
+  sbRenderPreview();
+  if(sbSetup&&typeof sbSetupRefresh==='function')sbSetupRefresh();
+}
 /** 任务文本:每次重画预览框时现算(预览框自己不存正文)。第三个参数是页面内存里这次的参数原文;刷新页面之后没有,给 null。 */
 function sbFixBody(){const dir=(sbRun&&typeof sbRun.pluginDir==='string')?sbRun.pluginDir:'';return sbMod.buildSandboxFixTask(sbMod.judgeSandboxRun(sbState,sbRun),sbRun,sbFormReq?sbFormReq.argsText:null,dir)}
 /** 预览框里的提醒,每句只说工坊做了什么、没做什么,每次重画时现算:固定的第一句;第二句按这段话里实际有没有说明原文、有没有日志路径说

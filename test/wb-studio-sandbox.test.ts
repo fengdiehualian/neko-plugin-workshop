@@ -680,6 +680,7 @@ function pageWorld(html: string, s: Studio, world: PageWorldOpts = {}): PageWorl
     "sbFixOpen,sbFixPlace,sbFixOffered,sbFixNotes,sbFixBody,sbTargetLabel,sbRenderTargets,sbRenderModeNote," +
     "sbLoadSetup,sbRenderSetup,sbSetupStart,sbSetupCancel,sbSetupBrowse,sbSetupBegin,sbSetupQual,sbSetupBodyOf,sbSetupSyncControls," +
     "sbSetupFixOpen,sbSetupFixPlace,sbSetupFixOffered,sbSetupFixNotes,sbSetupFixBody,sbSetupFixBtnEl,sbSetupTakeDiag,sbPreviewPlace," +
+    "get sbFixRefresh(){return typeof sbFixRefresh==='function'?sbFixRefresh:undefined}," +
     "get state(){return sbState},get run(){return sbRun},get op(){return sbOp},get miss(){return sbMissRef}," +
     "get setup(){return sbSetup},get setupState(){return sbSetupState},get setupAvail(){return sbSetupAvail},get setupErr(){return sbSetupErr},get setupMode(){return sbSetupMode},get setupRepo(){return sbSetupRepo},get setupBusy(){return sbSetupBusy},get setupKilling(){return sbSetupKilling}," +
     "get setupDiag(){return sbSetupDiag},get setupDiagId(){return sbSetupDiagId},get setupFixBusy(){return sbSetupFixBusy},get previewOpts(){return sbPreviewOpts},get previewBack(){return sbPreviewBack}};"
@@ -3768,6 +3769,45 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       fixBtn(w2)!.onclick!()
       expect(reproNotes(w2)).toEqual([FIX_FIRST, GONE_BOTH, FIX_DETAIL + FIX_GONE, FIX_LOG, FIX_LAST])
     }, 120000)
+
+    test("阶段2-D sbFixRefresh(试运行结果卡):任务进行中灰着的「让 AI 帮我修」和预览主按钮,发送按钮恢复后调 sbFixRefresh 自动变可点,无需手动 sbRender/sbRenderPreview", async () => {
+      const lines = readFileSync(join(ROOT, "test", "fixtures", "sandbox-streams", "s10-plugin-error.ndjson"), "utf8").split(/\r?\n/).filter(Boolean)
+      const run = {
+        id: "sb_fixrefresh", kind: "run", pluginRef: "ws:demo", pluginId: "demo", entry: "case.exit10", argsText: "", timeoutSec: 60,
+        alive: false, exitCode: 10, spawnError: "", stopped: false, timedOut: false, stopFailed: "", stage: "run", stageAborted: "",
+        stages: [{ name: "run", startedAt: 1000, endedAt: 2000, exitCode: 10 }], overflow: false, droppedLines: 0, total: lines.length,
+        startedAt: 1000, endedAt: 2000, pid: 4242, warnings: [],
+      }
+      const send = new FakeEl("button")
+      send.disabled = true
+      const realSt = await (await s.get("/api/sandbox/status")).json() as Rec
+      const w = pageWorld(html, s, { sendButton: send, fail: (url: string) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: { ...realSt, running: run } }
+        if (url.startsWith("/api/sandbox/run?id=" + run.id + "&")) return { status: 200, body: { ok: true, run, lines: lines.map((text, i) => ({ n: i, stage: "run", text })), stderrTail: "" } }
+        return null
+      } })
+      await w.inst.sbOpen(); await tick(w, 2)
+      for (let k = 0; k < 300 && w.pending > 0; k++) await sleep(20)
+      await sleep(20)
+      expect(w.inst.run && w.inst.run.id, "应接上这次试运行").toBe(run.id)
+      const fb = fixBtn(w)
+      expect(fb, "没跑通的工作区插件结果卡上应有「让 AI 帮我修」").toBeTruthy()
+      expect([fb!.disabled, fb!.title], "任务进行中按钮灰着并写明原因").toEqual([true, FIX_BUSY])
+      expect(cardBusyNote(w), "卡上要有一句看得见的忙碌提示").toBeTruthy()
+      expect(typeof w.inst.sbFixRefresh, "页面脚本应提供 sbFixRefresh()").toBe("function")
+      // 打开预览:主按钮也灰着,提醒里多一句
+      fb!.onclick!()
+      expect(w.els.sbPreview.style.display).toBe("")
+      expect([fixPlaceBtn(w)!.disabled, fixPlaceBtn(w)!.title]).toEqual([true, FIX_BUSY])
+      expect(reproNotes(w)).toContain(FIX_BUSY_NOTE)
+      // 任务结束:发送按钮恢复 → 调一次 sbFixRefresh(不手动 sbRender/sbRenderPreview),卡和预览都应自动恢复可点
+      send.disabled = false
+      w.inst.sbFixRefresh()
+      expect([fixBtn(w)!.disabled, fixBtn(w)!.title], "卡上的「让 AI 帮我修」应自动恢复可点").toEqual([false, ""])
+      expect(cardBusyNote(w), "忙碌提示应消失").toBeUndefined()
+      expect([fixPlaceBtn(w)!.disabled, fixPlaceBtn(w)!.title], "预览主按钮应自动恢复可点").toEqual([false, ""])
+      expect(reproNotes(w)).not.toContain(FIX_BUSY_NOTE)
+    }, 60000)
 
     pyTest("27p 页面的运行历史区:打开面板就取;每条是时间、结论药丸、插件、入口、退出码;点开是带着出处的字段清单;跑完一次自动多一条,点开着的不收起;没读到时只写一句", async () => {
       // 这条是二期的用例,却放在一期那一组里;那一组的 beforeAll 还是旧写法 if (PY.path) needPython(),解释器用不了时什么都不做。
@@ -8342,6 +8382,40 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect([fb2.disabled, fb2.title]).toEqual([false, ""])
       expect(cardMsgs()).toEqual([])
       expect(nonGet(w)).toEqual([])
+    }, 60000)
+
+    test("阶段2-D sbFixRefresh(部署结果卡):任务进行中灰着的「🛠 让 AI 帮我修（部署）」和预览主按钮,发送按钮恢复后调 sbFixRefresh 自动刷新,无需手动 sbRenderSetup/sbRenderPreview", async () => {
+      const F = failedSetup("sb_f2_fixrefresh")
+      const D = fakeSetupDiag(F.run.id)
+      const stCfg = { ...baseSt, forge: { ok: true, reason: "ok", error: "" }, rootHasConfig: true, repoBroken: "", repoReady: true, repoMode: "cloned", repoDir: "C:/x/sandbox/repo", venvExists: false, ...CAP }
+      const send = new FakeEl("button")
+      send.disabled = true
+      const w = pageWorld(html, base, { sendButton: send, fail: (url, method) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: stCfg }
+        if (url === SETUP && method === "GET") return { status: 200, body: { ok: true, busy: false, op: null, trialRunning: false, serviceBusy: false, setupRunning: false } }
+        if (url === SETUP_DIAG_PATH) return { status: 200, body: { ok: true, diag: D } }
+        if (url.startsWith("/api/sandbox/run?id=" + F.run.id + "&")) return { status: 200, body: { ok: true, run: F.run, lines: [{ n: 0, stage: "doctor", text: F.evText }], stderrTail: "doctor 失败（替身）\n" } }
+        return null
+      } })
+      await w.inst.sbOpen(); await tick(w, 2); await waitIdle(w)
+      expect((w.inst.setup as Rec).id).toBe(F.run.id)
+      const fb = setupFixBtn(w)!
+      expect([fb.disabled, fb.title], "任务进行中部署版按钮灰着").toEqual([true, SETUP_FIX_BUSY])
+      expect(typeof w.inst.sbFixRefresh, "页面脚本应提供 sbFixRefresh()").toBe("function")
+      // 点开预览:主按钮也灰着,提醒里多一句
+      await fb.onclick!(); await waitIdle(w)
+      expect(w.els.sbPreview.style.display).toBe("")
+      expect([previewPlaceBtn(w)!.disabled, previewPlaceBtn(w)!.title]).toEqual([true, SETUP_FIX_BUSY])
+      expect(previewNotes(w)).toContain(SETUP_FIX_BUSY_NOTE)
+      // 任务结束:发送按钮恢复 → 调一次 sbFixRefresh(不手动 sbRenderPreview/sbRenderSetup)
+      send.disabled = false
+      w.inst.sbFixRefresh()
+      expect([previewPlaceBtn(w)!.disabled, previewPlaceBtn(w)!.title], "预览主按钮应自动恢复可点").toEqual([false, ""])
+      expect(previewNotes(w)).not.toContain(SETUP_FIX_BUSY_NOTE)
+      const fb2 = setupFixBtn(w)!
+      expect([fb2.disabled, fb2.title], "部署结果卡上的按钮应自动恢复可点").toEqual([false, ""])
+      const cardMsgs = w.els.sbSetup.all().filter((e) => e.tagName === "span" && e.className === "sb-msg" && text(e) !== "").map((e) => text(e))
+      expect(cardMsgs, "按钮旁的忙碌提示应消失").toEqual([])
     }, 60000)
 
     pyTest("44a 一键部署失败后「🛠 让 AI 帮我修（部署）」:失败的结果卡上有按钮、能点;点了先取一次脱敏诊断、出预览(标题、固定第一句、这段里有…、脱敏口径、固定最后一句,每句以图标开头)并滚到看得见标题的地方;正文由 buildSandboxSetupFixTask 现算(模式、沙箱文件夹真实路径、源码目录、停在哪一步、退出码、环境事实、每步说明、stderr 尾巴);先往输入框放一句原有的话再点「放进输入框(不发送)」→ 原有的话在前、空一行、正文在后,没有发任何任务;再点不追加只提示;「收起」之后焦点回到卡上的按钮;诊断路由带 token 200、不带 403", async () => {
