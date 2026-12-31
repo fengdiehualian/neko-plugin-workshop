@@ -254,3 +254,198 @@ describe("阶段1 脱敏(1E 新正则超长串耗时)", () => {
     }
   }, 60000)
 })
+
+// 追加:阶段 1 遗留问题 1-4 的失败复现测试(只改测试,不改生产代码)。
+// 1F 中文引号/括号包裹的密码;1G 大小写混写键名;1H 转义引号结尾反斜杠;1I 正则回溯耗时。
+function expectMaskedTwiceCases(cases: [string, string, string[]][]) {
+  for (const [inp, want, secrets] of cases) {
+    const once = maskConsultSecrets(inp)
+    for (const s of secrets) expect(once, "明文泄漏:" + inp).not.toContain(s)
+    expect(once, inp).toBe(want)
+    const twice = maskConsultSecrets(once)
+    expect(twice, "两次脱敏结果:" + inp).toBe(once)
+    expect(twice, "两次脱敏应等于期望:" + inp).toBe(want)
+  }
+}
+
+describe("阶段1 脱敏(1F 问题1 中文引号/括号包裹的密码)", () => {
+  test("1F 失败:中文引号/括号包裹的 ASCII 密码隐去内部并保留外层符号,幂等", () => {
+    const cases: [string, string, string[]][] = [
+      ["密码：“Abc123456”", "密码：“<已隐去>”", ["Abc123456"]],
+      ["password：“hunter2”", "password：“<已隐去>”", ["hunter2"]],
+    ]
+    for (const [open, close] of [
+      ["「", "」"],
+      ["『", "』"],
+      ["【", "】"],
+      ["《", "》"],
+      ["（", "）"],
+      ["‘", "’"],
+    ]) {
+      cases.push([`密码：${open}Abc123456${close}`, `密码：${open}<已隐去>${close}`, ["Abc123456"]])
+      cases.push([`password：${open}hunter2${close}`, `password：${open}<已隐去>${close}`, ["hunter2"]])
+    }
+    expectMaskedTwiceCases(cases)
+  })
+
+  test("1F 守卫:中文说明、已是占位符的包裹值与 Abc！2024 已知限制保持现状", () => {
+    for (const s of [
+      "密码：请到设置页修改",
+      "密码：“请到设置页修改”",
+      "密码：「请到设置页修改」",
+      "password：请到设置页修改",
+      "password：“请到设置页修改”",
+      "密码：“<已隐去>”",
+      "密码：「<已隐去>」",
+      "password：“<已隐去>”",
+    ]) {
+      expectUnchanged(s)
+    }
+    // 已知限制(已定取舍):值中间夹全角字符时只隐去前半段 ASCII,后半截保留,不误伤后续中文
+    expect(maskConsultSecrets("密码：Abc！2024")).toBe("密码：<已隐去>！2024")
+    expect(maskConsultSecrets("密码：<已隐去>！2024")).toBe("密码：<已隐去>！2024")
+  })
+})
+
+describe("阶段1 脱敏(1G 问题2 大小写混写键名)", () => {
+  test("1G 失败:APIkey/DBpassword/BOTtoken/QQtoken/APPsecret 等混写键名均脱敏,幂等", () => {
+    expectMaskedTwiceCases([
+      ['{"APIkey":"abc123def"}', '{"APIkey":"<已隐去>"}', ["abc123def"]],
+      ["APIkey：abc123def", "APIkey：<已隐去>", ["abc123def"]],
+      ["DBpassword: abc123def", "DBpassword: <已隐去>", ["abc123def"]],
+      ["BOTtoken: abc123def", "BOTtoken: <已隐去>", ["abc123def"]],
+      ["QQtoken: abc123def", "QQtoken: <已隐去>", ["abc123def"]],
+      ["APPsecret: abc123def", "APPsecret: <已隐去>", ["abc123def"]],
+      ['{"DBpassword":"abc123def"}', '{"DBpassword":"<已隐去>"}', ["abc123def"]],
+      ['{"BOTtoken":"abc123def"}', '{"BOTtoken":"<已隐去>"}', ["abc123def"]],
+      ['{"QQtoken":"abc123def"}', '{"QQtoken":"<已隐去>"}', ["abc123def"]],
+      ['{"APPsecret":"abc123def"}', '{"APPsecret":"<已隐去>"}', ["abc123def"]],
+    ])
+  })
+
+  test("1G 守卫:既有混写敏感键不退化,monkey/tokenizer/max_tokens/token_count 不误伤", () => {
+    expectMaskedCases([
+      ["DBPassword=fakeDbPw123", "DBPassword=<已隐去>", ["fakeDbPw123"]],
+      ['{"DBPassword":"fakeDbPw123"}', '{"DBPassword":"<已隐去>"}', ["fakeDbPw123"]],
+      ["GHToken=fakeGhTok123", "GHToken=<已隐去>", ["fakeGhTok123"]],
+      ['{"GHToken":"fakeGhTok123"}', '{"GHToken":"<已隐去>"}', ["fakeGhTok123"]],
+      ["OAuthToken=fakeOAuthTok123", "OAuthToken=<已隐去>", ["fakeOAuthTok123"]],
+      ['{"OAuthToken":"fakeOAuthTok123"}', '{"OAuthToken":"<已隐去>"}', ["fakeOAuthTok123"]],
+      ['self._token = "fakeTok123"', 'self._token = "<已隐去>"', ["fakeTok123"]],
+      ["_authToken=fakeAuthTok123", "_authToken=<已隐去>", ["fakeAuthTok123"]],
+    ])
+    for (const s of [
+      "monkey: abc123def",
+      "monkey = abc123def",
+      '{"monkey":"abc123def"}',
+      "tokenizer: abc123def",
+      '{"tokenizer":"abc123def"}',
+      "max_tokens: 2048",
+      "max_tokens=2048",
+      '{"max_tokens": 2048}',
+      "maxToken: 2048",
+      "maxTokens: 4096",
+      "token_count: 123",
+      "token_count = 123",
+      '{"token_count": 123}',
+    ]) {
+      expectUnchanged(s)
+    }
+  })
+
+  test("1G 守卫(复核回归):全大写非敏感键后紧跟敏感 k=v 不被整段吞掉,仍脱敏且幂等", () => {
+    expectMaskedTwiceCases([
+      ["MYTOKEN: password=abc123", "MYTOKEN: password=<已隐去>", ["abc123"]],
+      ["MYTOKEN=password=abc123", "MYTOKEN=password=<已隐去>", ["abc123"]],
+      ['{"MYTOKEN":"password: abc123"}', '{"MYTOKEN":"password: <已隐去>"}', ["abc123"]],
+      ['MYTOKEN: "token=abc123"', 'MYTOKEN: "token=<已隐去>"', ["abc123"]],
+      ["DBPASSWORD: password=abc123", "DBPASSWORD: password=<已隐去>", ["abc123"]],
+      ["USERPASSWORD: token=abc123", "USERPASSWORD: token=<已隐去>", ["abc123"]],
+      ["MYSECRET: api_key=abc123", "MYSECRET: api_key=<已隐去>", ["abc123"]],
+      ["XAPIKEY: password=abc123", "XAPIKEY: password=<已隐去>", ["abc123"]],
+    ])
+  })
+
+  test("1G 守卫(复核回归2):全大写前缀+驼峰关键字的非敏感键后紧跟敏感 k=v 不被整段吞掉,仍脱敏且幂等", () => {
+    expectMaskedTwiceCases([
+      ["MYapiKey: password=abc123", "MYapiKey: password=<已隐去>", ["abc123"]],
+      ["OPENAIapiKey: token=abc123", "OPENAIapiKey: token=<已隐去>", ["abc123"]],
+      ['{"MYapiKey":"password=abc123"}', '{"MYapiKey":"password=<已隐去>"}', ["abc123"]],
+      ['{"OPENAIapiKey":"token=abc123"}', '{"OPENAIapiKey":"token=<已隐去>"}', ["abc123"]],
+      ['MYapiKey: "password: abc123"', 'MYapiKey: "password: <已隐去>"', ["abc123"]],
+      ["MYapiKey=password=abc123", "MYapiKey=password=<已隐去>", ["abc123"]],
+      ["MYapiKey：password=abc123", "MYapiKey：password=<已隐去>", ["abc123"]],
+      ["MAXtoken: password=abc123", "MAXtoken: password=<已隐去>", ["abc123"]],
+      ["DBapiKey: token=abc123", "DBapiKey: token=<已隐去>", ["abc123"]],
+      ["MYsessionId: password=abc123", "MYsessionId: password=<已隐去>", ["abc123"]],
+      ["APIprivateKey: password=abc123", "APIprivateKey: password=<已隐去>", ["abc123"]],
+      ["MYaccessKey: token=abc123", "MYaccessKey: token=<已隐去>", ["abc123"]],
+      ["MYsessData: token=abc123", "MYsessData: token=<已隐去>", ["abc123"]],
+      ["XapiKey: token=abc123", "XapiKey: token=<已隐去>", ["abc123"]],
+      ["GITHUBapiKey: token=abc123", "GITHUBapiKey: token=<已隐去>", ["abc123"]],
+      ["MAXsessionId: password=abc123", "MAXsessionId: password=<已隐去>", ["abc123"]],
+    ])
+  })
+})
+
+describe("阶段1 脱敏(1H 问题3 转义引号结尾反斜杠)", () => {
+  test("1H 失败:双引号/单引号转义分支结尾补回原来的反斜杠,幂等", () => {
+    expectMaskedCases([
+      ['密码：\\"abc\\"', '密码：\\"<已隐去>\\"', ["abc"]],
+      ['password：\\"abc\\"', 'password：\\"<已隐去>\\"', ["abc"]],
+      ["密码：\\'abc\\'", "密码：\\'<已隐去>\\'", ["abc"]],
+      ["password：\\'abc\\'", "password：\\'<已隐去>\\'", ["abc"]],
+    ])
+  })
+})
+
+describe("阶段1 脱敏(1I 问题4 正则回溯耗时)", () => {
+  test("1I 失败:password= 后接 5 万个 ( 耗时在线性范围,输出正确且幂等", () => {
+    const input = "password=" + "(".repeat(50000)
+    const limitMs = 2000
+    const t0 = performance.now()
+    const out = maskConsultSecrets(input)
+    const elapsed = performance.now() - t0
+    expect(elapsed, `5 万个 ( 耗时 ${elapsed.toFixed(1)}ms 超过 ${limitMs}ms`).toBeLessThan(limitMs)
+    expect(out).toBe("password=<已隐去>")
+    expect(maskConsultSecrets(out), "幂等:5 万个 (").toBe(out)
+  }, 30000)
+
+  test("1I 守卫:原有放行的安全表达式照旧放行,非白名单调用仍隐去", () => {
+    for (const s of [
+      "token = get_token()",
+      "token = (get_token())",
+      "token = ((get_token()))",
+      "token = await get_token()",
+      "token = (await get_token())",
+      "token = ((await get_token()))",
+      "token = (await (get_token()))",
+      "password = (get_password())",
+      "secret = (load_secret())",
+      'api_key = (os.getenv("X"))',
+      "token = (os.environ.get('OPENAI_API_KEY'))",
+      "token = (os.environ['OPENAI_API_KEY'])",
+      "api_key = (process.env.OPENAI_API_KEY)",
+      'token = ((os.getenv("X")))',
+    ]) {
+      expectUnchanged(s)
+    }
+    expectMaskedCases([
+      ["password = (Abc(2024))", "password = <已隐去>", ["Abc(2024)"]],
+      ["password = ((fetch(url)))", "password = <已隐去>", ["fetch(url)"]],
+      ["token = ((input()))", "token = <已隐去>", ["input()"]],
+    ])
+  })
+
+  test("1I 守卫(复核性能常数):长全大写串+敏感关键字+值耗时在线性范围,输出正确且幂等", () => {
+    const input = "A".repeat(100000) + "token=x"
+    const want = "A".repeat(100000) + "token=<已隐去>"
+    const limitMs = 1000
+    const t0 = performance.now()
+    const out = maskConsultSecrets(input)
+    const elapsed = performance.now() - t0
+    expect(elapsed, `10 万个 A + token=x 耗时 ${elapsed.toFixed(1)}ms 超过 ${limitMs}ms`).toBeLessThan(limitMs)
+    expect(out).toBe(want)
+    expect(maskConsultSecrets(out), "幂等:长全大写串+token").toBe(out)
+  }, 30000)
+})
