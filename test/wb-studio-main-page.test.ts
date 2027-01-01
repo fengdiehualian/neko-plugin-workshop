@@ -1438,17 +1438,17 @@ describe("专家会诊阶段4:会话隔离/停止回填/异常失败显示/文�
 
 // ---------------------------------------------------------------- K05: 更新弹窗转义
 
-function updRuntime(doc: Doc, fetchImpl: (url: string, init?: Rec) => Promise<any>) {
+function updRuntime(doc: Doc, fetchImpl: (url: string, init?: Rec) => Promise<any>, opts: { setInterval?: any; clearInterval?: any } = {}) {
   const a = MAIN_SCRIPT.indexOf("const UPD={")
   const b = MAIN_SCRIPT.indexOf("updLoad();", a)
   if (a < 0 || b < a) throw new Error("找不到更新弹窗那一段脚本")
   const src = MAIN_SCRIPT.slice(a, b)
   const esc = (s: any) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   const fn = new Function(
-    "document", "fetch", "esc", "AbortController", "setTimeout", "clearTimeout",
-    src + "\nreturn {updShowModal,updCheck,updRenderModal};",
+    "document", "fetch", "esc", "AbortController", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+    src + "\nreturn {updShowModal,updCheck,updRenderModal,updStart};",
   )
-  return fn(doc, fetchImpl, esc, AbortController, setTimeout, clearTimeout) as Rec
+  return fn(doc, fetchImpl, esc, AbortController, setTimeout, clearTimeout, opts.setInterval || (() => 0), opts.clearInterval || (() => {})) as Rec
 }
 
 describe("更新弹窗转义(K05)", () => {
@@ -1517,6 +1517,33 @@ describe("更新弹窗转义(K05)", () => {
     const h = body()
     expect(h).not.toContain("<svg")
     expect(h).toContain("&lt;svg onload=alert(1)&gt;下载失败")
+  })
+
+  test("updStart 被 429 拒绝(试运行进行中):弹窗显示后端给的人话原因,不留在进度态;错误文本仍先转义", async () => {
+    const doc = new Doc(HTML)
+    const calls: Array<{ url: string; method: string; body: any }> = []
+    let intervals = 0
+    const inst = updRuntime(doc, async (url: string, init?: Rec) => {
+      calls.push({ url, method: init && init.method ? init.method : "GET", body: init && init.body ? JSON.parse(init.body) : null })
+      return jsonResponse({ ok: false, error: "试运行进行中,完成后再更新" }, 429)
+    }, { setInterval: () => ++intervals, clearInterval: () => {} })
+    inst.updStart()
+    await flush()
+    expect(calls[0]).toMatchObject({ url: "/api/update", method: "POST", body: { action: "start" } })
+    expect(doc.els.updTitle.textContent).toBe("暂时不能更新")
+    expect(doc.els.updMsg.textContent).toBe("试运行进行中,完成后再更新")
+    expect(doc.els.updMsg.style.color).toBe("#c0392b")
+    expect(doc.els.updModalBody.innerHTML).toContain("试运行进行中,完成后再更新")
+    expect(doc.els.updModalBody.innerHTML).toContain("等当前任务完成后")
+    expect(doc.els.updModal.style.display).toBe("flex")
+    expect(intervals).toBe(1)
+    // 错误文本含 HTML:先转义再拼进弹窗
+    const doc2 = new Doc(HTML)
+    const inst2 = updRuntime(doc2, async () => jsonResponse({ ok: false, error: "<img src=x onerror=alert(1)>试运行进行中" }, 429), { setInterval: () => 0, clearInterval: () => {} })
+    inst2.updStart()
+    await flush()
+    expect(doc2.els.updModalBody.innerHTML).not.toContain("<img")
+    expect(doc2.els.updModalBody.innerHTML).toContain("&lt;img src=x onerror=alert(1)&gt;试运行进行中")
   })
 
   test("Linux(autoUpdate:false)发现新版本:只弹暂停更新说明、只给「知道了」,不提供立即安装/测速下载/退出重启", async () => {

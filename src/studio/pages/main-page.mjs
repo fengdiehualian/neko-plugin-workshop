@@ -3393,7 +3393,7 @@ function sbRenderModeNote(){
   }else if(t.source==='linked'){
     sbPut(n,'div',null,'运行前会先停止沙箱服务、把已关联外部目录的最新代码复制进沙箱文件夹;试运行走到第 6 步时再启动沙箱服务,所以这次会多等一会儿。副本会留在沙箱文件夹里,不会修改你原目录里的文件。');
   }else{
-    sbPut(n,'div',null,'这个插件已经在沙箱里,直接试运行;工坊不会复制、也不会更新它。'+(sbSt.repoDir?('它在 '+(sbSt.repoDir)+'\\\\plugin\\\\plugins\\\\'+t.id+'\\\\(读自沙箱配置)。'):''));
+    sbPut(n,'div',null,'这个插件已经在沙箱里,试运行前会先停止沙箱服务再启动它;工坊不会复制、也不会更新它。'+(sbSt.repoDir?('它在 '+(sbSt.repoDir)+'\\\\plugin\\\\plugins\\\\'+t.id+'\\\\(读自沙箱配置)。'):''));
   }
 }
 function sbValidateArgs(){
@@ -3460,8 +3460,8 @@ async function sbStart(req){
       const err=String((j&&j.error)||('HTTP '+r.status));
       if(r.status===503&&j&&j.forge){sbSt.forge=j.forge;sbRenderGate()}
       if(body.confirmFor){sbConfirmError='😢 '+err;sbRender()}
-      // 429 看后端给的 code 说不同的话:沙箱服务正在启动或停止、一键安装部署进行中是二期加的原因,不能说成「已有一次试运行」
-      else sbSay(r.status===429?(j&&j.code==='service_busy'?'😢 沙箱服务正在启动或停止,等它完成再试运行。':(j&&j.code==='setup_busy'?'😢 沙箱正在安装部署,等它完成再试运行。':'😢 已有一次试运行在进行,等它结束或者先停止它。')):'😢 没法开始:'+err,true);
+      // 429 看后端给的 code 说不同的话:沙箱服务正在启动或停止、一键安装部署进行中、更新进行中是二期/阶段 4 加的原因,不能说成「已有一次试运行」
+      else sbSay(r.status===429?(j&&j.code==='service_busy'?'😢 沙箱服务正在启动或停止,等它完成再试运行。':(j&&j.code==='setup_busy'?'😢 沙箱正在安装部署,等它完成再试运行。':(j&&j.code==='update_running'?'😢 工坊正在检查或安装更新,等它完成再试运行。':'😢 已有一次试运行在进行,等它结束或者先停止它。'))):'😢 没法开始:'+err,true);
       sbRenderFormLock();return;
     }
     // 带 --yes 重跑:记下上一轮确认卡列出的事(扫描没跑成时是空的),重跑标记在这次扫描结果还没到时先写它
@@ -3690,7 +3690,7 @@ function sbNextText(v){
     // 16 的归因和原因标签都不固定:认识的标签给中文名但不解释,没见过的照 8.2 写
     return v.reason.raw===null?'原因标签:'+SB_NONE+' — 不做解释。':(v.reason.known?('原因标签:'+v.reason.raw+'('+v.reason.zh+'):工坊不解释这一种,请看原始事件流。'):('原因标签:'+v.reason.raw+' — 工坊不认识这个标签,不做解释。'));
   }
-  if(v.id==='prep_failed')return sbRun.stageAborted?'为了不沿用旧的沙箱服务,这次没有继续。等它停了再试。':'谁能修:你。下一步:看上面的说明。常见原因是选的文件夹不是插件目录(里面没有 plugin.toml)。';
+  if(v.id==='prep_failed')return sbRun.stageAborted?'为了不沿用旧的沙箱服务,这次没有继续。等它停了再试。':((v.stage&&v.stage.name==='stop')?'停止沙箱服务没成功,这次没有继续试运行。谁能修:你。下一步:看上面的说明(forge 报告的原因)和下面的原始事件流。':'谁能修:你。下一步:看上面的说明。常见原因是选的文件夹不是插件目录(里面没有 plugin.toml)。');
   if(v.id==='spawn_failed')return '下一步:再跑一次;还不行就把这一行转给维护工坊的人。没起来的阶段:'+(v.spawn&&v.spawn.stage?sbPrepLabel(v.spawn.stage):SB_NONE);
   if(v.id==='unknown_version')return '请更新工坊。可以复制原始事件流留证。';
   if(v.id==='inconclusive')return v.inconclusiveKind==='unknown_exit_code'?'工坊不猜,请把原始事件流发给维护 forge 的人。':'请看原始事件流。';

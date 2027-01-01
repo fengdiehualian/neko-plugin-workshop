@@ -1533,7 +1533,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(r2.status, JSON.stringify(r2.json)).toBe(200)
       const e2 = await pollRun(s, r2.json.run.id)
       expect(e2.snap.run.exitCode).toBe(0)
-      expect(e2.snap.run.stages.map((x: Rec) => x.name), "沙箱里已有的插件只跑 run").toEqual(["run"])
+      expect(e2.snap.run.stages.map((x: Rec) => x.name), "没有 sandbox.json 时跳过 stop,沙箱里已有的插件只跑 run").toEqual(["run"])
       const emoji = lastRunEv(e2)
       expect(emoji.data.export.result.data).toEqual({ text: "你好，世界 🌍", mood: "🐱" })
       expect(JSON.stringify(emoji).includes("\\ufffd"), "不该有解坏的字").toBe(false)
@@ -1838,6 +1838,171 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     }, 60000)
   })
 
+  // ------------------------------------------------ 阶段 4:sb: 试运行前先停服务、更新与试运行双向互斥
+  describe("阶段 4:sb: 先停服务再 run、更新与试运行双向互斥", () => {
+    let s: Studio
+    let html: string
+    beforeAll(async () => {
+      s = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true })
+      html = await (await s.get("/")).text()
+      if (PY.path) needPython()
+    }, 60000)
+    afterAll(async () => { if (s) { await settle(s); await s.stop() } })
+
+    pyTest("sb: 有 sandbox.json 时阶段链是 [stop, run]:stop 事件在 run 之前,sandbox.json 被删,结论 passed", async () => {
+      rmSync(join(s.root, "sandbox.json"), { force: true })
+      touch(join(s.root, "sandbox.json"), JSON.stringify({ pid: 4242, port: 43117 }))
+      try {
+        const r = await startRun(s, { pluginRef: "sb:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const e = await pollRun(s, r.json.run.id)
+        expect(e.snap.run.alive).toBe(false)
+        expect(e.snap.run.exitCode).toBe(0)
+        expect(e.snap.run.stages.map((x: Rec) => x.name)).toEqual(["stop", "run"])
+        expect(e.snap.run.stages.every((x: Rec) => x.exitCode === 0)).toBe(true)
+        const evs = evsOf(e.lines)
+        expect(evs.map((x) => [x.stage, x.ev && x.ev.step])).toEqual([
+          ["stop", "stop"],
+          ["run", "doctor"], ["run", "prepare"], ["run", "install"], ["run", "guard"], ["run", "dry_load"], ["run", "start"], ["run", "run"],
+        ])
+        expect(evs[0].ev!.status).toBe("ok")
+        expect(evs[0].ev!.exit_code).toBe(0)
+        expect(evs.at(-1)!.ev!.fake.argv.slice(0, 3)).toEqual(["run", "demo", "case.exit0"])
+        expect(existsSync(join(s.root, "sandbox.json")), "stop 确认停掉后状态文件删了").toBe(false)
+        expect(verdictOf(e.snap.run, e.lines).id).toBe("passed")
+      } finally {
+        rmSync(join(s.root, "sandbox.json"), { force: true })
+      }
+    }, 60000)
+
+    pyTest("sb: 的 stop 失败(退出码 2):没有 run 阶段,结论 prep_failed 写明停止沙箱服务与 forge 的退出码/原因", async () => {
+      rmSync(join(s.root, "sandbox.json"), { force: true })
+      touch(join(s.root, "sandbox.json"), JSON.stringify({ pid: "abc", port: 43117 }))
+      try {
+        const r = await startRun(s, { pluginRef: "sb:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const e = await pollRun(s, r.json.run.id)
+        expect(e.snap.run.alive).toBe(false)
+        expect(e.snap.run.stages.map((x: Rec) => x.name)).toEqual(["stop"])
+        expect(e.snap.run.exitCode).toBe(2)
+        expect(e.snap.run.stage).toBe("stop")
+        expect(e.snap.run.stageAborted).toBe("")
+        const evs = evsOf(e.lines)
+        expect(evs.map((x) => [x.stage, x.ev && x.ev.step, x.ev && x.ev.status, x.ev && x.ev.exit_code])).toEqual([["stop", "stop", "fail", 2]])
+        expect(evs[0].ev!.detail).toContain("pid 不是数字")
+        expect(existsSync(join(s.root, "sandbox.json")), "没停掉,状态文件还在").toBe(true)
+        const v = verdictOf(e.snap.run, e.lines)
+        expect(v.id).toBe("prep_failed")
+        expect(v.stage).toMatchObject({ name: "stop", label: "停止沙箱服务", exitCode: 2 })
+        expect(v.title).toContain("准备动作没成功")
+        expect(v.title).toContain("停止沙箱服务没有完成(退出码 2)")
+        expect(v.title).toContain("pid 不是数字")
+      } finally {
+        rmSync(join(s.root, "sandbox.json"), { force: true })
+      }
+    }, 60000)
+
+    pyTest("sb: 的 stop 退 0 但没确认停掉(sandbox.json 还在):stageAborted=「没确认停掉」,没有 run 阶段", async () => {
+      rmSync(join(s.root, "sandbox.json"), { force: true })
+      touch(join(s.root, "sandbox.json"), JSON.stringify({ pid: 4242, port: 43117 }))
+      touch(join(s.root, "stop-noconfirm"))
+      try {
+        const r = await startRun(s, { pluginRef: "sb:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const e = await pollRun(s, r.json.run.id)
+        expect(e.snap.run.alive).toBe(false)
+        expect(e.snap.run.stages.map((x: Rec) => x.name)).toEqual(["stop"])
+        expect(e.snap.run.exitCode).toBe(0)
+        expect(e.snap.run.stage).toBe("stop")
+        expect(e.snap.run.stageAborted).toBe("没确认停掉")
+        expect(evsOf(e.lines).map((x) => x.ev && x.ev.step)).toEqual(["stop"])
+        expect(existsSync(join(s.root, "sandbox.json")), "状态文件还留着").toBe(true)
+        const v = verdictOf(e.snap.run, e.lines)
+        expect(v.id).toBe("prep_failed")
+        expect(v.title).toContain("停止沙箱服务之后,没能确认它已经退出")
+      } finally {
+        rmSync(join(s.root, "sandbox.json"), { force: true })
+        rmSync(join(s.root, "stop-noconfirm"), { force: true })
+      }
+    }, 60000)
+
+    test("页面:sb: 的 stop 失败/没确认停掉/更新进行中都能看到明确原因,不显示含糊失败或错的「常见原因」", async () => {
+      // 1) stop 退 2:卡片标题带阶段、退出码与 forge 的说明;下一步不再说「选的文件夹不是插件目录」
+      const runFail = {
+        id: "sb_stopfail", kind: "trial", pluginRef: "sb:demo", pluginId: "demo", entry: "case.exit0", argsText: "", timeoutSec: 60,
+        alive: false, exitCode: 2, spawnError: "", stopped: false, timedOut: false, stopFailed: "", stage: "stop", stageAborted: "",
+        stages: [{ name: "stop", startedAt: 1000, endedAt: 2000, exitCode: 2 }], overflow: false, droppedLines: 0, total: 1,
+        startedAt: 1000, endedAt: 2000, pid: 4242, canConfirm: false,
+      }
+      const stopFailLine = JSON.stringify({
+        schema: RUN_EVENT_V1, ts: "2026-01-01T00:00:00.000Z", step: "stop", status: "fail", duration_ms: 1, exit_code: 2,
+        detail: "状态文件里的 pid 不是数字('abc')。先核对端口归属,再手工删 sandbox.json",
+      })
+      const realSt = await status(s)
+      const wf = pageWorld(html, s, { fail: (url: string) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: { ...realSt, running: runFail } }
+        if (url.startsWith("/api/sandbox/run?id=sb_stopfail&")) return { status: 200, body: { ok: true, run: runFail, lines: [{ n: 0, stage: "stop", text: stopFailLine }], stderrTail: "" } }
+        return null
+      } })
+      await wf.inst.sbOpen(); await tick(wf, 3)
+      const cardFail = wf.els.sbCard.textContent
+      expect(cardFail).toContain("准备动作没成功")
+      expect(cardFail).toContain("停止沙箱服务没有完成(退出码 2)")
+      expect(cardFail).toContain("pid 不是数字")
+      expect(cardFail).toContain("停止沙箱服务没成功,这次没有继续试运行")
+      expect(cardFail).not.toContain("常见原因是选的文件夹不是插件目录")
+
+      // 2) 退 0 但没确认停掉:标题与提醒写明没确认退出,下一步说为了不沿用旧服务没继续
+      const runNo = { ...runFail, id: "sb_stopno", exitCode: 0, stageAborted: "没确认停掉", stages: [{ name: "stop", startedAt: 1000, endedAt: 2000, exitCode: 0 }] }
+      const stopNoLine = JSON.stringify({ schema: RUN_EVENT_V1, ts: "2026-01-01T00:00:00.000Z", step: "stop", status: "ok", duration_ms: 1, exit_code: 0 })
+      const wn = pageWorld(html, s, { fail: (url: string) => {
+        if (url === "/api/sandbox/status") return { status: 200, body: { ...realSt, running: runNo } }
+        if (url.startsWith("/api/sandbox/run?id=sb_stopno&")) return { status: 200, body: { ok: true, run: runNo, lines: [{ n: 0, stage: "stop", text: stopNoLine }], stderrTail: "" } }
+        return null
+      } })
+      await wn.inst.sbOpen(); await tick(wn, 3)
+      const cardNo = wn.els.sbCard.textContent
+      expect(cardNo).toContain("停止沙箱服务之后,没能确认它已经退出")
+      expect(cardNo).toContain("为了不沿用旧的沙箱服务,这次没有继续")
+      expect(cardNo).not.toContain("常见原因是选的文件夹不是插件目录")
+      // 进度区的提醒同样写明「没确认停掉」与原因
+      const progNo = wn.els.sbProgress.textContent
+      expect(progNo).toContain("没确认停掉")
+      expect(progNo).toContain("停止沙箱服务之后,没能确认它已经退出")
+
+      // 3) 试运行被更新挡下(429 update_running):页面说清是更新在进行
+      const wu = pageWorld(html, s, { fail: (url: string, method: string) => (url === "/api/sandbox/run" && method === "POST"
+        ? { status: 429, body: { ok: false, code: "update_running", error: "工坊正在检查或安装更新,等它完成再试运行" } }
+        : null) })
+      await wu.inst.sbStart({ pluginRef: "sb:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+      expect(wu.els.sbMsg.textContent).toBe("😢 工坊正在检查或安装更新,等它完成再试运行。")
+      expect(wu.inst.run).toBeNull()
+      wf.timers.clear(); wn.timers.clear(); wu.timers.clear()
+    }, 60000)
+
+    test("更新进行中挡住试运行:POST /api/update start → testing;POST /api/sandbox/run(ws: 与 sb:)→ 429 update_running、零进程", async () => {
+      // 单起实例:实例里 runUpdate 换成了不联网的桩(只把相位置成 testing,不出网)
+      const su = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true, stubUpdate: true })
+      try {
+        const start = await su.post("/api/update", { action: "start" })
+        expect(start.status).toBe(200)
+        expect((await (await su.get("/api/update")).json() as Rec).phase).toBe("testing")
+        const before = stageStarts(su)
+        for (const body of [
+          { pluginRef: "ws:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 },
+          { pluginRef: "sb:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 },
+        ]) {
+          const r = await startRun(su, body)
+          expect(r.status, JSON.stringify(r.json)).toBe(429)
+          expect(r.json).toEqual({ ok: false, error: "工坊正在检查或安装更新,等它完成再试运行", code: "update_running" })
+        }
+        expect(stageStarts(su), "被拒的不该起进程").toBe(before)
+        expect((await status(su)).running).toBeNull()
+        expect(existsSync(join(su.root, "fake-start-called"))).toBe(false)
+      } finally { await settle(su); await su.stop() }
+    }, 60000)
+  })
+
   // ------------------------------------------------ 外部模式(决定第 3 条)
   describe("外部模式:不自动把工作区插件放进去", () => {
     let s: Studio
@@ -1891,7 +2056,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(html).toContain("外部模式:不可选")
     }, 30000)
 
-    pyTest("外部模式二:带 ws: 的 POST run 回 400 并说明原因,不起 stop 和 plugin-add;沙箱里已有的插件照常只跑 run", async () => {
+    pyTest("外部模式二:带 ws: 的 POST run 回 400 并说明原因,不起 stop 和 plugin-add;沙箱里已有的插件没有 sandbox.json 时跳过 stop 只跑 run", async () => {
       const before = stageStarts(s)
       const beforeRun = (await status(s)).running
       const r = await startRun(s, { pluginRef: "ws:demo", entry: "case.exit0" })
@@ -1907,7 +2072,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(ok.status, JSON.stringify(ok.json)).toBe(200)
       const e = await pollRun(s, ok.json.run.id)
       expect(e.snap.run.exitCode).toBe(0)
-      expect(e.snap.run.stages.map((x: Rec) => x.name)).toEqual(["run"])
+      expect(e.snap.run.stages.map((x: Rec) => x.name)).toEqual(["run"]) // 没有 sandbox.json → stop 跳过
       expect(stageStarts(s)).toBe(before + 1)
       expect(existsSync(join(s.root, "repo", "plugin", "plugins", "demo")), "工作区插件没有被复制进沙箱根").toBe(false)
     }, 60000)
@@ -7361,6 +7526,42 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         await pollRun(s, id)
       } finally { await settle(s); await s.stop() }
     }, 90000)
+
+    test.skipIf(!WIN)("33g 更新断点续装互斥(试运行):试运行在跑时 resumePendingUpdate 暂停、不清 pending、不退出工坊;停掉试运行后更新 start 不再被挡(Windows 真跑 2.5s 定时器)", async () => {
+      const s = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true, pendingUpdate: true, stubUpdate: true })
+      try {
+        needPython()
+        const updDir = join(s.dir, "runtime", "update")
+        expect(existsSync(join(updDir, "pending.json"))).toBe(true)
+        // 试运行挂在 case.hang(打 4 行之后睡 60 秒):在启动武装的 2.5 秒定时器到点前开始跑
+        const r = await startRun(s, { pluginRef: "sb:demo", entry: "case.hang", argsText: "", timeoutSec: 120 })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const id = r.json.run.id as string
+        const pid = r.json.run.pid as number
+        const live = await pollRun(s, id, (snap, lines) => lines.length >= 4 && snap.run.alive)
+        expect(live.snap.run.alive).toBe(true)
+        // 等过启动时武装的 2.5 秒定时器:护栏若失效,resume 会清掉 runtime/update(不会出网)
+        await sleep(3600)
+        expect(existsSync(join(updDir, "pending.json")), "pending.json 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "payload.zip")), "payload.zip 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "apply-update.cmd")), "不该写出安装脚本").toBe(false)
+        expect(await (await fetch(s.base + "/api/health")).json()).toHaveProperty("backend")
+        expect(s.out()).toContain("断点续装暂停:沙箱正在试运行")
+        expect(s.out()).not.toContain("重启安装流程")
+        expect(pidAlive(pid), "工坊没退出,试运行进程还活着").toBe(true)
+        // 试运行还在跑:更新 start 仍被 429 挡住(实例里的 runUpdate 是桩,门禁坏了也不会联网)
+        const blocked = await s.post("/api/update", { action: "start" })
+        expect(blocked.status).toBe(429)
+        expect((await blocked.json() as Rec).error).toBe("试运行进行中,完成后再更新")
+        // 停掉试运行后:更新 start 不再被挡(桩把相位置成 testing,不出网)
+        await s.post("/api/sandbox/stop", { runId: id })
+        await pollRun(s, id)
+        expect(pidAlive(pid)).toBe(false)
+        const after = await s.post("/api/update", { action: "start" })
+        expect(after.status).toBe(200)
+        expect((await (await s.get("/api/update")).json() as Rec).phase).toBe("testing")
+      } finally { await settle(s); await s.stop() }
+    }, 120000)
 
     test("33f 能力预检:status 多报 pythonRuns/repoReady;PATH 里没有解释器 → pythonRuns=false 且 POST 400 python_unavailable;解释器起得来但缺 venv 且无 uv/无 .venv → 400 no_install_capability;已有 .venv 放行", async () => {
       // 只搭 git/tar 占位、没有任何 python 的 PATH

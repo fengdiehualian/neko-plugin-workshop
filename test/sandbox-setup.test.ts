@@ -1643,4 +1643,36 @@ describe("更新断点续装与一键安装部署互斥(createUpdater 的 canExi
     for (let i = 0; i < 60 && existsSync(upd2); i++) await sleep(100)
     expect(existsSync(upd2)).toBe(false)
   }, 20000)
+
+  test.skipIf(!WIN)("canExit 返回原因字符串(试运行进行中):run() 统一入口被挡、相位不动;断点续装暂停不清 pending;原因清掉后不再暂停", async () => {
+    const pending = JSON.stringify({ version: "9.9.9", sha: "00".repeat(32), kind: "zip", verified: true, writtenAt: Date.now(), attempts: 0 })
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-canexit-trial-")))
+    tmpDirs.push(dir)
+    const upd = join(dir, "runtime", "update")
+    mkdirSync(upd, { recursive: true })
+    writeFileSync(join(upd, "payload.zip"), "PK\u0003\u0004fake", "latin1")
+    writeFileSync(join(upd, "pending.json"), pending, "utf8")
+    let reason = "沙箱正在试运行"
+    const u = createUpdater({ rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {}, canExit: () => reason })
+    // 统一入口 run():试运行进行中直接返回快照,相位保持 idle、不联网、不落盘
+    const snap = await u.run()
+    expect(snap.phase).toBe("idle")
+    expect(snap.running).toBe(false)
+    expect(existsSync(join(upd, "pending.json"))).toBe(true)
+    expect(existsSync(join(upd, "apply-update.cmd"))).toBe(false)
+    // 断点续装:canExit 给出原因 → 暂停、不清 pending.json、不写安装脚本
+    u.armResumeOnce()
+    await sleep(3300)
+    expect(existsSync(join(upd, "pending.json")), "试运行进行中 pending.json 原样留着").toBe(true)
+    expect(existsSync(join(upd, "payload.zip"))).toBe(true)
+    expect(existsSync(join(upd, "apply-update.cmd")), "不该写出安装脚本").toBe(false)
+    expect(u.snapshot().phase).toBe("idle")
+    expect(u.snapshot().running).toBe(false)
+    // 试运行停掉(canExit 不再给原因):同一份 pending 照常续跑(哈希不符只清 runtime/update,不安装、不出网)
+    reason = ""
+    const u2 = createUpdater({ rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {}, canExit: () => reason || true })
+    u2.armResumeOnce()
+    for (let i = 0; i < 60 && existsSync(upd); i++) await sleep(100)
+    expect(existsSync(upd), "不再暂停:续装流程把不匹配的残留清掉了").toBe(false)
+  }, 20000)
 })

@@ -3641,10 +3641,16 @@ const srv = createServer(async (req, res) => {
         const who = b.pluginRef.startsWith("ext:") ? "已关联的外部插件" : "工作区里的插件"
         return sbJson(400, { ok: false, error: `这个沙箱直接用你的 N.E.K.O 源码目录(外部模式),工坊不会自动把${who}复制进去。先按面板里给的整行命令手动放入,再从「沙箱里已有的插件」里选。` })
       }
-      // 阶段链由这里定:工作区/已关联外部插件先停服务、放进沙箱再 run(克隆模式);沙箱里已有的插件只 run。
+      // 阶段链由这里定:工作区/已关联外部插件先停服务、放进沙箱再 run(克隆模式);沙箱里已有的插件也先停服务再 run ——
+      // 不先停掉旧宿主,forge 的 _ensure_server 会复用旧宿主,改完插件后重跑仍执行旧代码/旧环境(没有 sandbox.json 时 runner 跳过 stop)。
       // 走 Async 那个入口:带确认时插件源码摘要在这里分步算完(每步让出事件循环),不在一次同步调用里读整棵插件目录
-      const r = await startSandboxRunAsync(sandboxState, { ...b, stages: isLocal ? ["stop", "plugin-add", "run"] : ["run"] }, { workshopRoot: __dirname, config, projectsFile: PROJECTS_FILE, log: console.log })
-      // 被挡下时的 429 多带一个机器能读的 code(trial_running / service_busy):页面按它说不同的话
+      const stages = isLocal ? ["stop", "plugin-add", "run"] : ["stop", "run"]
+      const r = await startSandboxRunAsync(sandboxState, { ...b, stages }, {
+        workshopRoot: __dirname, config, projectsFile: PROJECTS_FILE, log: console.log,
+        // 更新进行中(含检查/测速/下载/校验/解压/安装)不让试运行:与一键部署同一套口径,runner 回 429 update_running
+        update: updater ? updater.snapshot() : undefined,
+      })
+      // 被挡下时的 429 多带一个机器能读的 code(trial_running / service_busy / setup_busy / update_running):页面按它说不同的话
       return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, run: r.run } : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
     }
     if (req.method === "GET" && url.pathname === "/api/sandbox/run") {
@@ -4926,8 +4932,13 @@ const srv = createServer(async (req, res) => {
 // 内置更新的唯一实例:首请求在 srv.listen 之后才来,此时已赋好值;closeServer 关的就是上面这条服务
 updater = createUpdater({
   rootDir: __dirname, appVersion: APP_VERSION, stopEngine: () => stopEngine(), closeServer: () => srv.close(),
-  // 一键安装部署进行中时,更新安装链与断点续装都不许退出本进程(会杀正在跑的部署)
-  canExit: () => !(sandboxState && sandboxState.setup && sandboxState.setup.alive),
+  // 一键安装部署或试运行进行中时,更新安装链与断点续装都不许退出本进程(会杀正在跑的部署/试运行)。
+  // 返回原因字符串:update.mjs 的断点续装 / scheduleApply / runUpdate 统一入口据此拒绝并写日志(返回 true 表示可以退出)
+  canExit: () => {
+    if (sandboxState && sandboxState.setup && sandboxState.setup.alive) return "沙箱正在安装部署"
+    if (sandboxState && sandboxState.cur && sandboxState.cur.alive) return "沙箱正在试运行"
+    return true
+  },
 })
 
 // ---------- 启动 ----------

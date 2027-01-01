@@ -564,7 +564,7 @@ describe("runner:阶段链(方案 6.2)", () => {
     }
   }, 60_000)
 
-  test("沙箱里已有的插件:只跑 run,run 的参数就是插件 id;给它配 plugin-add 会被拒", async () => {
+  test("沙箱里已有的插件:只给 run 时只跑 run,run 的参数就是插件 id;给它配 plugin-add 会被拒", async () => {
     const shop = makeShop()
     writePin(shop)
     makeSandboxPlugin(shop)
@@ -581,6 +581,39 @@ describe("runner:阶段链(方案 6.2)", () => {
       expect(run.stages.map((s: Rec) => s.name)).toEqual(["run"])
       expect(argvOf(state, "run").slice(0, 3)).toEqual(["run", "demo", "case.ok"])
       expect(r.run.python).toBe(process.execPath) // 「没起来」的人话里要写解释器路径
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("沙箱里已有的插件:stop → run 是合法链,先停服务再 run;只给 [\"stop\"] 或给 ws: 传 [\"stop\",\"run\"] 都被拒", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makeSandboxPlugin(shop)
+    makePlugin(shop.wsRoot)
+    touch(join(shop.root, "sandbox.json"), JSON.stringify({ pid: 4242, port: 43117 }))
+    const state = createSandboxState()
+    // 只停不跑:阶段链最后必须是 run
+    const onlyStop = start(shop, state, { pluginRef: "sb:demo", stages: ["stop"] })
+    expect(onlyStop.ok).toBe(false)
+    expect(onlyStop.status).toBe(400)
+    expect(onlyStop.error).toContain("最后一个必须是 run")
+    // 工作区插件只停服务、不放进沙箱:仍拒
+    const wsStopOnly = start(shop, state, { pluginRef: "ws:demo", stages: ["stop", "run"] })
+    expect(wsStopOnly.ok).toBe(false)
+    expect(wsStopOnly.status).toBe(400)
+    expect(wsStopOnly.error).toContain("停止沙箱服务")
+    expect(state.cur).toBe(null)
+    // sb: 的 stop → run:stop 先执行、确认停掉后 sandbox.json 没了,再 run
+    const r = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] })
+    try {
+      expect(r.ok, r.error).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.exitCode).toBe(0)
+      expect(run.stages.map((s: Rec) => s.name)).toEqual(["stop", "run"])
+      expect(argvOf(state, "stop")).toEqual(["stop", "--root", shop.root, "--json"])
+      expect(argvOf(state, "run").slice(0, 3)).toEqual(["run", "demo", "case.ok"])
+      expect(existsSync(join(shop.root, "sandbox.json")), "stop 确认停掉后删了状态文件").toBe(false)
     } finally {
       await settle(state)
     }
@@ -655,6 +688,52 @@ describe("runner:准备阶段没成功就不往下走(方案 6.2)", () => {
       expect(run.alive).toBe(false)
       // 硬往下跑会复用一个没停掉的旧宿主,所以这里必须什么都没起
       expect(textsOf(state, "plugin-add")).toEqual([])
+      expect(textsOf(state, "run")).toEqual([])
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("sb: 的 stop 退 2:没有 run 阶段,事件里带着 forge 的原因", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makeSandboxPlugin(shop)
+    touch(join(shop.root, "sandbox.json"), "{}")
+    touch(join(shop.root, "stop-fail"))
+    const state = createSandboxState()
+    const r = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] })
+    try {
+      expect(r.ok, r.error).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.stages.map((s: Rec) => s.name)).toEqual(["stop"])
+      expect(run.exitCode).toBe(2)
+      expect(run.stage).toBe("stop")
+      expect(run.stageAborted).toBe("")
+      expect(run.alive).toBe(false)
+      expect(JSON.parse(textsOf(state, "stop")[0]).detail).toContain("pid 不是数字")
+      expect(textsOf(state, "run")).toEqual([])
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
+
+  test("sb: 的 stop 退 0 但没确认停掉:sandbox.json 还在,stageAborted=「没确认停掉」,不起 run", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makeSandboxPlugin(shop)
+    touch(join(shop.root, "sandbox.json"), "{}")
+    touch(join(shop.root, "stop-noconfirm"))
+    const state = createSandboxState()
+    const r = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] })
+    try {
+      expect(r.ok, r.error).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.stages.map((s: Rec) => s.name)).toEqual(["stop"])
+      expect(run.exitCode).toBe(0)
+      expect(run.stage).toBe("stop")
+      expect(run.stageAborted).toBe("没确认停掉")
+      expect(run.alive).toBe(false)
+      expect(existsSync(join(shop.root, "sandbox.json"))).toBe(true)
       expect(textsOf(state, "run")).toEqual([])
     } finally {
       await settle(state)
@@ -2528,9 +2607,9 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
     }
   })
 
-  test("阶段链:run 恒为最后一个且只出现一次,stop 只在 plugin-add 之前", () => {
+  test("阶段链:run 恒为最后一个且只出现一次,stop 只在 plugin-add 之前(或给沙箱里已有的 sb: 插件试运行前)", () => {
     const shop = shopWithPlugin()
-    const bad = [undefined, [], ["plugin-add"], ["run", "stop"], ["stop", "run"], ["stop", "plugin-add", "stop", "run"], ["run", "run"], ["prepare", "run"], "run"]
+    const bad = [undefined, [], ["plugin-add"], ["stop"], ["run", "stop"], ["stop", "run"], ["stop", "plugin-add", "stop", "run"], ["plugin-add", "stop", "run"], ["run", "run"], ["prepare", "run"], "run"]
     const state = createSandboxState()
     for (const stages of bad) {
       const r = start(shop, state, { stages })
@@ -2539,9 +2618,51 @@ describe("runner:起进程前的校验(方案 6.2)", () => {
       expect(typeof r.error === "string" && r.error.length > 0).toBe(true)
       expect(state.cur).toBe(null)
     }
+    // ws: 的 ["stop","run"] 是被「只停服务不放进插件」那条拦下的(不是阶段次序错);sb: 的 ["stop","run"] 正例见阶段链那一组
+    const wsStopOnly = start(shop, state, { stages: ["stop", "run"] })
+    expect(wsStopOnly.status).toBe(400)
+    expect(wsStopOnly.error).toContain("停止沙箱服务")
     // 这些链一个进程都不该起:沙箱根目录是起进程之前才建的,它都还不存在
     expect(existsSync(shop.root)).toBe(false)
   })
+
+  test("更新进行中(snapshot 各形态)拒绝试运行:429 update_running、文案明确、零进程;idle 且 running=false 放行", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makeSandboxPlugin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    const logs: string[] = []
+    const active = [
+      { phase: "checking" }, { phase: "testing" }, { phase: "downloading" }, { phase: "merging" },
+      { phase: "verifying" }, { phase: "extracting" }, { phase: "applying" },
+      { phase: "applying", running: false }, { phase: "idle", running: true }, () => ({ phase: "downloading" }),
+    ]
+    for (const upd of active) {
+      for (const body of [
+        { pluginRef: "ws:demo", entry: "case.ok", stages: FULL_STAGES },
+        { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] },
+      ]) {
+        const r = start(shop, state, body, { update: upd, log: (m: string) => logs.push(m) })
+        expect(r.ok, JSON.stringify(upd)).toBe(false)
+        expect(r.status, JSON.stringify(upd)).toBe(429)
+        expect(r.code).toBe("update_running")
+        expect(r.error).toBe("工坊正在检查或安装更新,等它完成再试运行")
+        expect(state.cur).toBe(null)
+      }
+    }
+    expect(logs, "被拒的不该起任何阶段进程").toEqual([])
+    expect(existsSync(join(shop.root, "sandbox.json"))).toBe(false)
+    // 相位 idle 且 running=false:放行(forge 核对通过后正常起 run)
+    const ok = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["run"] }, { update: { phase: "idle", running: false } })
+    try {
+      expect(ok.ok, ok.error).toBe(true)
+      const run = await waitEnd(state)
+      expect(run.exitCode).toBe(0)
+    } finally {
+      await settle(state)
+    }
+  }, 60_000)
 
   test("ctx 没给 state 或工坊根:是调用方的错,直接抛", () => {
     const shop = shopWithPlugin()
@@ -2920,6 +3041,11 @@ const emit = (step, status, extra = {}) => process.stdout.write(JSON.stringify({
 const arg = (name) => process.argv[process.argv.indexOf(name) + 1]
 const root = arg("--root") || "."
 const stateFile = join(root, "sandbox.json")
+const repoDir = () => {
+  try { const c = JSON.parse(readFileSync(join(root, "config.json"), "utf8")); if (c && typeof c.repo === "string" && c.repo) return c.repo } catch {}
+  return join(root, "repo")
+}
+const pluginFileOf = (pluginId) => join(repoDir(), "plugin", "plugins", String(pluginId || ""), "version.txt")
 const seen = () => ({
   argv: process.argv.slice(2), cwd: process.cwd(), script: SELF,
   env: {
@@ -2929,38 +3055,44 @@ const seen = () => ({
     NEKO_MAIN_SERVER_PORT: process.env.NEKO_MAIN_SERVER_PORT ?? null,
   },
 })
-const health = (port) => new Promise((resolve) => {
-  const req = get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 2000 }, (res) => {
-    res.resume()
-    res.on("end", () => resolve(res.statusCode === 200))
+const getJson = (port, path) => new Promise((resolve) => {
+  const req = get({ host: "127.0.0.1", port, path, agent: false, timeout: 2000 }, (res) => {
+    let body = ""
+    res.setEncoding("utf8")
+    res.on("data", (c) => { body += c })
+    res.on("end", () => { try { resolve(res.statusCode === 200 ? JSON.parse(body) : null) } catch { resolve(null) } })
   })
-  req.on("error", () => resolve(false))
-  req.on("timeout", () => { req.destroy(); resolve(false) })
+  req.on("error", () => resolve(null))
+  req.on("timeout", () => { req.destroy(); resolve(null) })
 })
-async function launchHost() {
+const health = (port) => getJson(port, "/health").then((v) => !!v)
+async function launchHost(pluginId) {
   const info = join(root, "host-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".json")
-  const child = spawn(process.execPath, [SELF, "__host", info], { env: process.env, stdio: "ignore", windowsHide: true, detached: true })
+  const child = spawn(process.execPath, [SELF, "__host", info, pluginFileOf(pluginId)], { env: process.env, stdio: "ignore", windowsHide: true, detached: true })
   child.unref()
   for (let i = 0; i < 400 && !existsSync(info); i++) await sleep(25)
   if (!existsSync(info)) throw new Error("host did not start")
   const infoDoc = JSON.parse(readFileSync(info, "utf8"))
-  writeFileSync(stateFile, JSON.stringify({ pid: infoDoc.pid, port: infoDoc.port, root, repo: join(root, "repo"), log: join(root, "logs", "server.log"), mode: "start", started_at: "2026-01-01 00:00:00" }, null, 2), "utf8")
+  writeFileSync(stateFile, JSON.stringify({ pid: infoDoc.pid, port: infoDoc.port, root, repo: repoDir(), log: join(root, "logs", "server.log"), mode: "start", started_at: "2026-01-01 00:00:00" }, null, 2), "utf8")
   return infoDoc
 }
-async function ensureServer() {
+async function ensureServer(pluginId) {
   if (existsSync(stateFile)) {
     try {
       const st = JSON.parse(readFileSync(stateFile, "utf8"))
       if (st && st.port && await health(Number(st.port))) return { reused: true, pid: st.pid, port: st.port }
     } catch {}
   }
-  const info = await launchHost()
+  const info = await launchHost(pluginId)
   return { reused: false, ...info }
 }
 if (process.argv[2] === "__host") {
   const info = process.argv[3]
+  let version = null
+  try { version = readFileSync(process.argv[4], "utf8").trim() } catch {}
   const server = createServer((req, res) => {
     if (req.url === "/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ status: "ok" })) }
+    else if (req.url === "/plugin-version") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ version })) }
     else { res.writeHead(404); res.end("{}") }
   })
   server.listen(0, "127.0.0.1", () => {
@@ -2968,6 +3100,7 @@ if (process.argv[2] === "__host") {
       pid: process.pid, port: server.address().port,
       pushPort: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
       mainPort: process.env.NEKO_MAIN_SERVER_PORT ?? null,
+      version,
     }), "utf8")
   })
   setTimeout(() => process.exit(0), 60_000)
@@ -2981,10 +3114,11 @@ if (process.argv[2] === "__host") {
   rmSync(stateFile, { force: true })
   emit("stop", "ok", { duration_ms: 1, exit_code: 0, data: seen() })
 } else if (process.argv[2] === "run") {
-  const host = await ensureServer()
-  emit("run", "ok", { exit_code: 0, data: { ...seen(), host } })
+  const host = await ensureServer(process.argv[3])
+  const pv = await getJson(Number(host.port), "/plugin-version")
+  emit("run", "ok", { exit_code: 0, data: { ...seen(), host, executed: pv ? pv.version : null } })
 } else if (process.argv[2] === "start") {
-  const host = await launchHost()
+  const host = await launchHost("")
   emit("start", "ok", { duration_ms: 1, exit_code: 0, data: { ...seen(), host: { reused: false, ...host } } })
 } else {
   emit(String(process.argv[2] || "unknown"), "fail", { exit_code: 2, detail: "unsupported" })
@@ -3235,7 +3369,7 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
   test("旧服务必须重启:只跑 run 的链被 forge _ensure_server 复用旧宿主(旧宿主拿不到新环境);restart(stop→start)后旧宿主被停掉、新宿主拿到隔离端口", async () => {
     const shop = makeShop({ forge: ENSURE_SERVER_FAKE })
     writePin(shop)
-    makeSandboxPlugin(shop) // sb:demo:与 wb-studio.mjs:3646 的 sb: 插件一样只跑 run
+    makeSandboxPlugin(shop) // 这里显式给 ["run"] 证明只跑 run 的反例;路由给 sb: 的是 ["stop","run"](见下一条)
     const state = createSandboxState()
     const hostFiles = () => readdirSync(shop.root).filter((f) => /^host-.*\.json$/.test(f)).sort()
     const hostDocs = () => hostFiles().map((f) => JSON.parse(readFileSync(join(shop.root, f), "utf8")) as Rec)
@@ -3262,7 +3396,8 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
         log: join(shop.root, "logs", "server.log"), mode: "start", started_at: "2026-01-01 00:00:00",
       }))
 
-      // 1) 只跑 run 的试运行(sb: 插件的链):forge 看到 sandbox.json + /health 200 就复用旧宿主,不换 env
+      // 1) 只给 ["run"] 的试运行:forge 看到 sandbox.json + /health 200 就复用旧宿主,不换 env
+      //    (路由现在给 sb: 的是 ["stop","run"],不再只跑 run;这里保留这条反例钉住「只跑 run 会复用旧宿主」)
       const tr = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok" }, {
         env: { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" },
       })
@@ -3308,6 +3443,61 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       expect(String(newPorts.main)).toBe(startEv.data.env.NEKO_MAIN_SERVER_PORT)
     } finally {
       await settleOp(state)
+      await settle(state)
+      for (const f of hostFiles()) {
+        try { pids.push((JSON.parse(readFileSync(join(shop.root, f), "utf8")) as Rec).pid) } catch { /* 半截文件不挡收尾 */ }
+      }
+      sweep(...pids)
+      for (const p of pids) await waitDead(p, 4000)
+    }
+  }, 90_000)
+
+  test("sb: 的 stop → run 链:改完插件文件后重跑,先停掉旧宿主,再 run 起的新宿主读到的是新代码(不是旧进程/旧缓存)", async () => {
+    const shop = makeShop({ forge: ENSURE_SERVER_FAKE })
+    writePin(shop)
+    const pluginDir = makeSandboxPlugin(shop)
+    const versionFile = join(pluginDir, "version.txt")
+    writeFileSync(versionFile, "v1", "utf8")
+    const state = createSandboxState()
+    const hostFiles = () => readdirSync(shop.root).filter((f) => /^host-.*\.json$/.test(f)).sort()
+    const hostDocs = () => hostFiles().map((f) => JSON.parse(readFileSync(join(shop.root, f), "utf8")) as Rec)
+    const pids: number[] = []
+    try {
+      // 1) 第一次 sb:demo(没有 sandbox.json → 跳过 stop,只有 run):新起宿主读到 v1,写下 sandbox.json
+      const r1 = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] })
+      expect(r1.ok, r1.error).toBe(true)
+      const run1 = await waitEnd(state)
+      expect(run1.exitCode).toBe(0)
+      expect(run1.stages.map((s: Rec) => s.name)).toEqual(["run"])
+      const ev1 = JSON.parse(textsOf(state).at(-1)!) as Rec
+      expect(ev1.data.host).toMatchObject({ reused: false })
+      expect(ev1.data.executed, "第一次跑的是旧插件 v1").toBe("v1")
+      const host1Pid = ev1.data.host.pid as number
+      pids.push(host1Pid)
+      expect(hostDocs().find((h) => h.pid === host1Pid)?.version).toBe("v1")
+      expect(existsSync(join(shop.root, "sandbox.json")), "run 起了宿主,sandbox.json 写下了").toBe(true)
+
+      // 2) 改插件文件为 v2,再从 sb: 触发试运行(stop → run):先 stop 停掉旧宿主并删 sandbox.json,再 run 起新宿主读到 v2
+      writeFileSync(versionFile, "v2", "utf8")
+      const r2 = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok", stages: ["stop", "run"] })
+      expect(r2.ok, r2.error).toBe(true)
+      const run2 = await waitEnd(state)
+      expect(run2.exitCode).toBe(0)
+      expect(run2.stages.map((s: Rec) => s.name)).toEqual(["stop", "run"])
+      const evs = textsOf(state).map((t) => JSON.parse(t) as Rec)
+      expect(evs.map((e) => e.step)).toEqual(["stop", "run"])
+      expect(evs[0].data.argv).toEqual(["stop", "--root", shop.root, "--json"])
+      expect(evs[1].data.argv.slice(0, 3)).toEqual(["run", "demo", "case.ok"])
+      expect(await waitDead(host1Pid), "旧宿主被 stop 停掉了").toBe(true)
+      expect(evs[1].data.host.reused, "新宿主不是复用的旧宿主").toBe(false)
+      expect(evs[1].data.host.pid).not.toBe(host1Pid)
+      expect(evs[1].data.executed, "新宿主读到的是改完的新插件代码").toBe("v2")
+      const host2Pid = evs[1].data.host.pid as number
+      pids.push(host2Pid)
+      expect(hostDocs().find((h) => h.pid === host2Pid)?.version).toBe("v2")
+      const st = JSON.parse(readFileSync(join(shop.root, "sandbox.json"), "utf8")) as Rec
+      expect(st.pid, "sandbox.json 换成了新宿主的进程号").toBe(host2Pid)
+    } finally {
       await settle(state)
       for (const f of hostFiles()) {
         try { pids.push((JSON.parse(readFileSync(join(shop.root, f), "utf8")) as Rec).pid) } catch { /* 半截文件不挡收尾 */ }

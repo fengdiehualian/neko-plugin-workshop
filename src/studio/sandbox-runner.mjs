@@ -10,9 +10,11 @@
 //   startSandboxServiceOp(sandbox, action, ctx) // 启动 / 停止 / 重启沙箱服务(二期,方案 9.4):只由用户在面板上点按钮触发,同步返回
 //
 // input = { pluginRef: "ws:<工作区目录名>" | "sb:<插件 id>", entry, argsText?, timeoutSec?, confirmFor?, stages }
-// ctx   = { workshopRoot, config, env?, timeouts?, log?, digest?, pluginDigest? }
+// ctx   = { workshopRoot, config, env?, timeouts?, log?, digest?, pluginDigest?, update? }
 //   stages 是调用方给定的阶段链,模块只管照着执行:哪种模式跑哪几个阶段由调用方读 <ROOT>/config.json 后决定
-//   (克隆模式下的工作区插件是 stop → plugin-add → run;外部模式不替用户把工作区插件放进沙箱,只跑 ["run"])。
+//   (克隆模式下的工作区插件是 stop → plugin-add → run;沙箱里已有的 sb: 插件是 stop → run,先停掉旧宿主避免沿用旧代码/旧环境;
+//   外部模式不替用户把工作区插件放进沙箱,路由直接 400,沙箱里已有的插件同样是 stop → run)。
+//   update 是更新器的快照(updater.snapshot())或返回快照的函数:更新进行中试运行回 429 update_running(与 setup 同口径)。
 //   timeouts 只给测试用(把 30 分钟一类的时间缩短),正式接线不要传;digest 同理(换一个可控的摘要函数)。
 //   pickSandboxPorts 也只给测试用(换一个可控的隔离端口挑选器,返回 { pushPort, mainPort }),正式接线不要传。
 //   pluginDigest 由 startSandboxRunAsync 传进来,调用方不用管。
@@ -39,7 +41,7 @@
 //      (互不相同、不是真实 N.E.K.O 的 48962/48911、覆盖父环境同名变量)。forge 的 _server_env 会保留这两个变量,但
 //      _ensure_server(sandbox.py:1643-1686)会直接复用 /health 200 的旧宿主、不比较 env —— 新端口只对「新起」的宿主生效。
 //      所以已有服务必须先停止或重启:startSandboxServiceOp 在旧宿主还活着时拒绝单独 start(409 service_recorded),
-//      restart 是 stop→start;只跑 run 的链(sb:)复用旧宿主的情况见 sandboxChildEnv 的注释(阶段 4 负责 sb: 前先停服务)。
+//      restart 是 stop→start;试运行链里 sb: 插件也是 stop → run(没有 sandbox.json 时跳过 stop),先停掉旧宿主再由 run 起新宿主。
 //
 // 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组)。杀树是「先沿 /proc/<pid>/stat 的 PPid 把后代
 // 收集齐,再一起发信号」:阶段进程那一组整组发,自己换过组的后代(setsid / setpgid 出去的)按组或逐个发 ——
@@ -450,7 +452,8 @@ function validateEntry(entry) {
   return ""
 }
 
-/** 阶段链的形状:run 恒为最后一个且只出现一次;stop、plugin-add 各至多一次且 stop 在前。返回人话原因,合法时是空串。 */
+/** 阶段链的形状:run 恒为最后一个且只出现一次;stop、plugin-add 各至多一次且 stop 在前。返回人话原因,合法时是空串。
+ *  只停服务不放进插件(stop → run)是不是允许,由调用方按目标类型判(见 startSandboxRun:只给沙箱里已有的 sb: 插件)。 */
 function validateStageOrder(stages) {
   if (!Array.isArray(stages) || stages.length === 0) return "没有给阶段链。"
   if (stages[stages.length - 1] !== "run") return `阶段链的最后一个必须是 run(收到的是 ${stages.join(" → ")})。`
@@ -461,7 +464,6 @@ function validateStageOrder(stages) {
     if (i <= last) return `阶段链的次序不对:${stages.join(" → ")}。`
     last = i
   }
-  if (stages.includes("stop") && !stages.includes("plugin-add")) return "停止沙箱服务只在把插件放进沙箱之前做,不能单独跑。"
   return ""
 }
 
@@ -809,9 +811,9 @@ const SANDBOX_ENV_ALLOW = new Set([
  *  命中的凭据形状变量(sandbox.py:582-611);这两个名字和纯数字值都不命中,会原样传给宿主。但 _ensure_server
  *  (sandbox.py:1643-1686)看到 sandbox.json 里的宿主 /health==200 就直接复用旧宿主、不比较 env,所以新端口只对
  *  「新起」的宿主生效:已有服务必须先停止或重启(startSandboxServiceOp 在旧宿主还活着时拒绝单独 start,restart 是
- *  stop→start)。只跑 run 的链(sb: 插件的阶段链,wb-studio.mjs:3646)遇到健康旧宿主仍会被 forge 复用,旧宿主还是
- *  旧环境 —— sb: 前先停服务由后续阶段补;工坊也无法从外面可靠分辨旧宿主(环境不在 sandbox.json 里,跨平台读别的
- *  进程 env 不可靠),所以升级后已经在跑的旧服务必须重启一次。 */
+ *  stop→start;试运行链里 sb: 插件也是 stop → run,wb-studio.mjs 的 /api/sandbox/run 给 sb: 的就是这条链,没有
+ *  sandbox.json 时跳过 stop)。工坊也无法从外面可靠分辨旧宿主(环境不在 sandbox.json 里,跨平台读别的进程 env 不可靠),
+ *  所以升级后已经在跑的旧服务必须重启一次(或者让下一次试运行/启停把它停掉)。 */
 export function sandboxChildEnv(env = process.env, options = {}) {
   const e = {}
   for (const [k, v] of Object.entries(env || {})) {
@@ -1107,7 +1109,7 @@ function grantWasUsed(state, forRunId) {
 
 /**
  * 开始一次试运行。同步返回:{ ok: true, run } 或 { ok: false, status, error, forge? }。
- * status:400 参数不合法 / 参数太长 / 确认失效;429 已有试运行在跑;503 forge 不可用;500 沙箱根目录建不出来。
+ * status:400 参数不合法 / 参数太长 / 确认失效;429 已有试运行、启停、安装部署或更新在跑;503 forge 不可用;500 沙箱根目录建不出来。
  * 任何一条不通过都不起进程。
  * 工坊的路由走 startSandboxRunAsync:带确认时它先把插件源码摘要算完,经 ctx.pluginDigest 传进来。
  * 同步调用方(测试)没传就在这里同步算一次;不带确认的那次不在调用里算,起进程之后放到后台算(startDigest)。
@@ -1137,6 +1139,11 @@ export function startSandboxRun(state, input, ctx) {
   if (req.stages.includes("plugin-add") && target.kind !== "ws" && target.kind !== "ext") {
     return reject(400, "只有工作区或已关联的外部插件才要放进沙箱;沙箱里已有的插件直接试运行。")
   }
+  // 停止沙箱服务只在两种链里做:工作区/已关联外部插件先 stop → plugin-add → run;沙箱里已有的 sb: 插件先 stop → run
+  // (停掉旧宿主,不沿用旧代码/旧环境)。只停服务、既不放进插件也不给 sb: 跑的链拒绝(ws:/ext: 传 ["stop","run"] 仍 400)
+  if (req.stages.includes("stop") && !req.stages.includes("plugin-add") && target.kind !== "sb") {
+    return reject(400, "停止沙箱服务只在把插件放进沙箱之前做,或者给沙箱里已有的插件试运行前停服务;不能单独跑。")
+  }
   if (req.stages.includes("plugin-add")) {
     // forge 的 plugin-add 会先 rmtree(dest) 再 copytree(src, dest):源与目标相同或相互包含时会先删掉源目录再失败
     const sb = readSandboxConfig(paths.root)
@@ -1148,10 +1155,15 @@ export function startSandboxRun(state, input, ctx) {
 
   // 2. 同一时刻只允许一次试运行(方案 6.7):forge 的状态文件、端口挑选、产物清理都不是为并发设计的。
   //    有启停在跑时同样不起(二期,两个方向都拦):启停和试运行链里的「先停服务」会同时动同一个 sandbox.json 和同一个端口。
-  //    429 多带一个机器能读的 code:页面按它说不同的话(这两种原因各有一句)
+  //    更新进行中也不起(阶段 4):更新可能退出本进程,把正在跑的 sandbox.py run 杀掉;相位与 setup 的互斥同一套口径。
+  //    429 多带一个机器能读的 code:页面按它说不同的话(这几种原因各有一句)
   if (state.cur && state.cur.alive) return reject(429, "已有一次试运行在进行,等它结束或者先停止它", { code: "trial_running" })
   if (state.svc && state.svc.alive) return reject(429, "沙箱服务正在启动或停止,等它完成再试运行", { code: "service_busy" })
   if (state.setup && state.setup.alive) return reject(429, "沙箱正在安装部署,等它完成或者先停止它再试运行", { code: "setup_busy" })
+  const upd = readUpdateSnapshot(ctx.update)
+  if (upd && (upd.running === true || UPDATE_ACTIVE_PHASES.includes(upd.phase))) {
+    return reject(429, "工坊正在检查或安装更新,等它完成再试运行", { code: "update_running" })
+  }
 
   // 3. forge 核对:三道都过、版本正好,才往下走
   const forge = checkSandboxForge(ctx.workshopRoot, env, limits)
@@ -1198,8 +1210,9 @@ export function startSandboxRun(state, input, ctx) {
     _state: state, _queue: [...req.stages], _cur: null, _chars: 0, _chunks: 0,
     _digest: null, _grantPending: false,
     _python: paths.python, _script: forge.script, _root: paths.root, _src: target.dir, _argsText: args.argsText,
-    // _env 带着这次试运行现挑的两个隔离端口(见 sandboxChildEnv):工作区/外部插件的链先 stop 再 run,新宿主继承这份环境拿到隔离端口;
-    // 只跑 run 的链(sb:)遇到健康旧宿主会被 forge 的 _ensure_server 复用,旧宿主仍是旧环境(阶段 4 补 sb: 前先停服务)
+    // _env 带着这次试运行现挑的两个隔离端口(见 sandboxChildEnv):阶段链里有 stop 时先把旧宿主停掉,再由 run 起新宿主继承这份环境拿到隔离端口;
+    // 沙箱里已有的 sb: 插件由调用方给 stop → run(没有 sandbox.json 时跳过 stop,只有 run)。只给 ["run"] 的调用方会撞上 forge 的
+    // _ensure_server 复用旧宿主(旧宿主仍是旧环境),所以 /api/sandbox/run 路由不再给 sb: 只跑 run
     _env: sandboxChildEnv(env, sandboxIsolationOptions(ctx, config)), _limits: limits, _log: typeof ctx.log === "function" ? ctx.log : null,
   }
   state.cur = run

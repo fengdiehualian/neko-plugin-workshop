@@ -68,9 +68,16 @@ export function extractUpdateScript() {
 export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, canExit }) {
   const __dirname = rootDir
   const APP_VERSION = appVersion
-  // 退出前的互斥闸:沙箱正在一键安装部署时,更新安装链与断点续装都不许退出本进程(会把正在跑的部署杀掉)。
+  // 退出前的互斥闸:沙箱正在一键安装部署或试运行时,更新安装链与断点续装都不许退出本进程(会把正在跑的部署/试运行杀掉)。
+  // canExit 返回 true/空 表示可以退出;返回 false 表示被挡(用默认文案);返回非空字符串表示被挡并给出人话原因(如「沙箱正在试运行」)。
   // 没传(F 的既有单测与别的调用方)一律当作可以退出
-  const canLeave = typeof canExit === "function" ? canExit : () => true
+  function leaveBlock() {
+    if (typeof canExit !== "function") return ""
+    let r
+    try { r = canExit() } catch { return "" }
+    if (r === false) return "沙箱正在安装部署"
+    return typeof r === "string" ? r : ""
+  }
 
   // ---------- 内置更新:共享状态必须放在模块作用域 ----------
   // 这些声明原先写在 createServer 回调里面:每来一个请求就重新生成一份 updateState,
@@ -729,9 +736,10 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
   async function resumePendingUpdate() {
     // 非 Windows 没有安装链,也就没有什么可续的:什么都不做(runtime/update 里就算留着 pending.json 也不碰)
     if (process.platform !== "win32") return
-    // 沙箱正在一键安装部署:现在续装会把工坊退出、把正在跑的部署杀掉 —— 先不碰 pending.json,留到下次启动再续
-    if (!canLeave()) {
-      console.log("[wb-studio] 断点续装暂停:沙箱正在安装部署")
+    // 沙箱正在一键安装部署或试运行:现在续装会把工坊退出、把正在跑的部署/试运行杀掉 —— 先不碰 pending.json,留到下次启动再续
+    const blocked = leaveBlock()
+    if (blocked) {
+      console.log("[wb-studio] 断点续装暂停:" + blocked)
       return
     }
     resumeBusy = true
@@ -781,9 +789,10 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       updateState.kind = j.kind === "zip" ? "zip" : "exe"
       updateState.verified = true
       updateState.actualSha = String(got)
-      // 读文件/复核哈希期间沙箱可能刚开始安装部署:交给 scheduleApply 之前再查一次
-      if (!canLeave()) {
-        console.log("[wb-studio] 断点续装暂停:沙箱正在安装部署")
+      // 读文件/复核哈希期间沙箱可能刚开始安装部署或试运行:交给 scheduleApply 之前再查一次
+      const blockedNow = leaveBlock()
+      if (blockedNow) {
+        console.log("[wb-studio] 断点续装暂停:" + blockedNow)
         return
       }
       scheduleApply(exe, updateState.kind, (Number(j.attempts) || 0) + 1)
@@ -812,11 +821,12 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       console.warn("[wb-studio] scheduleApply 被拒绝:verified=false", filePath)
       return
     }
-    // 兜底闸三:沙箱正在一键安装部署时不许走安装链(它要退出本进程,会把正在跑的部署杀掉)。
+    // 兜底闸三:沙箱正在一键安装部署或试运行时不许走安装链(它要退出本进程,会把正在跑的部署/试运行杀掉)。
     // 正常路径在 runUpdate 进门、resumePendingUpdate 进门与调用这里之前都拦了,这里防的是以后新增调用方
-    if (!canLeave()) {
+    const blocked = leaveBlock()
+    if (blocked) {
       updateState.phase = "idle"
-      console.warn("[wb-studio] scheduleApply 被拒绝:沙箱正在安装部署")
+      console.warn("[wb-studio] scheduleApply 被拒绝:" + blocked)
       return
     }
     const helper = join(UPDATE_DIR, "apply-update.cmd")
@@ -971,6 +981,13 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       updateState.phase = "error"
       updateState.error = MANUAL_UPDATE_HINT
       console.warn("[wb-studio] Linux 版已暂停更新,已拒绝安装")
+      return updSnapshot()
+    }
+    // 统一入口兜底:沙箱正在一键安装部署或试运行时也不许开始更新(会改相位、下载,最后还要退出本进程把正在跑的任务杀掉)。
+    // 路由已经先回 429;这里防的是以后有人绕过路由直接调 run()
+    const blocked = leaveBlock()
+    if (blocked) {
+      console.warn("[wb-studio] 更新被拒绝:" + blocked)
       return updSnapshot()
     }
     updateRunning = true
