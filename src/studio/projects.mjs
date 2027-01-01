@@ -6,9 +6,9 @@
 
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path"
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { PLUGIN_ID_RE, readPluginToml } from "./sandbox-runner.mjs"
 
 /** 已关联外部项目的标识(用于 ext:<slug>):字母数字开头,最长 64 字符,仅含安全字符。 */
@@ -349,6 +349,46 @@ export function resolveLinkedProject(filePath, slug, io) {
     return { ok: false, error: `已关联的外部插件 ${slug} 的 plugin.toml 里没解析到合法的 [plugin] id。` }
   }
   return { ok: true, slug: rec.slug, linkId: rec.linkId || "", dir: rec.dir, meta }
+}
+
+// 列表与下载共用这两个落点。目录名可能与插件 id 不同,verify 用前者。
+function projectArtifact(dir, id, which) {
+  if (!PLUGIN_ID_RE.test(id) || (which !== "sibling" && which !== "dist")) return null
+  try {
+    let parent = dirname(dir)
+    if (which === "dist") {
+      const root = realpathSync.native(dir)
+      parent = realpathSync.native(join(dir, "dist"))
+      const rel = relative(root, parent)
+      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) return null
+    }
+    const name = (which === "sibling" ? basename(dir) : id) + ".neko-plugin"
+    const path = join(parent, name)
+    const stat = lstatSync(path, { bigint: true })
+    if (!stat.isFile() || stat.isSymbolicLink()) return null
+    return { path, stat, info: { which, name, size: Number(stat.size), mtime: stat.mtime.toISOString() } }
+  } catch { return null }
+}
+
+/** 只向页面给文件信息,不暴露内部路径或文件标识。 */
+export function listProjectArtifacts(item) {
+  if (!item.linkId || !item.validId || item.missing) return []
+  return ["sibling", "dist"].flatMap((which) => {
+    const artifact = projectArtifact(item.dir, item.id, which)
+    return artifact ? [artifact.info] : []
+  })
+}
+
+/** 每次下载重新按 linkId 查清单,旧链接不能跟着复用的 slug 跳到新目录。 */
+export function resolveProjectArtifact(filePath, linkId, which) {
+  const loaded = loadLinkedProjects(filePath)
+  if (!loaded.ok || !PROJECT_LINK_ID_RE.test(linkId)) return null
+  const matches = loaded.items.filter((x) => x.linkId === linkId)
+  if (matches.length !== 1) return null
+  const { dir } = matches[0]
+  if (!REAL_IO.isFile(join(dir, "plugin.toml"))) return null
+  const meta = readPluginToml(dir)
+  return meta?.id ? projectArtifact(dir, meta.id, which) : null
 }
 
 /** 将参数预设接口里的 pluginRef 映射为持久存储键:ext:<slug> → ext:<linkId>,避免解绑后同名目录复用 slug 时串出旧预设。

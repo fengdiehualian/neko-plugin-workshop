@@ -1649,6 +1649,24 @@ const linkedItem = (slug: string, extra: Rec = {}): Rec => ({
   dir: "C:/ext/" + slug, missing: false, validId: true, warnings: [], ...extra,
 })
 
+test("已有插件卡片按 linkId 下载现成产物,显示位置、大小、时间和空状态", async () => {
+  const mtime = "2026-12-01T10:00:00.000Z"
+  const alpha = linkedItem("alpha", { artifacts: [
+    { which: "sibling", name: "folder.neko-plugin", size: 128, mtime },
+    { which: "dist", name: "alpha.neko-plugin", size: 256, mtime },
+  ] })
+  const { doc } = projWorld({ linked: [alpha, linkedItem("beta")] })
+  await flush()
+  const cards = doc.els.projList
+  const links = cards.all().filter((el) => el.tagName === "a")
+  expect(links.map((el) => el.getAttribute("href"))).toEqual(
+    ["sibling", "dist"].map((which) => "/api/projects/artifact?linkId=" + alpha.linkId + "&which=" + which))
+  expect(links[1].textContent).toContain("dist/alpha.neko-plugin")
+  expect(cards.textContent).toContain("128 字节")
+  expect(cards.textContent).toContain(new Date(mtime).toLocaleString())
+  expect(cards.textContent).toContain("wb-plugin verify")
+})
+
 /** 路由表式替身 fetch:handlers 的键是 "METHOD /path" 或 "/path";回调返回应答体(自动包成 jsonResponse)或一个 Response 形状的对象 */
 function projWorld(opts: {
   linked: Rec[]

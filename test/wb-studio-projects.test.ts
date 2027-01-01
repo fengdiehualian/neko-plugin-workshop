@@ -194,6 +194,52 @@ describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
     }
   }, 45_000)
 
+  test("产物下载只认当前 linkId 和两个固定位置,不接受路径或文件名", async () => {
+    const st = await startStudio()
+    const root = mkdtempSync(join(tmpdir(), "neko-artifact-"))
+    const dir = join(root, "插件目录")
+    const headers = { "content-type": "application/json", "x-wb-token": st.token }
+    const post = (action: string, data: object) => fetch(st.base + "/api/projects/" + action, {
+      method: "POST", headers, body: JSON.stringify(data),
+    })
+    const download = (id: string, which = "sibling") =>
+      fetch(st.base + "/api/projects/artifact?linkId=" + id + "&which=" + which)
+    try {
+      mkdirSync(join(dir, "dist"), { recursive: true })
+      writeFileSync(join(dir, "plugin.toml"), '[plugin]\nid = "demo"\n')
+      const { item } = await (await post("link", { dir })).json() as any
+      const id = item.linkId
+      expect((await download(id)).status).toBe(404)
+      expect((await download(id, "other")).status).toBe(400)
+      expect((await download(item.slug)).status).toBe(400)
+      expect((await download(id, "dist&path=x")).status).toBe(400)
+      expect((await download(id, "dist&which=sibling")).status).toBe(400)
+      writeFileSync(join(root, "插件目录.neko-plugin"), "one")
+      writeFileSync(join(dir, "dist", "demo.neko-plugin"), "second")
+      const list = await (await fetch(st.base + "/api/projects")).json() as any
+      expect(list.linked[0].artifacts).toEqual([
+        { which: "sibling", name: "插件目录.neko-plugin", size: 3, mtime: expect.any(String) },
+        { which: "dist", name: "demo.neko-plugin", size: 6, mtime: expect.any(String) },
+      ])
+      for (const file of list.linked[0].artifacts) {
+        const res = await download(id, file.which)
+        expect(res.status).toBe(200)
+        expect(res.headers.get("content-disposition")).toContain(encodeURIComponent(file.name))
+        expect(await res.text()).toBe(file.which === "dist" ? "second" : "one")
+      }
+      expect((await download("lnk_unknown123")).status).toBe(404)
+      expect((await post("unlink", { slug: item.slug })).status).toBe(200)
+      expect((await download(id)).status).toBe(404)
+      const again = await (await post("link", { dir })).json() as any
+      expect(again.item.slug).toBe(item.slug)
+      expect((await download(id)).status).toBe(404)
+      expect(await (await download(again.item.linkId)).text()).toBe("one")
+    } finally {
+      await st.stop()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 45_000)
+
   test("slug 复用端到端:关联 A → 存预设 → 解绑 → 关联同名 B,预设与 linkId 不串(且不删旧预设)", async () => {
     const st = await startStudio()
     const extRoot = mkdtempSync(join(tmpdir(), "neko-slug-reuse-"))

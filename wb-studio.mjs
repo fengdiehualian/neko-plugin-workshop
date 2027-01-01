@@ -15,7 +15,7 @@
  */
 
 import { createServer } from "node:http"
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, createReadStream, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, createReadStream, fstatSync, constants as fsConstants, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
 import { join, dirname, basename, normalize, resolve, relative, isAbsolute, delimiter } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -34,7 +34,7 @@ import {
 } from "./src/studio/sandbox-runner.mjs"
 // 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
 import {
-  addLinkedProject, collectProjectWarnings, inspectLinkedProjects, pickDirectoryNative, removeLinkedProject,
+  addLinkedProject, collectProjectWarnings, inspectLinkedProjects, listProjectArtifacts, PROJECT_LINK_ID_RE, resolveProjectArtifact, pickDirectoryNative, removeLinkedProject,
   resolveLinkedProject, resolvePresetPluginRef, runPluginCheck,
 } from "./src/studio/projects.mjs"
 // 运行历史最多留多少条:接口和页面用的是共享模块里的同一个数(页面拿到的是 max,不自己写死)
@@ -3792,7 +3792,46 @@ const srv = createServer(async (req, res) => {
         })
       }
       const linked = inspectLinkedProjects(PROJECTS_FILE)
+      for (const item of linked.items) item.artifacts = listProjectArtifacts(item)
       return sbJson(200, { ok: true, workspace, linked: linked.items, broken: linked.broken })
+    }
+    if (req.method === "GET" && url.pathname === "/api/projects/artifact") {
+      const q = url.searchParams
+      const linkId = q.get("linkId") || ""
+      const which = q.get("which")
+      if ([...q].length !== 2 || !PROJECT_LINK_ID_RE.test(linkId) || (which !== "sibling" && which !== "dist")) {
+        return sbJson(400, { ok: false, error: "请指定关联标识和产物位置。" })
+      }
+      const missing = () => sbJson(404, { ok: false, error: "关联已失效或找不到产物,请刷新已有插件列表。" })
+      const artifact = resolveProjectArtifact(PROJECTS_FILE, linkId, which)
+      if (!artifact) return missing()
+      const stream = createReadStream(artifact.path, {
+        flags: fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0),
+      })
+      stream.on("error", () => {
+        if (res.destroyed) return
+        if (res.headersSent) res.destroy()
+        else missing()
+      })
+      res.on("close", () => stream.destroy())
+      res.on("error", () => stream.destroy())
+      stream.once("open", (fd) => {
+        if (res.destroyed) return stream.destroy()
+        // 打开后核对同一个普通文件,防止检查与打开之间文件被替换。
+        let st
+        try { st = fstatSync(fd, { bigint: true }) } catch {}
+        if (!st?.isFile() || st.dev !== artifact.stat.dev || st.ino !== artifact.stat.ino) {
+          stream.destroy()
+          return missing()
+        }
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-disposition": "attachment; filename*=UTF-8''" + encodeURIComponent(artifact.info.name).replace(/['()*]/g, c => "%" + c.charCodeAt(0).toString(16)),
+          "cache-control": "no-store",
+        })
+        stream.pipe(res)
+      })
+      return
     }
     if (req.method === "POST" && url.pathname === "/api/projects/link") {
       const body = await readBody(req)

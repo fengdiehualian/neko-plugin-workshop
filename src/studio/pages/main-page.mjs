@@ -309,6 +309,8 @@ export const PAGE = `<!doctype html>
   .pcard-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .pcard-name{font-weight:800;font-size:14px;color:var(--ink)}
   .pcard-meta{font-size:12px;color:var(--muted)}
+  .pcard-artifact{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;margin-top:6px;font-size:13px}
+  .pcard-artifact a{color:var(--ink);overflow-wrap:anywhere;text-underline-offset:3px}
   .pcard-path{margin-top:4px;font-family:Consolas,Menlo,monospace;font-size:11.5px;color:var(--muted-2);word-break:break-all}
   .pcard-warn{margin-top:6px;font-size:12px;color:var(--ink);background:var(--tint);border-left:3px solid rgba(230,126,34,.65);padding:5px 8px;border-radius:0 6px 6px 0;line-height:1.55}
   .pcard-acts{margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}
@@ -736,6 +738,7 @@ export const PAGE = `<!doctype html>
       <button type="button" id="projLinkBtn" class="pri">关联目录</button>
     </div>
     <div class="ptip">原位关联本机已有半成品插件目录,不改写原目录文件;取消关联只移除工坊记录,绝不删除磁盘文件。</div>
+    <div class="ptip">只下载现成的包。支持插件目录旁的「目录名.neko-plugin」和目录内的「dist/插件ID.neko-plugin」。其他 --out 位置不显示。</div>
     <div id="projMsg" aria-live="polite"></div>
     <div id="projList" aria-live="polite"></div>
   </div>
@@ -1747,6 +1750,29 @@ function renderProjects(){
       w.textContent='⚠ '+wText;
       card.appendChild(w);
     });
+    if(!item.missing&&item.validId){
+      const files=item.artifacts||[];
+      if(!files.length){
+        const hint=document.createElement('div');
+        hint.className='pcard-meta';
+        hint.textContent=item.linkId?'未找到产物。可让 AI 用 wb-plugin verify 打包,再重新打开列表。':'请重新关联目录以启用下载。';
+        card.appendChild(hint);
+      }
+      files.forEach(function(file){
+        const row=document.createElement('div');
+        row.className='pcard-artifact';
+        const link=document.createElement('a');
+        link.setAttribute('href','/api/projects/artifact?linkId='+encodeURIComponent(item.linkId)+'&which='+encodeURIComponent(file.which));
+        link.setAttribute('download',file.name);
+        link.textContent='⬇ 下载 '+(file.which==='dist'?'dist/':'')+file.name;
+        row.appendChild(link);
+        const info=document.createElement('span');
+        info.className='pcard-meta';
+        info.textContent=file.size.toLocaleString()+' 字节 · '+new Date(file.mtime).toLocaleString();
+        row.appendChild(info);
+        card.appendChild(row);
+      });
+    }
     const acts=document.createElement('div');
     acts.className='pcard-acts';
     const bChat=document.createElement('button');

@@ -9,6 +9,8 @@ import {
   PROJECT_SLUG_RE,
   addLinkedProject,
   inspectLinkedProjects,
+  listProjectArtifacts,
+  resolveProjectArtifact,
   loadLinkedProjects,
   parseCheckIssues,
   pickDirectoryNative,
@@ -42,6 +44,33 @@ afterEach(() => {
 })
 
 describe("src/studio/projects.mjs", () => {
+  test("目录、文件链接和指向目录外的 dist 都不能作为产物", () => {
+    const root = makeTmp()
+    const file = join(root, "projects.json")
+    const dir = makePlugin(root, "folder", '[plugin]\nid = "demo"\n')
+    const rec = addLinkedProject(file, dir, {}).item
+    const item = inspectLinkedProjects(file).items[0]
+    const sibling = join(root, "folder.neko-plugin")
+    const outside = join(root, "outside")
+    mkdirSync(outside)
+    writeFileSync(join(outside, "demo.neko-plugin"), "outside")
+    symlinkSync(outside, join(dir, "dist"), process.platform === "win32" ? "junction" : "dir")
+    mkdirSync(sibling)
+    expect(listProjectArtifacts(item)).toEqual([])
+    expect(resolveProjectArtifact(file, rec.linkId, "dist")).toBeNull()
+    expect(resolveProjectArtifact(file, rec.linkId, "sibling")).toBeNull()
+    rmSync(sibling, { recursive: true })
+    try {
+      symlinkSync(join(outside, "demo.neko-plugin"), sibling, "file")
+    } catch (e: any) {
+      // Windows 未开启开发人员模式时不能创建文件符号链接,上面的 junction 仍实测。
+      if (process.platform === "win32" && e.code === "EPERM") return
+      throw e
+    }
+    expect(listProjectArtifacts(item)).toEqual([])
+    expect(resolveProjectArtifact(file, rec.linkId, "sibling")).toBeNull()
+  })
+
   test("文件不存在时 loadLinkedProjects 返回空列表且不崩溃", () => {
     const root = makeTmp()
     const file = join(root, "runtime", "projects.json")
