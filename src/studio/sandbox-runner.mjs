@@ -7,6 +7,7 @@
 //   sandboxRunSnapshot(sandbox, runId, since)   // 轮询用:进程状态 + 第 since 行之后的事件行(试运行和启停的记录都认)
 //   await stopSandboxRun(sandbox, runId)        // 按 PID 停止本次试运行或这次启停(杀整棵树)
 //   killSandboxTreeSync(sandbox)                // 工坊退出时在 process.on("exit") 里调,只做同步的事
+//   installSandboxSignalCleanup(sandbox, opts)  // 收到 SIGINT / SIGTERM 时同步收掉同一棵进程树,再按 130 / 143 退出
 //   startSandboxServiceOp(sandbox, action, ctx) // 启动 / 停止 / 重启沙箱服务(二期,方案 9.4):只由用户在面板上点按钮触发,同步返回
 //
 // input = { pluginRef: "ws:<工作区目录名>" | "sb:<插件 id>", entry, argsText?, timeoutSec?, confirmFor?, stages }
@@ -2463,6 +2464,55 @@ export function killSandboxTreeSync(state) {
     pids.push(pid)
   }
   return pids
+}
+
+/**
+ * 工坊进程收到 SIGINT / SIGTERM 时的同步清理(终端 Ctrl+C、启动脚本或进程管理器要求退出):
+ * 和 process.on("exit") 那条路共用 killSandboxTreeSync —— 只按 runner 记下的句柄/PID 收掉自己拉起的沙箱子进程
+ * (state.cur / state.svc / state.setup;Windows 是 taskkill /PID /T /F,其它平台按 /proc 进程树或进程组发信号),
+ * 绝不按名字杀,也不碰不在这份状态里的进程。清理完按惯例退出:SIGINT → 130,SIGTERM → 143。
+ * 只处理一次(一次性标记):handler 里 process.exit 还会再触发 process.on("exit"),调用方应把同一个一次性清理函数
+ * 通过 options.kill 传进来(工坊用 cleanupSandboxTreeOnce),这样不会重复 taskkill、也不会重复记收掉的 pid。
+ * options 只给调用方与测试注入:
+ *   proc      挂监听的对象,默认 process
+ *   kill      清理函数 (state) → 收掉的 pid 数组,默认 killSandboxTreeSync
+ *   exit      退出函数 (code) → 无,默认 proc.exit
+ *   onCleaned 清理完、退出前的回调 (sig, pids, code)(写日志用;抛错不影响退出)
+ * 返回 { handle(sig), dispose() }:handle 给测试直接触发某个信号(和真实信号走同一个一次性判断),
+ * 正式接线只用它的副作用(注册监听)。
+ */
+export function installSandboxSignalCleanup(state, options = {}) {
+  const opts = options && typeof options === "object" ? options : {}
+  const proc = opts.proc || process
+  const kill = typeof opts.kill === "function" ? opts.kill : killSandboxTreeSync
+  const exit = typeof opts.exit === "function" ? opts.exit : (code) => proc.exit(code)
+  const onCleaned = typeof opts.onCleaned === "function" ? opts.onCleaned : null
+  const codes = { SIGINT: 130, SIGTERM: 143 }
+  const listeners = {}
+  let done = false
+  const handle = (sig) => {
+    if (done || !Object.prototype.hasOwnProperty.call(codes, sig)) return false
+    done = true
+    const pids = kill(state)
+    const code = codes[sig]
+    if (onCleaned) {
+      try { onCleaned(sig, pids, code) } catch { /* 日志钩子出错不许影响退出 */ }
+    }
+    exit(code)
+    return true
+  }
+  for (const sig of Object.keys(codes)) {
+    listeners[sig] = () => { handle(sig) }
+    proc.on(sig, listeners[sig])
+  }
+  return {
+    handle,
+    dispose() {
+      for (const sig of Object.keys(listeners)) {
+        try { proc.removeListener(sig, listeners[sig]) } catch { /* 已经摘掉了 */ }
+      }
+    },
+  }
 }
 
 /** 一键部署这一步最后一条事件里的 detail(最多 500 字);没有事件(pull-forge 是纯文本)或事件不带 detail 就是 null。

@@ -101,6 +101,10 @@ type Studio = {
   /** 工作区(实例目录里的 workspace/) */
   ws: string
   out: () => string
+  /** 实例进程号(阶段 5:SIGINT / SIGTERM 用例给实例发真实信号用) */
+  pid: number
+  /** 等实例进程退出,返回退出码(超时给当时的 exitCode,可能还是 null) */
+  waitExit: (ms?: number) => Promise<number | null>
   stop: () => Promise<void>
   /** withToken:读事件行的 GET /api/sandbox/run 要带 token(与 /api/memory 同一待遇) */
   get: (path: string, withToken?: boolean) => Promise<Response>
@@ -128,6 +132,11 @@ type StudioOpts = {
   stubPullForge?: "ok" | "bad" | "fail"
   /** 预置 runtime/update/pending.json + 故意哈希不符的 payload.zip:断点续装护栏若失效只会清掉 runtime/update(不会出网/安装) */
   pendingUpdate?: boolean
+  /** 额外塞进实例进程环境的变量(阶段 5:密钥隔离用例注入短假 key / token;不读真实环境里的密钥) */
+  extraEnv?: Record<string, string>
+  /** 给实例加一个 --preload 小脚本:看到 <实例目录>/signal-trigger 文件就 process.emit 里面写的信号名
+   *  (阶段 5:SIGINT/SIGTERM 用例在 Windows 上没法真实投递信号,用它在实例进程里触发同一个监听器) */
+  preloadSignal?: boolean
 }
 
 /** 把实例里那份 src/studio/update.mjs 的 runUpdate() 换成不联网的桩:只把相位置成 testing;原函数体整个挪到 __runUpdateOriginal 后面,留着不调用。
@@ -312,7 +321,31 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
       timeoutSec: 120,
     }, null, 2) + "\n", "utf8")
 
-    const env: Record<string, string> = { ...process.env, WB_STUDIO_NOWINDOW: "1", NEKO_CORPUS_DIR: corpus }
+    const env: Record<string, string> = { ...process.env, WB_STUDIO_NOWINDOW: "1", NEKO_CORPUS_DIR: corpus, ...(opts.extraEnv || {}) }
+    let preloadArg = ""
+    if (opts.preloadSignal) {
+      // Windows 上 process.kill 会直接强杀进程、不触发 JS 信号监听:预加载脚本让实例自己 process.emit 同一个信号
+      // (走的是 wb-studio 里 process.on("SIGINT"/"SIGTERM") 注册的同一个监听器;POSIX 上测试发真实信号,不用这个文件)
+      const preload = join(dir, "signal-preload.mjs")
+      writeFileSync(preload, [
+        'import { existsSync, readFileSync, unlinkSync } from "node:fs"',
+        "const trigger = process.env.WB_TEST_SIGNAL_TRIGGER",
+        "if (trigger) {",
+        "  const t = setInterval(() => {",
+        "    if (!existsSync(trigger)) return",
+        '    let sig = ""',
+        "    try { sig = readFileSync(trigger, \"utf8\").trim() } catch {}",
+        "    if (!sig) return",
+        "    clearInterval(t)",
+        "    try { unlinkSync(trigger) } catch {}",
+        "    process.emit(sig)",
+        "  }, 25)",
+        "  t.unref?.()",
+        "}",
+      ].join("\n") + "\n", "utf8")
+      env.WB_TEST_SIGNAL_TRIGGER = join(dir, "signal-trigger")
+      preloadArg = `--preload=${preload}`
+    }
     if (opts.emptyPath) {
       const empty = join(dir, "empty-path")
       mkdirSync(empty, { recursive: true })
@@ -338,7 +371,7 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
       }
       if (!found) env[WIN ? "Path" : "PATH"] = bin
     }
-    const proc = spawn(process.execPath, [join(dir, "wb-studio.mjs")], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] })
+    const proc = spawn(process.execPath, [...(preloadArg ? [preloadArg] : []), join(dir, "wb-studio.mjs")], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] })
     child = proc
     proc.stdout?.on("data", (b) => { buf += String(b) })
     proc.stderr?.on("data", (b) => { buf += String(b) })
@@ -368,6 +401,12 @@ async function startStudio(opts: StudioOpts = {}): Promise<Studio> {
 
     return {
       base, dir, token, corpus, root, ws,
+      pid: proc.pid as number,
+      waitExit: (ms = 10000) => new Promise<number | null>((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) return resolve(proc.exitCode)
+        const timer = setTimeout(() => resolve(proc.exitCode), ms)
+        proc.once("exit", (code) => { clearTimeout(timer); resolve(code) })
+      }),
       out: () => buf,
       get: (path, withToken) => fetch(base + path, withToken ? { headers: { "x-wb-token": token } } : {}),
       post: (path, body) => fetch(base + path, {
@@ -1539,6 +1578,40 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(JSON.stringify(emoji).includes("\\ufffd"), "不该有解坏的字").toBe(false)
     }, 90000)
 
+    pyTest("5b 试运行路径密钥隔离(阶段 5):实例环境里注入短假 key / token,ws:demo 试运行子进程的环境里一个都没有(fake 抽样为 null),事件行、实例输出、studio.log、公开快照与运行历史里也没有这些假值", async () => {
+      needPython()
+      const FAKE = {
+        OPENAI_API_KEY: "sk-fake-123",
+        ZCODE_OFFICIAL_ENDPOINT_TOKEN: "fake-token-123",
+        GITHUB_TOKEN: "fake-gh-123",
+        GH_TOKEN: "fake-gh-456",
+        NEKO_API_TOKEN: "fake-neko-123",
+      }
+      const s2 = await startStudio({ sandboxConfig: { mode: "cloned" }, extraEnv: FAKE })
+      try {
+        const r = await startRun(s2, { pluginRef: "ws:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+        expect(r.status, JSON.stringify(r.json)).toBe(200)
+        const e = await pollRun(s2, r.json.run.id)
+        expect(e.snap.run.exitCode, JSON.stringify(e.lines.slice(-3))).toBe(0)
+        const last = lastRunEv(e)
+        // 前提:假 forge 确实把子进程环境抽样写进了事件(fake.PYTHONUTF8 在);密钥类抽样键一个都不该有值
+        expect(last.fake.PYTHONUTF8).toBe("1")
+        for (const k of Object.keys(FAKE)) expect(last.fake[k], `子进程环境里的 ${k} 不该有值`).toBe(null)
+        const texts = [
+          ["事件行", JSON.stringify(e.lines)],
+          ["公开快照", JSON.stringify(e.snap)],
+          ["运行历史", JSON.stringify(await (await s2.get("/api/sandbox/history")).json())],
+          ["实例输出", s2.out()],
+          ["studio.log", readFileSync(join(s2.dir, "runtime", "studio.log"), "utf8")],
+        ] as const
+        for (const [label, text] of texts) {
+          for (const v of Object.values(FAKE)) expect(text, `${label} 里不该有假密钥 ${v}`).not.toContain(v)
+        }
+        // 实例目录里的文件也不该有这些假值
+        for (const v of Object.values(FAKE)) expect(filesContaining(s2.dir, v), `实例目录里不该有假密钥 ${v}`).toEqual([])
+      } finally { await settle(s2); await s2.stop() }
+    }, 120000)
+
     pyTest("6 一次性确认:退 20 → 不带 confirmFor 再跑仍是 20、argv 里没有 --yes;带 confirmFor 才有 --yes 且只能用一次", async () => {
       const body = { pluginRef: "sb:demo", entry: "case.exit20", argsText: '{"a":1}' }
       const r1 = await startRun(s, body)
@@ -2165,6 +2238,60 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     }, 30000)
   })
 
+  // ------------------------------------------------ 阶段 5:工坊收到 SIGINT / SIGTERM 时收掉自己拉起的沙箱进程树
+  describe("阶段 5:工坊收到 SIGINT / SIGTERM 时收掉自己拉起的沙箱进程树", () => {
+    const waitDeadIn = async (pid: number, ms = 6000) => {
+      const deadline = Date.now() + ms
+      while (pidAlive(pid) && Date.now() < deadline) await sleep(50)
+      return !pidAlive(pid)
+    }
+    pyTest("S1 工坊收到 SIGINT / SIGTERM:正在试运行的假 forge 进程树(父进程 + 它拉起的子进程)被同步收掉,不相关进程不受影响,实例按 130 / 143 退出、studio.pid 摘掉、studio.log 只记一次收掉的 pid", async () => {
+      needPython()
+      for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+        const st = await startStudio({ sandboxConfig: { mode: "cloned" }, preloadSignal: true })
+        // 不相关进程:不是这个工坊拉起的,也不在 runner 的记录里;清理只按 runner 记下的句柄/PID,不该碰它
+        const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true })
+        let pids: Rec = { parent: null, child: null }
+        try {
+          const r = await startRun(st, { pluginRef: "ws:demo", entry: "case.tree", argsText: "", timeoutSec: 60 })
+          expect(r.status, JSON.stringify(r.json)).toBe(200)
+          const runId = r.json.run.id as string
+          const treeFile = join(st.root, "fake-tree.json")
+          const deadline = Date.now() + 20000
+          while (!existsSync(treeFile) && Date.now() < deadline) await sleep(50)
+          expect(existsSync(treeFile), `${sig}:假 forge 没把 case.tree 的进程树起起来。实例输出:\n` + st.out().slice(-1500)).toBe(true)
+          pids = JSON.parse(readFileSync(treeFile, "utf8"))
+          // 前提:这次试运行还在跑,父进程与子进程都活着;不相关进程也活着
+          const live = await pollRun(st, runId, (snap) => snap.run.alive, 5000)
+          expect(live.snap.run.alive, `${sig}:发信号前试运行应该还在跑`).toBe(true)
+          expect(pidAlive(pids.parent), `${sig}:父进程发信号前活着`).toBe(true)
+          expect(pidAlive(pids.child), `${sig}:子进程发信号前活着`).toBe(true)
+          expect(pidAlive(unrelated.pid), `${sig}:不相关进程发信号前活着`).toBe(true)
+          const logFile = join(st.dir, "runtime", "studio.log")
+          const logBefore = readFileSync(logFile, "utf8").length
+          // POSIX 上发真实信号;Windows 上 process.kill 会直接强杀、不触发 JS 监听,由预加载脚本在实例进程里 process.emit 同一个信号
+          if (WIN) writeFileSync(join(st.dir, "signal-trigger"), sig, "utf8")
+          else process.kill(st.pid, sig)
+          const exitCode = await st.waitExit(15000)
+          expect(exitCode, `${sig}:实例退出码。实例输出:\n` + st.out().slice(-1500)).toBe(code)
+          expect(await waitDeadIn(pids.parent), `${sig}:父进程应被收掉`).toBe(true)
+          expect(await waitDeadIn(pids.child), `${sig}:假 forge 拉起的子进程应被收掉`).toBe(true)
+          expect(pidAlive(unrelated.pid), `${sig}:不相关进程不该被收掉`).toBe(true)
+          expect(existsSync(join(st.dir, "runtime", "studio.pid")), `${sig}:退出时 studio.pid 应摘掉`).toBe(false)
+          const fresh = readFileSync(logFile, "utf8").slice(logBefore)
+          expect(fresh, `${sig}:日志里应写明收到信号`).toContain(`studio 收到 ${sig},退出 code=${code}`)
+          expect(fresh.match(/已收掉试运行、启停或安装部署的进程 pid=/g)?.length, `${sig}:收掉的 pid 只记一次`).toBe(1)
+          expect(fresh, `${sig}:日志里带着父进程号`).toContain(`pid=${pids.parent}`)
+        } finally {
+          await settle(st)
+          await st.stop()
+          for (const p of [pids.parent, pids.child, unrelated.pid]) if (pidAlive(p)) killPid(p as number)
+          await waitDeadIn(unrelated.pid as number, 4000)
+        }
+      }
+    }, 180000)
+  })
+
   // ------------------------------------------------ 页面自己的逻辑:主页里那一段脚本放进替身 DOM 里跑,后端是真的
   describe("页面:主页里那段脚本在替身 DOM 里跑(评审之后补的)", () => {
     let s: Studio
@@ -2201,6 +2328,39 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(t).toContain("只带了前 8 条的标签")
       expect(t).not.toMatch(/export 里有 8 条/)
     }, 60000)
+
+    pyTest("17b 结果卡固定文案(阶段 5):「推送和 LLM 工具不在试运行范围」在跑通与没跑通的结果卡上都有(纯文本一行),运行中的卡、确认卡、一键部署的卡没有", async () => {
+      // 跑通的结果卡
+      const w = await open()
+      await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit0", argsText: "", timeoutSec: 60 })
+      await drain(w)
+      expect(text(w.els.sbCard)).toContain("跑通了")
+      const scopeLine = w.els.sbCard.all().find((e) => e.className === "sb-card-s" && text(e) === "推送和 LLM 工具不在试运行范围")
+      expect(scopeLine, "结果卡上应有一行固定文案").toBeTruthy()
+      expect(scopeLine!.tagName).toBe("div")
+      // 没跑通的结果卡也有
+      const w2 = await open()
+      await w2.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit10", argsText: "", timeoutSec: 60 })
+      await drain(w2)
+      expect(text(w2.els.sbCard)).toContain("没跑通:插件代码有问题(退出码 10)")
+      expect(w2.els.sbCard.all().filter((e) => e.className === "sb-card-s" && text(e) === "推送和 LLM 工具不在试运行范围")).toHaveLength(1)
+      // 确认卡(退 20)不是结果卡:没有这一行
+      const w3 = await open()
+      await w3.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit20", argsText: "", timeoutSec: 60 })
+      await drain(w3)
+      expect(text(w3.els.sbCard)).toContain("试运行保护")
+      expect(text(w3.els.sbCard)).not.toContain("推送和 LLM 工具不在试运行范围")
+      // 一键部署那一块(不是试运行结果卡):没有这一行
+      expect(text(w3.els.sbSetup)).not.toContain("推送和 LLM 工具不在试运行范围")
+      // 运行中的卡:没有这一行(固定文案只在结果卡上)
+      const w4 = await open()
+      await w4.inst.sbStart({ pluginRef: "ws:demo", entry: "case.hang", argsText: "", timeoutSec: 60 })
+      try {
+        await tick(w4, 3)
+        expect(text(w4.els.sbCard)).toContain("正在试运行")
+        expect(text(w4.els.sbCard)).not.toContain("推送和 LLM 工具不在试运行范围")
+      } finally { await settle(s) }
+    }, 120000)
 
     pyTest("18 服务起来了但插件没在跑:宿主里没列出 → 退 10、总结事件没有 data;登记了但没在跑(宿主 0.9.1)→ 第 6 步照样过,真调后宿主回 NOT_READY、退 13;auto_start 那一句按 plugin.toml 说话", async () => {
       // 宿主 0.9.1 的 /plugin/status 给的是状态对象:forge「状态不对就停在第 6 步」那一支只在插件没列出时走得到
@@ -3535,6 +3695,64 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       } finally { await settle(s2); await s2.stop() }
     }, 120000)
 
+    pyTest("33p3 退出码 13「插件在宿主里没在跑/启动就崩了」(阶段 5):ws:demo3 的 case.exit13notrunning 卡上也有「让 AI 帮我修」,点了先出预览、不写输入框、不发请求;预览有提醒,正文里 NOT_READY 的说明原文和密钥类内容已脱敏(假 OPENAI_API_KEY / TOKEN 换成 <已隐去>),只有点「放进输入框(不发送)」才写进输入框", async () => {
+      needPython()
+      // 实例里补一份把假密钥写进 NOT_READY 报错原文的假 forge(不动仓库里的夹具文件);插件 demo3 显式写 auto_start = false
+      const s2 = await startStudio({ sandboxConfig: { mode: "cloned" } })
+      try {
+        makePlugin(join(s2.ws, "demo3"), "demo3", "demo3.echo", false)
+        const anchor = '    message = f"Plugin \'{args.plugin}\' is registered but not running"'
+        const src = fakeSource()
+        expect(src, "假 forge 里有 NOT_READY 的 message 那一行").toContain(anchor)
+        swapForge(s2, src.replace(anchor, '    message = f"Plugin \'{args.plugin}\' is registered but not running (OPENAI_API_KEY=sk-fake-123 TOKEN=fake-token-123)"'))
+        const html2 = await (await s2.get("/")).text()
+        const w = pageWorld(html2, s2)
+        await w.inst.sbOpen(); await tick(w, 2)
+        w.els.t.value = ""
+        await w.inst.sbStart({ pluginRef: "ws:demo3", entry: "case.exit13notrunning", argsText: "", timeoutSec: 60 })
+        await drain(w)
+        const v = judgeSandboxRun(w.inst.state, w.inst.run)
+        expect([v.id, v.exitCode, v.pluginNotRunning]).toEqual(["failed", 13, true])
+        expect(v.reason.raw).toBe("NOT_READY")
+        // 前提:事件原文里确实有这些假密钥(结果卡照旧显示原文);按钮在,且没点之前输入框没被写、没发过任务
+        expect(String(v.detail)).toContain("OPENAI_API_KEY=sk-fake-123")
+        expect(String(v.detail)).toContain("TOKEN=fake-token-123")
+        expect(text(w.els.sbCard)).toContain("NOT_READY(插件没就绪)")
+        expect(fixBtn(w), "退出码 13 插件没在跑的卡上要有「让 AI 帮我修」").toBeTruthy()
+        expect([fixBtn(w)!.disabled, fixBtn(w)!.className, fixBtn(w)!.title]).toEqual([false, "ghost", ""])
+        expect(w.els.t.value, "点击之前输入框没被动过").toBe("")
+        expect(posted(w)).toEqual([{ url: "/api/sandbox/run", method: "POST" }])
+        expect(w.requests.some((x) => x.url.startsWith("/api/task"))).toBe(false)
+        // 点按钮:只出预览;输入框仍是空的,没有发任务、没有新请求
+        fixBtn(w)!.onclick!()
+        expect(w.els.sbPreview.style.display).toBe("")
+        expect(w.els.t.value, "只出预览,不写输入框").toBe("")
+        expect(posted(w)).toEqual([{ url: "/api/sandbox/run", method: "POST" }])
+        expect(w.requests.some((x) => x.url.startsWith("/api/task"))).toBe(false)
+        // 预览:有提醒(固定的第一句、说明原文那句、读日志那句、固定的最后一句)
+        expect(reproNotes(w)).toEqual([FIX_FIRST, BOTH, FIX_DETAIL, FIX_LOG, FIX_LAST])
+        // 正文:退出码 13、归因 sandbox、原因标签 NOT_READY、说明原文里的假密钥已脱敏,没有明文假密钥
+        const body = reproText(w)!
+        const rows = body.split("\n")
+        expect(rows.slice(0, 6)).toEqual([FIX_HEAD, "插件:ws:demo3(id demo3;工作区里的 demo3 文件夹)" + OWN, "入口:case.exit13notrunning" + OWN, "退出码:13", "归因:sandbox", "原因标签:NOT_READY(插件没就绪)"])
+        expect(rows[6]).toBe(DETAIL_HEAD)
+        expect(rows[7]).toBe('"""')
+        expect(rows[8]).toContain("Plugin 'demo3' is registered but not running")
+        expect(rows[8]).toContain("OPENAI_API_KEY=<已隐去>")
+        expect(rows[8]).toContain("TOKEN=<已隐去>")
+        expect(rows[8]).not.toContain("sk-fake-123")
+        expect(rows[8]).not.toContain("fake-token-123")
+        expect(rows[9]).toBe('"""')
+        expect(rows.slice(10)).toEqual([`日志路径:${v.privacy.logPath}`, ONLY_LOG, ASK_LOG])
+        // 只有点「放进输入框(不发送)」才写进输入框;仍不发任务
+        fixPlaceBtn(w)!.onclick!()
+        expect(w.els.t.value).toBe(body)
+        expect(posted(w)).toEqual([{ url: "/api/sandbox/run", method: "POST" }])
+        expect(w.requests.some((x) => x.url.startsWith("/api/task"))).toBe(false)
+        expect(text(w.els.sbMsg)).toBe(FIX_PLACED)
+      } finally { await settle(s2); await s2.stop() }
+    }, 120000)
+
     pyTest("33q 让 AI 帮我修(说明原文里回显了参数值,ws:demo 的 case.detailecho):不刷新时预览正文里没有参数值、换成了占位,说明原文那句说的是换过了,放进输入框的也就是这一段;刷新页面之后没法核,说明原文整段没有带,那句如实说;实例目录里没有参数值", async () => {
       needPython()
       const ARG = "参数哨兵-33q-7Q"
@@ -3801,9 +4019,9 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       }
     }, 180000)
 
-    /** 结论对象的形状:出不出按钮只看结论 id、事件里的退出码,和当前这次试运行的插件引用(别的键用不到) */
-    const verdictShape = (id: string, exitCode: number | null): Rec => ({ id, exitCode })
-    pyTest("33u 什么时候出「让 AI 帮我修」(直接问页面那一个判断):没跑通的卡里只有退出码 10、11、14,加上事件流没走完的卡;其余结论(跑通、等你确认、退出码 12 / 13 / 16 / 0 / 17 / 20、等太久被停、已停止、没法下结论、准备动作没成功、脚本没起来、进行中)都不出;给工作区插件(ws: 开头)和已关联外部插件(ext: 开头),沙箱里已有的插件(sb: 开头)不出", async () => {
+    /** 结论对象的形状:出不出按钮看结论 id、事件里的退出码、以及退出码 13 时判定模块标的 pluginNotRunning(别的键用不到) */
+    const verdictShape = (id: string, exitCode: number | null, pluginNotRunning = false): Rec => ({ id, exitCode, pluginNotRunning })
+    pyTest("33u 什么时候出「让 AI 帮我修」(直接问页面那一个判断):没跑通的卡里只有退出码 10、11、14 和「插件在宿主里没在跑/启动就崩了」的 13(v.pluginNotRunning 为真),加上事件流没走完的卡;其余结论(跑通、等你确认、退出码 12 / 环境类 13 / 16 / 0 / 17 / 20、等太久被停、已停止、没法下结论、准备动作没成功、脚本没起来、进行中)都不出;给工作区插件(ws: 开头)和已关联外部插件(ext: 开头),沙箱里已有的插件(sb: 开头)不出", async () => {
       needPython()
       // 已关联外部插件(ext:,K16):关联一个本机插件目录,跑一次退 10 的剧本
       const extDir = join(s.dir, "u33-ext-alpha")
@@ -3813,8 +4031,8 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect([lr.status, lj.ok], JSON.stringify(lj)).toEqual([200, true])
       const extRef = `ext:${String(lj.item.slug)}`
       try {
-        const yes: [string, number | null][] = [["failed", 10], ["failed", 11], ["failed", 14], ["incomplete", null]]
-        const no: [string, number | null][] = [["passed", 0], ["confirm_required", 20], ["failed", 12], ["failed", 13], ["failed", 16], ["failed", 0], ["failed", 17], ["failed", 20],
+        const yes: [string, number | null, boolean?][] = [["failed", 10], ["failed", 11], ["failed", 14], ["failed", 13, true], ["incomplete", null]]
+        const no: [string, number | null, boolean?][] = [["passed", 0], ["confirm_required", 20], ["failed", 12], ["failed", 13, false], ["failed", 13], ["failed", 16], ["failed", 0], ["failed", 17], ["failed", 20],
           ["failed", null], ["inconclusive", 13], ["timed_out", null], ["stopped", null], ["prep_failed", 10], ["spawn_failed", null], ["running", null]]
         const refs: [string, boolean][] = [["ws:demo", true], [extRef, true], ["sb:demo", false]]
         for (const [pluginRef, offered] of refs) {
@@ -3822,8 +4040,8 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
           await w.inst.sbStart({ pluginRef, entry: "case.exit10", argsText: "", timeoutSec: 60 })
           await drain(w)
           expect((w.inst.run as Rec).pluginRef, "前提:当前这次试运行的插件引用").toBe(pluginRef)
-          for (const [id, code] of yes) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(offered)
-          for (const [id, code] of no) expect(w.inst.sbFixOffered(verdictShape(id, code)), `${pluginRef} ${id} ${code}`).toBe(false)
+          for (const [id, code, pnr] of yes) expect(w.inst.sbFixOffered(verdictShape(id, code, pnr)), `${pluginRef} ${id} ${code} ${pnr}`).toBe(offered)
+          for (const [id, code, pnr] of no) expect(w.inst.sbFixOffered(verdictShape(id, code, pnr)), `${pluginRef} ${id} ${code} ${pnr}`).toBe(false)
         }
       } finally { await s.post("/api/projects/unlink", { slug: lj.item.slug }) }
     }, 90000)

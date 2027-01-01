@@ -89,11 +89,17 @@ const seen = (o) => ({
     // 隔离端口(阶段 1):由工坊现挑的两个空闲回环端口,父环境里的同名值不该原样到这里
     NEKO_ZMQ_AGENT_PUSH_PORT: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
     NEKO_MAIN_SERVER_PORT: process.env.NEKO_MAIN_SERVER_PORT ?? null,
+    // 密钥类变量(阶段 5):父环境里的假 key / token 不该出现在试运行子进程的环境里;没传就是 null
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+    ZCODE_OFFICIAL_ENDPOINT_TOKEN: process.env.ZCODE_OFFICIAL_ENDPOINT_TOKEN ?? null,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+    GH_TOKEN: process.env.GH_TOKEN ?? null,
+    NEKO_API_TOKEN: process.env.NEKO_API_TOKEN ?? null,
   },
 })
 
 /** 一键安装部署四个子命令(doctor / prepare / sync / install)收到的命令行与环境(抽样)。
- *  单独一份:安装部署额外抽样网络配置等,试运行用例钉的是 seen().env 的六个键(sandbox-runner.test.ts:468)。 */
+ *  单独一份:安装部署额外抽样网络配置等,试运行用例钉的是 seen().env 的键(含两个隔离端口与密钥类抽样键;见 sandbox-runner.test.ts)。 */
 const seenSetup = (o) => ({
   script: SELF,
   cmd: o.cmd,

@@ -27,7 +27,7 @@ import { loadConfig } from "./src/studio/config.mjs"
 // 试运行沙箱:核对 forge、起进程、切行、按 PID 杀树都在 runner 里;状态由本文件持有后传进去。
 // startSandboxServiceOp(二期,方案 9.4)只在下面那一条 POST /api/sandbox/service 里调:启停沙箱服务只由用户点按钮触发
 import {
-  bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, killSandboxTreeSync, locateSandboxScript, probeSandboxEnvSync,
+  bundledGitDir, checkSandboxForge, createSandboxState, findOnPath, installSandboxSignalCleanup, killSandboxTreeSync, locateSandboxScript, probeSandboxEnvSync,
   publicSandboxRun, quoteCmdArg, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxCommandLines,
   sandboxPullTools, sandboxRepoReady, sandboxRunSnapshot, sandboxSetupDiagnostics, sandboxSetupStatus, startSandboxRunAsync,
   startSandboxServiceOp, startSandboxSetup, stopSandboxRun, WS_DIR_RE,
@@ -2253,6 +2253,14 @@ function clearApprovals(reason) {
 // 最近一次启停沙箱服务的记录(二期,方案 9.4:启动 / 停止 / 重启,只有用户点按钮才开始),都只在内存里:不进配置、不落盘、不进会话,
 // 不进运行历史,工坊重启即清空。状态由本文件持有后传进 runner(src/studio/README.md 的拆分原则:搬出去的模块不导出可变单例)。
 const sandboxState = createSandboxState()
+/** 退出路径(process.on("exit")、窗口关闭、SIGINT / SIGTERM)共用的一次性清理:信号 handler 里 process.exit 会再触发
+ *  exit 监听,用同一个标记保证只收一次进程树、日志里只记一次收掉的 pid。只收 runner 记下的自有子进程。 */
+let sandboxTreeCleaned = false
+function cleanupSandboxTreeOnce() {
+  if (sandboxTreeCleaned) return []
+  sandboxTreeCleaned = true
+  return killSandboxTreeSync(sandboxState)
+}
 // 参数预设(二期,方案 9.3)的文件:工坊根下的 runtime/sandbox-presets.json,挨着 settings.json、apis.json、user-memory.json。
 // 这是二期里唯一按方案明文把参数值落盘的地方(明文):界面上常驻一句提醒,读它的接口要 token,路由里不打任何日志。
 // 路径只在这儿定,预设模块自己不存状态(src/studio/sandbox-presets.mjs)
@@ -4998,12 +5006,22 @@ const boot = async () => {
     process.on("exit", (code) => {
       // 试运行、启停沙箱服务或一键安装部署还在跑的话,在退出前同步收掉它的进程树,别留下没人管的 sandbox.py(方案 6.6)。
       // 用任务管理器强杀工坊时没有任何回调会跑,这条路管不到;面板上的停止按钮才是主要手段
-      const sbKilled = killSandboxTreeSync(sandboxState)
+      const sbKilled = cleanupSandboxTreeOnce()
       // 自己的进程号摘掉(被强杀时摘不到也不碍事:安装器会先核对这个号码还在不在、跑的是不是本文件夹里的程序)
       clearStudioPid()
       try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 退出 code=${code}${sbKilled.length ? ` 已收掉试运行、启停或安装部署的进程 pid=${sbKilled.join(",")}` : ""}\n`) } catch {}
     })
   } catch {}
+  // 收到 SIGINT / SIGTERM(终端 Ctrl+C、启动脚本或进程管理器要求退出)时同样先同步收掉沙箱进程树,再按惯例退出
+  // (SIGINT→130、SIGTERM→143)。只按 runner 记下的句柄/PID 收自己拉起的子进程(见 installSandboxSignalCleanup),不按名字杀;
+  // 和 exit 监听共用一次性清理标记,handler 里的 process.exit 不会再触发一遍 taskkill 或重复记收掉的 pid
+  installSandboxSignalCleanup(sandboxState, {
+    kill: cleanupSandboxTreeOnce,
+    onCleaned: (sig, pids, code) => {
+      clearStudioPid()
+      try { appendFileSync(join(__dirname, "runtime", "studio.log"), `[${new Date().toISOString()}] studio 收到 ${sig},退出 code=${code}${pids.length ? ` 已收掉试运行、启停或安装部署的进程 pid=${pids.join(",")}` : ""}\n`) } catch {}
+    },
+  })
   try {
     const mounted = ensureWorkspaceSkills()
     if (mounted.length) console.log(`[wb-studio] 技能已挂载到工作区: ${mounted.join(", ")}`)
@@ -5186,7 +5204,7 @@ function openWorkshopWindow(url) {
       console.log("[wb-studio] 工坊窗口已关闭,正在安全退出…")
       try { if (existsSync(STUDIO_LOCK)) require("node:fs").unlinkSync(STUDIO_LOCK) } catch {}
       // 试运行、启停沙箱服务或一键安装部署进行中的话先同步收掉它的进程树(方案 6.6):process.exit 之后除了 exit 事件什么都不再跑
-      const sbKilled = killSandboxTreeSync(sandboxState)
+      const sbKilled = cleanupSandboxTreeOnce()
       if (sbKilled.length) console.log(`[wb-studio] 窗口关闭,已收掉试运行、启停或安装部署的进程 pid=${sbKilled.join(",")}`)
       stopEngine()
       process.exit(0)

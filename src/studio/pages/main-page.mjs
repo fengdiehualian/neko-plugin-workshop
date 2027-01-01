@@ -3715,6 +3715,8 @@ function sbAutoStartText(v,tgt){
   if(dry.state==='failed')return 'plugin.toml 里 auto_start 是 false:干装载不把显式的 false 当问题,这次没过是别的原因,看上面干装载的说明。';
   return 'plugin.toml 里 auto_start 是 '+raw+':这次没走到启动宿主、调用入口那一步,和这次失败无关。';
 }
+/** 试运行结果卡上的固定一句(和这次结果无关):说清试运行不覆盖的范围,纯文本,不是事件里的数据。 */
+const SB_SCOPE_NOTE='推送和 LLM 工具不在试运行范围';
 function sbRenderCard(v){
   sbEmpty(sbCard);sbShow(sbCard,true);sbTickEl=null;
   if(v.id==='running'){
@@ -3736,6 +3738,8 @@ function sbRenderCard(v){
   if(v.id==='confirm_required')sbPut(card,'div','sb-card-s ink','已收起确认:这次没有调用入口。想继续就点「再跑一次」,会重新弹出确认。');
   const next=sbNextText(v);
   if(next)sbPut(card,'div','sb-card-s ink',next);
+  // 试运行范围的固定说明(结果卡都有;运行中的卡、确认卡、一键部署的卡不经过这里)
+  sbPut(card,'div','sb-card-s',SB_SCOPE_NOTE);
   // 盲区提示(guard 有盲区、扫描失败/未完成):结果卡上也明说结论只覆盖已分析部分,不单独留一句「未发现」
   const blindNote=sbMod.sandboxBlindHint(v);
   if(blindNote)sbPut(card,'div','sb-card-s ink',blindNote);
@@ -4455,11 +4459,13 @@ const SB_FIX_BUSY='哈基米正在做任务,等它结束再来。';
 const SB_FIX_BUSY_NOTE='⚠ 哈基米正在做任务,等它结束再来:「放进输入框(不发送)」现在是灰的。';
 const SB_FIX_PLACED='✅ 已放进下面的输入框,没有发送:关掉设置面板就能看到。';
 const SB_FIX_DUP='⚠ 输入框里已经有一段「请帮我修插件」的话了,工坊没有再放一段(两段一起发出去,哈基米会当成两件事)。要换成这一次的,先把输入框里原来那段删掉,再点一次。';
-/** 这张结果卡给不给「让 AI 帮我修」:没跑通的(退出码 10、11、14)和事件流没走完的卡,并且是工作区插件(ws:)或已关联外部插件(ext:)(源码在本机,哈基米改得到)。
+/** 这张结果卡给不给「让 AI 帮我修」:没跑通的(退出码 10、11、14)和事件流没走完的卡,以及退出码 13 里「插件在宿主里没在跑/启动就崩了」
+ *  的那一种(v.pluginNotRunning:原因标签 NOT_READY / PLUGIN_NOT_RUNNING / PLUGIN_CRASHED,判定模块标出来的;环境类的 13 不给),
+ *  并且是工作区插件(ws:)或已关联外部插件(ext:)(源码在本机,哈基米改得到)。
  *  沙箱里已有的插件(sb:)不给:它的源码不在工作区/已关联目录里(在沙箱里的源码目录下),哈基米改不到。等太久被停的卡不给(方案 9.5 的清单里没有它);
  *  「等你确认」那张不算没跑通,也不给。 */
 function sbFixOffered(v){
-  const hit=(v.id==='failed'&&(v.exitCode===10||v.exitCode===11||v.exitCode===14))||v.id==='incomplete';
+  const hit=(v.id==='failed'&&(v.exitCode===10||v.exitCode===11||v.exitCode===14||(v.exitCode===13&&v.pluginNotRunning===true)))||v.id==='incomplete';
   return hit&&!!(sbRun&&typeof sbRun.pluginRef==='string'&&(sbRun.pluginRef.indexOf('ws:')===0||sbRun.pluginRef.indexOf('ext:')===0));
 }
 /** 哈基米是不是正在做任务:看主页的发送按钮(「开工!」)灰没灰。主页那个变量只在这个小函数里读(别的函数里有同名的局部变量,会把它遮住);

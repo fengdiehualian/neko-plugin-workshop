@@ -18,8 +18,9 @@ guard_assessment、_guard_blind_hint）是原样照搬，所以 detail 原文、
 
 **做什么、不做什么**
 - run：按入口 id 选剧本，往 stdout 一行一条吐事件，进程退出码等于最后一条事件的 exit_code。
-  不写盘、不起进程、不发请求；也不看沙箱里有没有这个插件（剧本只由入口 id 定；只有 case.marker
-  另看沙箱根里的 run-fail / run-hang 两个标记，见「标记文件」）。
+  不写盘、不发请求；也不看沙箱里有没有这个插件（剧本只由入口 id 定；只有 case.marker
+  另看沙箱根里的 run-fail / run-hang 两个标记，见「标记文件」）。只有 case.tree 会起一个子进程
+  （给「工坊收到 SIGINT / SIGTERM 时收掉整棵进程树」的用例用）。
 - plugin-add：真的把 --src 复制到 <仓库目录>/plugin/plugins/<id>/。仓库目录取 <ROOT>/config.json
   的 repo，没有这个键就是 <ROOT>/repo（sandbox.py:64-67）。只写沙箱根以内：config.json 把 repo
   指到沙箱根外面时退 2，不像真脚本那样照写。
@@ -28,7 +29,8 @@ guard_assessment、_guard_blind_hint）是原样照搬，所以 detail 原文、
   不挑端口。先往沙箱根写 fake-start-called（自己的进程号），再写 sandbox.json（七个键同真脚本，sandbox.py:768-770；
   端口读 <ROOT>/fake-port 里的整数、没有就写 43117），日志路径只拼出来、不建文件。沙箱根里没有 config.json
   就退 2（真脚本是找不到 plugin/user_plugin_server.py 时退 2）；面板自己按 config.json 判、先于起进程。
-- 从不联网，从不起子进程。写盘只有三处：plugin-add 的复制、start 写调用标记与 sandbox.json、stop 删 sandbox.json。
+- 从不联网，从不起子进程（唯一例外是 case.tree 起一个长命子进程，见剧本表）。写盘只有三处：plugin-add 的复制、
+  start 写调用标记与 sandbox.json、stop 删 sandbox.json（case.tree 另写 fake-tree.json）。
 - run 不写 sandbox.json（真脚本起完宿主会写）。所以面板的「停止沙箱服务」阶段，只在测试自己
   往沙箱根放了 sandbox.json 之后才会出现；放了之后，pid 不是数字就得到方案 S39 那条 fail 事件。
 
@@ -79,6 +81,8 @@ guard_assessment、_guard_blind_hint）是原样照搬，所以 detail 原文、
   case.emoji         跑通，export.result 里有中文和 emoji → 0
   case.echoargs      跑通，最后一条 run 事件带 fake.args_raw（参数往返）→ 0
   case.hang          打完 4 行睡 60 秒再接着跑完（给按 PID 停止用）→ 0
+  case.tree          打完 4 行（guard 之后）睡 60 秒；起一个长命子进程，把父进程与子进程的 pid 写进
+                    <ROOT>/fake-tree.json（给「工坊收到 SIGINT / SIGTERM 时收掉整棵进程树」的用例）→ 0
   case.slow          打完 4 行停 3 秒再接着跑完（给「运行中」截图用）→ 0
   case.exit0hang     跟 exit0 一样跑通，但总结事件发出去之后睡 60 秒才退（停止落在这段里：结果已经是这一次的，
                     进程却是被结束的）→ 0
@@ -128,6 +132,8 @@ auto_start = false；没写的配「干装载失败」的剧本（case.exit10dry
   fake.flags       argv 里出现过的开关名，按出现顺序，不带任何取值。
   fake.argv        去掉 --args 取值之后的 argv：那一项换成占位符，--args=… 与缩写同样处理。
   fake.PYTHONUTF8  环境变量 PYTHONUTF8 的原值；没设是 null。
+  fake.<密钥类变量名>  下面 REPORT_ENV_KEYS 里的每个变量在子进程环境里的原值（没传是 null）：给「试运行路径不把父进程的
+                    假 API key / token 递给子进程」的用例断言。
   fake.args_raw    只在 case.echoargs 的最后一条 run 事件上：收到的 --args 原文，没有解析。
 stdout 的编码这里不兜底，和真脚本一样：没设 PYTHONUTF8 时按本机代码页输出，带 emoji 的那一行
 会 UnicodeEncodeError、退 1。要 UTF-8 由调用方设环境变量。
@@ -149,6 +155,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -181,6 +188,8 @@ REQUIRED_MARK = "降级模式证明不了能不能真的 import"   # dry_load.py
 
 # ---------------------------------------------------------------- 假脚本自己的约定
 REPORT_KEY = "fake"                      # 事件里唯一多出来的顶层键，排在最后
+# 试运行子进程环境里的密钥类抽样键（阶段 5）：父环境里的假 key / token 不该传到试运行子进程；没传就是 null
+REPORT_ENV_KEYS = ["OPENAI_API_KEY", "ZCODE_OFFICIAL_ENDPOINT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "NEKO_API_TOKEN"]
 ARGS_REDACTED = "<--args 的值已略去>"     # argv 回报里顶替 --args 取值的占位
 FAIL_PLUGIN_ADD = "fail-plugin-add"      # 沙箱根里有它：plugin-add 退 2
 STOP_NOCONFIRM = "stop-noconfirm"        # 沙箱根里有它：stop 发 ok、不删 sandbox.json
@@ -367,6 +376,7 @@ def _report(argv) -> dict:
     argv：去掉 --args 取值之后的 argv。argparse 认缩写，--a、--ar、--args=… 都算 --args
     （sandbox.py:3071 的 default 写法），所以按「-- 后面是不是 args 的开头」认，取值一概不进事件。
     PYTHONUTF8：环境变量的原值，没设是 None（JSON 里是 null）。
+    REPORT_ENV_KEYS 里的密钥类变量：同样记原值（没传是 None），给「试运行不把假 key / token 递给子进程」的用例断言。
     """
     flags, redacted, skip = [], [], False
     for tok in argv:
@@ -385,7 +395,8 @@ def _report(argv) -> dict:
                 redacted[-1] = name + "=" + ARGS_REDACTED
             else:
                 skip = True
-    return {"flags": flags, "argv": redacted, "PYTHONUTF8": os.environ.get("PYTHONUTF8")}
+    return {"flags": flags, "argv": redacted, "PYTHONUTF8": os.environ.get("PYTHONUTF8"),
+            **{k: os.environ.get(k) for k in REPORT_ENV_KEYS}}
 
 
 def _read_const(path: Path, name: str):                    # sandbox.py:1278-1285
@@ -1087,6 +1098,9 @@ CASES = {
     "case.echoargs": _case(echo_args=True),
     # guard 排在 dry_load 之前（新 forge）：停在 guard 扫描之前就是打完 guard 之前那一行（install）睡
     "case.hang": _case(pause=("guard", 60.0)),
+    # 阶段 5:起一个长命子进程（照 forge 起宿主那样是父进程的子进程），把两个 pid 写进 fake-tree.json 后挂着；
+    # 给「工坊收到 SIGINT / SIGTERM 时收掉整棵进程树」的用例
+    "case.tree": _case(pause=("guard", 60.0), tree=True),
     "case.slow": _case(pause=("guard", 3.0)),
     # 总结事件发出去了、进程不马上退:面板的「停止」落在这段里时,结果卡是这一次的结果,进程却是被结束的
     "case.exit0hang": _case(pause_final=60.0),
@@ -1380,6 +1394,12 @@ def cmd_run(args):
         # 对应 sandbox.py 没接住的 Python 异常：traceback 进 stderr、退 1、stdout 一行都没有
         raise RuntimeError("case.empty：模拟 sandbox.py 里没被接住的异常")
     ev.repro = collect_repro(repo, args.plugin, case.get("real_repro", False))
+    if case.get("tree"):
+        # 阶段 5：起一个长命子进程（假沙箱不起真宿主，只起一个子进程），父进程与子进程的 pid 写进 <ROOT>/fake-tree.json
+        tree_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(25)"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (root / "fake-tree.json").write_text(
+            json.dumps({"parent": os.getpid(), "child": tree_child.pid}), encoding="utf-8")
     t_all = time.monotonic()
 
     def after(name):

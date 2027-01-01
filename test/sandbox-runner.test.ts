@@ -8,7 +8,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { addLinkedProject, removeLinkedProject } from "../src/studio/projects.mjs"
 import {
-  ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, killSandboxTreeSync,
+  ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, installSandboxSignalCleanup, killSandboxTreeSync,
   locateSandboxScript, normalizeSandboxArgs, pathsOverlap, pickSandboxIsolatedPorts, probeSandboxEnv, publicSandboxRun, quoteCmdArg,
   readForgePin, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxArgKeys, sandboxChildEnv, sandboxCommandLines,
   sandboxRunSnapshot, startSandboxRun, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
@@ -504,18 +504,76 @@ describe("runner:命令行与环境变量(方案 6.2)", () => {
       const ports = isolatedPortsOf(got)
       expect(String(ports.push)).not.toBe("48962")
       expect(String(ports.main)).not.toBe("48911")
-      // 除两个隔离端口外,其余键和以前逐字一致(白名单 + PYTHON* 三项 + PYTHONPATH: null 这个抽样槽)
+      // 除两个隔离端口外,其余键和以前逐字一致(白名单 + PYTHON* 三项 + PYTHONPATH: null 这个抽样槽 + 阶段 5 的五个密钥抽样键)
       const { NEKO_ZMQ_AGENT_PUSH_PORT: _push, NEKO_MAIN_SERVER_PORT: _main, ...rest } = got
       expect(rest).toEqual({
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
         PYTHONDONTWRITEBYTECODE: "1",
         PYTHONPATH: null,
+        OPENAI_API_KEY: null,
+        ZCODE_OFFICIAL_ENDPOINT_TOKEN: null,
+        GITHUB_TOKEN: null,
+        GH_TOKEN: null,
+        NEKO_API_TOKEN: null,
       })
     } finally {
       await settle(state)
     }
   }, 60_000)
+
+  test("试运行路径密钥隔离(阶段 5):父环境里的假 API key / token 不传给子进程(试运行、异步入口、启停 start 都一样),事件行、stderr、公开快照与运行历史里也没有这些假值", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    touch(join(shop.root, "config.json"), JSON.stringify({ mode: "cloned" }))
+    const state = createSandboxState()
+    // 短假值(不是真 key 的形状、不拼长串):父进程环境里有,子进程环境里一个都不该有
+    const FAKE_SECRETS = {
+      OPENAI_API_KEY: "sk-fake-123",
+      ZCODE_OFFICIAL_ENDPOINT_TOKEN: "fake-token-123",
+      GITHUB_TOKEN: "fake-gh-123",
+      GH_TOKEN: "fake-gh-456",
+      NEKO_API_TOKEN: "fake-neko-123",
+    }
+    const SECRET_VALUES = Object.values(FAKE_SECRETS)
+    const parentEnv = { ...(shop.ctx().env as Rec), ...FAKE_SECRETS }
+    const envClean = (label: string, env: Rec) => {
+      for (const k of Object.keys(FAKE_SECRETS)) expect(env[k], `${label}:子进程环境里的 ${k} 不该有值`).toBe(null)
+    }
+    const noSecrets = (label: string, text: string) => {
+      for (const v of SECRET_VALUES) expect(text, `${label} 里不该有假密钥 ${v}`).not.toContain(v)
+    }
+    try {
+      // 1) 同步入口 startSandboxRun
+      const r = start(shop, state, { entry: "case.ok" }, { env: parentEnv })
+      expect(r.ok, r.error).toBe(true)
+      await waitEnd(state)
+      envClean("startSandboxRun", JSON.parse(textsOf(state).at(-1)!).data.env as Rec)
+      noSecrets("startSandboxRun 事件行", textsOf(state).join("\n"))
+      noSecrets("startSandboxRun stderr", String(state.cur.stderrTail || ""))
+      noSecrets("startSandboxRun 公开快照", JSON.stringify(sandboxRunSnapshot(state, state.cur.id)))
+      noSecrets("startSandboxRun 运行历史", JSON.stringify(state.history))
+      // 2) 异步入口 startSandboxRunAsync(工坊路由走的就是它)
+      const r2 = await startSandboxRunAsync(state, { pluginRef: "ws:demo", entry: "case.ok", stages: RUN_STAGES }, shop.ctx({ env: parentEnv })) as Rec
+      expect(r2.ok, r2.error).toBe(true)
+      await waitEnd(state)
+      envClean("startSandboxRunAsync", JSON.parse(textsOf(state).at(-1)!).data.env as Rec)
+      noSecrets("startSandboxRunAsync 事件行", textsOf(state).join("\n"))
+      noSecrets("startSandboxRunAsync 公开快照", JSON.stringify(sandboxRunSnapshot(state, state.cur.id)))
+      // 3) 启停沙箱服务的 start 路径(startSandboxServiceOp):同样只拿到白名单环境
+      const op = startOp(shop, state, "start", { env: parentEnv }) as Rec
+      expect(op.ok, op.error).toBe(true)
+      const opRun = await waitOpEnd(state)
+      expect(opRun.exitCode).toBe(0)
+      envClean("startSandboxServiceOp start", JSON.parse(opTexts(state).at(-1)!).data.env as Rec)
+      noSecrets("startSandboxServiceOp 事件行", opTexts(state).join("\n"))
+      noSecrets("startSandboxServiceOp 公开快照", JSON.stringify(sandboxRunSnapshot(state, state.svc.id)))
+    } finally {
+      await settleOp(state)
+      await settle(state)
+    }
+  }, 90_000)
 })
 
 // ---------------------------------------------------------------- 阶段链(方案 6.2)
@@ -2145,6 +2203,136 @@ const tick = setInterval(() => {
       sweep(pids.parent, pids.grand)
     }
   }, 60_000)
+})
+
+// ---------------------------------------------------------------- 工坊进程收到 SIGINT / SIGTERM 时同步杀树(阶段 5)
+
+describe("runner:工坊收到 SIGINT / SIGTERM 时同步杀树(阶段 5)", () => {
+  test("installSandboxSignalCleanup:挂 SIGINT / SIGTERM,清理一次后按 130 / 143 退出;重复信号不再清理也不再退出;dispose 摘掉监听", () => {
+    const listeners: Record<string, Array<() => void>> = {}
+    const fakeProc = {
+      on(sig: string, fn: () => void) { (listeners[sig] ||= []).push(fn) },
+      removeListener(sig: string, fn: () => void) { listeners[sig] = (listeners[sig] || []).filter((x) => x !== fn) },
+      exit(_code: number) {},
+    }
+    const run = (sig: "SIGINT" | "SIGTERM") => {
+      for (const k of Object.keys(listeners)) delete listeners[k]
+      const events: string[] = []
+      const state = { tag: sig }
+      const api = installSandboxSignalCleanup(state, {
+        proc: fakeProc,
+        kill: (s: Rec) => { events.push(`kill:${s.tag}`); return [4242] },
+        exit: (code: number) => { events.push(`exit:${code}`) },
+        onCleaned: (s: string, pids: number[], code: number) => { events.push(`cleaned:${s}:${pids.join(",")}:${code}`) },
+      })
+      expect(Object.keys(listeners).sort()).toEqual(["SIGINT", "SIGTERM"])
+      expect(listeners[sig]).toHaveLength(1)
+      const other = sig === "SIGINT" ? "SIGTERM" : "SIGINT"
+      const code = sig === "SIGINT" ? 130 : 143
+      listeners[sig][0]()
+      expect(events).toEqual([`kill:${sig}`, `cleaned:${sig}:4242:${code}`, `exit:${code}`])
+      // 重复信号(包括另一个信号)不再清理、不再退出
+      listeners[sig][0]()
+      listeners[other][0]()
+      expect(events).toHaveLength(3)
+      // handle 同样走一次性判断;不认识的信号名不动手
+      expect(api.handle(sig)).toBe(false)
+      expect(api.handle("SIGKILL")).toBe(false)
+      expect(events).toHaveLength(3)
+      api.dispose()
+      expect(listeners[sig]).toHaveLength(0)
+      expect(listeners[other]).toHaveLength(0)
+    }
+    run("SIGINT")
+    run("SIGTERM")
+  })
+
+  test("假 host 进程收到 SIGINT / SIGTERM:自己拉起的整棵进程树(父进程 + detached 孙进程)被同步收掉,不相关进程不受影响,退出码 130 / 143", async () => {
+    for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+      const shop = makeShop()
+      writePin(shop)
+      makePlugin(shop.wsRoot)
+      const hostFile = join(shop.dir, "fake-signal-host.mjs")
+      const triggerFile = join(shop.dir, "signal-trigger")
+      const resultFile = join(shop.dir, "signal-result.json")
+      const treeFile = join(shop.root, "fake-tree.json")
+      // 假 host:起 runner 拉起 case.tree(父进程再起一个 detached 孙进程),装上 SIGINT/SIGTERM 清理后挂着。
+      // POSIX 上由测试发真实信号;Windows 上 process.kill 会直接强杀、不触发 JS 监听,所以由宿主自己 process.emit 同一个信号
+      // (走的是同一个监听器与清理路径;Windows 真实 OS 信号投递单测里发不了,如实记在 unverified)
+      const hostSrc = `
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { createSandboxState, installSandboxSignalCleanup, startSandboxRun } from ${JSON.stringify(pathToFileURL(RUNNER).href)}
+const [workshopRoot, corpusRoot, workspace, sandboxRoot, triggerFile, resultFile] = process.argv.slice(2)
+const state = createSandboxState()
+installSandboxSignalCleanup(state, {
+  onCleaned: (sig, pids, code) => { writeFileSync(resultFile, JSON.stringify({ sig, pids, code }), "utf8") },
+})
+const r = startSandboxRun(state, { pluginRef: "ws:demo", entry: "case.tree", stages: ["run"] }, {
+  workshopRoot,
+  config: { workspace, pythonPath: process.execPath, sandboxRoot },
+  env: { ...process.env, NEKO_CORPUS_DIR: corpusRoot },
+})
+if (!r.ok) { process.stderr.write("START_FAILED " + r.error + "\\n"); process.exit(1) }
+const tick = setInterval(() => {
+  if (!existsSync(triggerFile)) return
+  clearInterval(tick)
+  const sig = readFileSync(triggerFile, "utf8").trim()
+  if (process.platform === "win32") process.emit(sig)
+  else process.kill(process.pid, sig)
+}, 20)
+`
+      writeFileSync(hostFile, hostSrc, "utf8")
+      // 不相关进程:不在 runner 记录里,也不在假 host 的进程树里;清理只按自己记下的句柄/PID,不该碰它
+      const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true })
+      const host = spawn(process.execPath, [hostFile, shop.workshopRoot, shop.corpusRoot, shop.wsRoot, shop.root, triggerFile, resultFile],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+      let out = ""
+      host.stdout.on("data", (b) => { out += b.toString() })
+      host.stderr.on("data", (b) => { out += b.toString() })
+      const hostClosed = new Promise((res) => host.on("close", res))
+      let pids: Rec = { parent: null, grand: null }
+      try {
+        const deadline = Date.now() + 20_000
+        while (!existsSync(treeFile) && host.exitCode === null && Date.now() < deadline) await sleep(25)
+        expect(existsSync(treeFile), `${sig}:宿主没把假脚本拉起来。宿主输出:` + out).toBe(true)
+        pids = JSON.parse(readFileSync(treeFile, "utf8"))
+        expect(host.exitCode).toBe(null)
+        expect(pidAlive(pids.parent)).toBe(true)
+        expect(pidAlive(pids.grand)).toBe(true)
+        expect(pidAlive(unrelated.pid), "不相关进程清理前活着").toBe(true)
+        if (WIN) writeFileSync(triggerFile, sig, "utf8")
+        else process.kill(host.pid as number, sig)
+        await hostClosed
+        expect(host.exitCode, `${sig}:宿主输出:` + out).toBe(code)
+        expect(await waitDead(pids.parent), `${sig}:父进程应被收掉`).toBe(true)
+        expect(await waitDead(pids.grand), `${sig}:detached 孙进程应被收掉`).toBe(true)
+        expect(pidAlive(unrelated.pid), `${sig}:不相关进程不该被收掉`).toBe(true)
+        const res = JSON.parse(readFileSync(resultFile, "utf8")) as Rec
+        expect(res).toEqual({ sig, pids: [pids.parent], code })
+      } finally {
+        if (host.exitCode === null) {
+          try { host.kill() } catch { /* 已经没了 */ }
+          await hostClosed
+        }
+        sweep(pids.parent, pids.grand)
+        sweep(unrelated.pid)
+        await waitDead(unrelated.pid)
+      }
+    }
+  }, 90_000)
+
+  test("写法钉住:清理只按 PID/句柄(没有 taskkill /IM、pkill、killall);wb-studio 的 exit、窗口关闭、SIGINT/SIGTERM 三条路共用一次性清理", () => {
+    const runnerSrc = readFileSync(RUNNER, "utf8")
+    expect(runnerSrc).not.toMatch(/\/IM\b/)
+    expect(runnerSrc).not.toMatch(/\b(pkill|killall)\b/)
+    const studioSrc = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+    expect(studioSrc).toContain("installSandboxSignalCleanup(sandboxState, {")
+    expect(studioSrc).toContain('process.on("exit", (code) => {')
+    expect(studioSrc.match(/const sbKilled = cleanupSandboxTreeOnce\(\)/g)?.length, "exit 监听与窗口关闭各一处").toBe(2)
+    expect(studioSrc).toContain("kill: cleanupSandboxTreeOnce,")
+    // 直接调 killSandboxTreeSync(sandboxState) 的只剩一次性清理函数这一处
+    expect(studioSrc.match(/killSandboxTreeSync\(sandboxState\)/g)?.length).toBe(1)
+  })
 })
 
 // ---------------------------------------------------------------- forge 核对(方案 6.1)
