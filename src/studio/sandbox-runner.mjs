@@ -14,6 +14,7 @@
 //   stages 是调用方给定的阶段链,模块只管照着执行:哪种模式跑哪几个阶段由调用方读 <ROOT>/config.json 后决定
 //   (克隆模式下的工作区插件是 stop → plugin-add → run;外部模式不替用户把工作区插件放进沙箱,只跑 ["run"])。
 //   timeouts 只给测试用(把 30 分钟一类的时间缩短),正式接线不要传;digest 同理(换一个可控的摘要函数)。
+//   pickSandboxPorts 也只给测试用(换一个可控的隔离端口挑选器,返回 { pushPort, mainPort }),正式接线不要传。
 //   pluginDigest 由 startSandboxRunAsync 传进来,调用方不用管。
 //
 // 下面几条都是实测过的(Windows 10;bun 1.4.2 与 node 24 各跑了一遍,只有第 3 条里「先 kill 再 taskkill 会留孤儿」
@@ -34,6 +35,11 @@
 //      POST 里调 startSandboxServiceOp),这个模块里没有任何自己发起启停的路径。启停的记录同样只在内存里:不落盘、不进日志、
 //      不进运行历史(历史只记试运行),命令的事件行和 stderr 只经内存交给页面。启停和试运行同一时刻只许一个在跑,两个方向都拦
 //      (startSandboxRun 和 startSandboxServiceOp 各看一眼对方的记录)。
+//   8. 端口隔离(阶段 1):sandboxChildEnv 每次现挑两个空闲本机回环端口写进 NEKO_ZMQ_AGENT_PUSH_PORT / NEKO_MAIN_SERVER_PORT
+//      (互不相同、不是真实 N.E.K.O 的 48962/48911、覆盖父环境同名变量)。forge 的 _server_env 会保留这两个变量,但
+//      _ensure_server(sandbox.py:1643-1686)会直接复用 /health 200 的旧宿主、不比较 env —— 新端口只对「新起」的宿主生效。
+//      所以已有服务必须先停止或重启:startSandboxServiceOp 在旧宿主还活着时拒绝单独 start(409 service_recorded),
+//      restart 是 stop→start;只跑 run 的链(sb:)复用旧宿主的情况见 sandboxChildEnv 的注释(阶段 4 负责 sb: 前先停服务)。
 //
 // 非 Windows 的分支(Linux 版):阶段进程 detached 起(自己当一个进程组)。杀树是「先沿 /proc/<pid>/stat 的 PPid 把后代
 // 收集齐,再一起发信号」:阶段进程那一组整组发,自己换过组的后代(setsid / setpgid 出去的)按组或逐个发 ——
@@ -688,6 +694,94 @@ async function hashFileHeadAsync(file) {
 
 // ---------------------------------------------------------------- 子进程环境、探测、整行命令
 
+// 沙箱宿主/插件不能连到用户真实 N.E.K.O 的推送端口和主服务端口:每次起子进程时由工坊现挑两个当前空闲、互不相同的
+// 本机回环端口写进去(见 sandboxChildEnv),父环境里同名变量(比如真实 N.E.K.O 的 48962/48911)一律不传。
+export const SANDBOX_ISOLATED_PORT_KEYS = Object.freeze({
+  push: "NEKO_ZMQ_AGENT_PUSH_PORT",
+  main: "NEKO_MAIN_SERVER_PORT",
+})
+/** 真实 N.E.K.O 的默认端口:隔离端口绝不能落在它们上面。 */
+export const SANDBOX_REAL_NEKO_PORTS = Object.freeze([48962, 48911])
+const SANDBOX_ISOLATED_PORT_BANNED = new Set([48962, 48911])
+const PICK_SANDBOX_PORTS_TIMEOUT_MS = 10_000
+
+/** 在同一个运行时的一个短命子进程里真的 bind(127.0.0.1:0) 两次(两个 server 同时占着,保证端口互不相同),
+ *  把端口号打成 JSON 输出。startSandboxRun / startSandboxServiceOp / probeSandboxEnvSync 都是同步 API,等不了
+ *  net.Server.listen 的异步回调,所以借子进程做这段同步探测;banned 里的端口(48962/48911 与调用方另给的)直接跳过重绑。 */
+function pickSandboxPortsScript(banned) {
+  return `
+const net = require("node:net")
+const want = 2
+const banned = new Set(${JSON.stringify(banned)})
+const open = []
+function pick() {
+  const s = net.createServer()
+  s.once("error", () => process.exit(2))
+  s.listen(0, "127.0.0.1", () => {
+    const a = s.address()
+    const p = a && typeof a === "object" ? a.port : 0
+    if (!Number.isInteger(p) || p < 1 || p > 65535 || banned.has(p) || open.some((x) => x.port === p)) {
+      s.close(() => pick())
+      return
+    }
+    open.push({ s, port: p })
+    if (open.length < want) { pick(); return }
+    const ports = open.map((x) => x.port)
+    for (const x of open) x.s.close()
+    process.stdout.write(JSON.stringify(ports))
+  })
+}
+pick()
+`.trim()
+}
+
+/** 把挑选结果(对象 { pushPort, mainPort } 或数组 [push, main])校验成两个合法的隔离端口:
+ *  1-65535 的整数、不在 banned 里、互不相同。不合规直接抛错(绝不退回固定端口或真实端口)。 */
+function normalizeIsolatedPorts(raw, banned = SANDBOX_ISOLATED_PORT_BANNED) {
+  const num = (v) => (typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v)
+  let push
+  let main
+  if (Array.isArray(raw)) { push = num(raw[0]); main = num(raw[1]) }
+  else if (raw && typeof raw === "object") { push = num(raw.pushPort); main = num(raw.mainPort) }
+  const ok = (p) => Number.isInteger(p) && p >= 1 && p <= 65535 && !banned.has(p)
+  if (!ok(push) || !ok(main) || push === main) {
+    throw new Error("沙箱隔离端口不合法:需要两个互不相同、1-65535、且不是真实 N.E.K.O 端口(48962/48911)的本机端口")
+  }
+  return { pushPort: push, mainPort: main }
+}
+
+/** 现挑两个当前空闲、互不相同、不在 48962/48911(和 excludePorts)上的本机回环端口,返回 { pushPort, mainPort }。
+ *  默认实现由当前运行时(process.execPath)跑一段 bind(127.0.0.1:0) 的小脚本;挑不到就抛错(重试一次),
+ *  不写死固定端口。excludePorts 可以再避开调用方的端口(比如工坊自己的 config.port)。 */
+export function pickSandboxIsolatedPorts(excludePorts = []) {
+  const banned = new Set(SANDBOX_REAL_NEKO_PORTS)
+  for (const p of Array.isArray(excludePorts) ? excludePorts : [excludePorts]) {
+    const n = Number(p)
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) banned.add(n)
+  }
+  let lastErr = ""
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let r = null
+    try {
+      r = spawnSync(process.execPath, ["-e", pickSandboxPortsScript([...banned])], {
+        stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: PICK_SANDBOX_PORTS_TIMEOUT_MS, encoding: "utf8",
+      })
+    } catch (e) {
+      lastErr = (e && e.code) || "spawn"
+      r = null
+    }
+    if (!r || r.error || r.status !== 0) {
+      if (r && r.error && !lastErr) lastErr = r.error.code || "spawn"
+      continue
+    }
+    let arr = null
+    try { arr = JSON.parse(String(r.stdout || "").trim()) } catch { arr = null }
+    if (!Array.isArray(arr) || arr.length < 2) continue
+    try { return normalizeIsolatedPorts(arr, banned) } catch { /* 不合规(理论上不会)就重挑 */ }
+  }
+  throw new Error("挑不到两个可用的隔离端口" + (lastErr ? "(" + lastErr + ")" : ""))
+}
+
 // 起 forge 脚本用的子进程环境:只按白名单带系统变量(PATH、TEMP/TMP、用户目录、系统盘等),其余一律不传——
 // 父进程环境里可能有 API 密钥、token、NEKO_*/ZCODE_* 配置或 PYTHONPATH(_site),试运行不是权限隔离,
 // 但这些变量没有理由再顺手递给插件;插件真要用凭证,也得是它自己读配置,而不是环境里白捡。
@@ -705,8 +799,20 @@ const SANDBOX_ENV_ALLOW = new Set([
  *  PYTHONDONTWRITEBYTECODE:dry_load.py 会 import 同目录的 sandbox 模块,不设会往语料目录写 __pycache__,
  *  等于改了语料目录,下次还会被核对的第 3 道拦下。
  *  不传 PYTHONPATH:工坊启动时把它指向自己的 _site(wb-studio.mjs 的 boot()),那是给插件 CLI 用的,不该漏给 forge 的脚本。
- *  白名单按大写比较(Windows 上 Path/PATH 大小写不定,保留原键名),其余键(含 PYTHON* 与各种密钥)都不复制。 */
-export function sandboxChildEnv(env = process.env) {
+ *  白名单按大写比较(Windows 上 Path/PATH 大小写不定,保留原键名),其余键(含 PYTHON* 与各种密钥)都不复制。
+ *  隔离端口(阶段 1):白名单之后无条件写入 NEKO_ZMQ_AGENT_PUSH_PORT / NEKO_MAIN_SERVER_PORT,值是每次现挑的两个
+ *  空闲本机回环端口(见 pickSandboxIsolatedPorts),互不相同、不落在真实 N.E.K.O 的 48962/48911 上;父环境里即使
+ *  有同名变量(含大小写变体)也到这里被覆盖。所有起宿主的路径(试运行 startSandboxRun、启停 start/restart)都经这里。
+ *  options.pickPorts / options.excludePorts 只给测试与调用方注入:pickPorts({ excludePorts }) → { pushPort, mainPort }
+ *  或 [push, main],结果同样要过 normalizeIsolatedPorts 校验;excludePorts 额外避开(如工坊自己的端口)。
+ *  forge 那一侧(只读核对过,不改 forge):_server_env(sandbox.py:614-672)先复制 os.environ,再只删 env_is_secret
+ *  命中的凭据形状变量(sandbox.py:582-611);这两个名字和纯数字值都不命中,会原样传给宿主。但 _ensure_server
+ *  (sandbox.py:1643-1686)看到 sandbox.json 里的宿主 /health==200 就直接复用旧宿主、不比较 env,所以新端口只对
+ *  「新起」的宿主生效:已有服务必须先停止或重启(startSandboxServiceOp 在旧宿主还活着时拒绝单独 start,restart 是
+ *  stop→start)。只跑 run 的链(sb: 插件的阶段链,wb-studio.mjs:3646)遇到健康旧宿主仍会被 forge 复用,旧宿主还是
+ *  旧环境 —— sb: 前先停服务由后续阶段补;工坊也无法从外面可靠分辨旧宿主(环境不在 sandbox.json 里,跨平台读别的
+ *  进程 env 不可靠),所以升级后已经在跑的旧服务必须重启一次。 */
+export function sandboxChildEnv(env = process.env, options = {}) {
   const e = {}
   for (const [k, v] of Object.entries(env || {})) {
     if (v === undefined) continue
@@ -715,7 +821,30 @@ export function sandboxChildEnv(env = process.env) {
   e.PYTHONUTF8 = "1"
   e.PYTHONIOENCODING = "utf-8"
   e.PYTHONDONTWRITEBYTECODE = "1"
+  const opts = options && typeof options === "object" ? options : {}
+  const exclude = opts.excludePorts === undefined ? [] : opts.excludePorts
+  const banned = new Set(SANDBOX_ISOLATED_PORT_BANNED)
+  for (const p of Array.isArray(exclude) ? exclude : [exclude]) {
+    const n = Number(p)
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) banned.add(n)
+  }
+  const picked = typeof opts.pickPorts === "function"
+    ? opts.pickPorts({ excludePorts: Array.isArray(exclude) ? exclude.slice() : [exclude] })
+    : pickSandboxIsolatedPorts([...banned])
+  const ports = normalizeIsolatedPorts(picked, banned)
+  e[SANDBOX_ISOLATED_PORT_KEYS.push] = String(ports.pushPort)
+  e[SANDBOX_ISOLATED_PORT_KEYS.main] = String(ports.mainPort)
   return e
+}
+
+/** 起子进程时隔离端口的选项:ctx.pickSandboxPorts 只给测试用(换一个可控的端口挑选器,和 ctx.digest / ctx.timeouts 同理,
+ *  正式接线不要传);config.port(工坊自己的监听端口)额外避开。 */
+function sandboxIsolationOptions(ctx, config) {
+  const o = {}
+  if (ctx && typeof ctx.pickSandboxPorts === "function") o.pickPorts = ctx.pickSandboxPorts
+  const own = config && Number(config.port)
+  if (Number.isInteger(own) && own >= 1 && own <= 65535) o.excludePorts = [own]
+  return o
 }
 
 // 一键安装部署的子进程(pull-forge 与 forge 的 doctor / prepare / sync / install)在 sandboxChildEnv 之外还要带的
@@ -1069,7 +1198,9 @@ export function startSandboxRun(state, input, ctx) {
     _state: state, _queue: [...req.stages], _cur: null, _chars: 0, _chunks: 0,
     _digest: null, _grantPending: false,
     _python: paths.python, _script: forge.script, _root: paths.root, _src: target.dir, _argsText: args.argsText,
-    _env: sandboxChildEnv(env), _limits: limits, _log: typeof ctx.log === "function" ? ctx.log : null,
+    // _env 带着这次试运行现挑的两个隔离端口(见 sandboxChildEnv):工作区/外部插件的链先 stop 再 run,新宿主继承这份环境拿到隔离端口;
+    // 只跑 run 的链(sb:)遇到健康旧宿主会被 forge 的 _ensure_server 复用,旧宿主仍是旧环境(阶段 4 补 sb: 前先停服务)
+    _env: sandboxChildEnv(env, sandboxIsolationOptions(ctx, config)), _limits: limits, _log: typeof ctx.log === "function" ? ctx.log : null,
   }
   state.cur = run
   state.grant = null // 开始新的一次,手里那张许可作废(上面刚用掉的那张已经清了)
@@ -1111,6 +1242,30 @@ function showAction(action) {
   return text.length > 40 ? text.slice(0, 40) + "…" : text
 }
 
+/** <ROOT>/sandbox.json 里登记的宿主进程号(只读,不改文件):文件不在/读不动/pid 不是正整数 → null。 */
+function sandboxRecordedHostPid(root) {
+  try {
+    const doc = JSON.parse(stripBom(readFileSync(join(root, "sandbox.json"), "utf8")))
+    const pid = isPlainObject(doc) ? doc.pid : null
+    return Number.isInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+/** sandbox.json 里登记的宿主进程还在不在:只核对在不在(process.kill(pid, 0)),不发任何信号。
+ *  没抛错 → 在;ESRCH → 不在;EPERM → 在但没权限;别的错按不在处理(不拦启动,交给 forge 自己判)。 */
+function sandboxRecordedHostAlive(root) {
+  const pid = sandboxRecordedHostPid(root)
+  if (pid === null) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return !!e && e.code === "EPERM"
+  }
+}
+
 /**
  * 启动 / 停止 / 重启沙箱服务(二期,方案 9.4 的「操作」)。只有用户在面板上点按钮才会走到这儿:工坊的路由在那一个 POST 里调它,
  * 这个模块里没有别的调用方,也没有任何自己发起的路径。
@@ -1123,6 +1278,9 @@ function showAction(action) {
  *   503  forge 核对没过(三道,和试运行同一个调用;带 forge)
  *   400  沙箱配置(<ROOT>/config.json)读不动;启动、重启时沙箱还没准备过;停止时没有 sandbox.json(没有可停的)。
  *        这几条 forge 都会以退出码 2 收场、一行事件都读不出来,所以工坊自己先判,在起进程之前拦下
+ *   409  单独「启动」(start)时 sandbox.json 里登记的宿主进程还活着(code: service_recorded):必须先停止或重启。
+ *        forge 的 cmd_start(sandbox.py:748-780)不检查旧记录,会另起宿主、覆盖 sandbox.json,旧宿主成孤儿且仍是旧环境;
+ *        restart(stop→start)和试运行链里带 stop 的路线不受这条拦
  * 执行的是 forge 的 sandbox.py start --json 和 stop --json,一条命令一行事件;不传 --port、--python、--timeout、
  * --plugin-startup-timeout、--no-isolate-home、--force(理由见 stageArgv)。重启是先 stop、再 start:沙箱根里没有 sandbox.json
  * 时跳过停止(和试运行链同一个规矩,见 startNextStage),所以服务没在跑时重启就是启动。
@@ -1158,6 +1316,12 @@ export function startSandboxServiceOp(state, action, ctx) {
   if (sb.broken) return reject(400, `读不到沙箱配置:${sb.broken}`)
   if (wantStart && !sb.exists) return reject(400, "沙箱还没准备好,先按面板里的命令准备再运行。")
   if (!wantStart && !existsSync(join(paths.root, "sandbox.json"))) return reject(400, "沙箱服务没有在跑的记录,没有可停的。")
+  // 单独「启动」撞上还活着的旧服务记录 → 拒绝。forge 的 cmd_start(sandbox.py:748-780)不看旧记录:它会另起一个宿主、
+  // 用 pick_port 挑端口并覆盖 sandbox.json,旧宿主成了没有记录的孤儿,而且旧宿主仍是旧环境(隔离端口只随新进程的环境来,
+  // 而 _ensure_server 复用旧宿主时不换 env)。restart 的队列是 stop → start,会先把旧宿主停干净再起新的,不受这条拦。
+  if (action === "start" && sandboxRecordedHostAlive(paths.root)) {
+    return reject(409, "沙箱服务已有在跑的记录:直接启动会另起一个宿主并覆盖记录,旧宿主就没有记录了,也换不上新的隔离端口。请用「重启」或先「停止」。", { code: "service_recorded" })
+  }
 
   // 5. 建记录、起第一个阶段。形状同试运行的记录,少试运行才有的那几样(插件、入口、参数、最长等待、源码摘要)
   const op = {
@@ -1171,7 +1335,9 @@ export function startSandboxServiceOp(state, action, ctx) {
     overflow: false, droppedLines: 0, lines: [], stderrTail: "",
     // 以下都是内部字段,publicSandboxRun() 不会带出去
     _state: state, _queue: [...queue], _cur: null, _chars: 0, _chunks: 0,
-    _python: paths.python, _script: forge.script, _root: paths.root, _env: sandboxChildEnv(env), _limits: limits,
+    _python: paths.python, _script: forge.script, _root: paths.root,
+    // 同一次启停的 stop 与 start 共用这份环境:restart = stop → start 时,新宿主从 start 阶段继承隔离端口(见 sandboxChildEnv)
+    _env: sandboxChildEnv(env, sandboxIsolationOptions(ctx, config)), _limits: limits,
     _log: typeof ctx.log === "function" ? ctx.log : null,
   }
   state.svc = op

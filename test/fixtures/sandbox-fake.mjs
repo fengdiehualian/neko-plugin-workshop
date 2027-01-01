@@ -31,6 +31,7 @@
 
 import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
 import { join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -85,11 +86,14 @@ const seen = (o) => ({
     PYTHONIOENCODING: process.env.PYTHONIOENCODING ?? null,
     PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? null,
     PYTHONPATH: process.env.PYTHONPATH ?? null,
+    // 隔离端口(阶段 1):由工坊现挑的两个空闲回环端口,父环境里的同名值不该原样到这里
+    NEKO_ZMQ_AGENT_PUSH_PORT: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
+    NEKO_MAIN_SERVER_PORT: process.env.NEKO_MAIN_SERVER_PORT ?? null,
   },
 })
 
 /** 一键安装部署四个子命令(doctor / prepare / sync / install)收到的命令行与环境(抽样)。
- *  单独一份、不改 seen():既有试运行用例钉着 seen().env 正好是四个键(sandbox-runner.test.ts:468)。 */
+ *  单独一份:安装部署额外抽样网络配置等,试运行用例钉的是 seen().env 的六个键(sandbox-runner.test.ts:468)。 */
 const seenSetup = (o) => ({
   script: SELF,
   cmd: o.cmd,
@@ -285,6 +289,34 @@ const CASES = {
   },
   reasonecho: (o) => CASES.reason(o, false),
   reasonpart: (o) => CASES.reason(o, true),
+
+  // 端口隔离:向自己的两个隔离端口(环境里的 NEKO_ZMQ_AGENT_PUSH_PORT / NEKO_MAIN_SERVER_PORT)各试连一次。
+  // 没有接收者时应很快被拒(不挂住);连上或超时都如实写进总结事件的 data.probe,给假接收器用例断言「没连到别处」。
+  portprobe: async (o) => {
+    const probeOne = (value) => new Promise((resolve) => {
+      const port = Number(value)
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        resolve({ port: null, connected: false, code: "BAD_PORT" })
+        return
+      }
+      let settled = false
+      const sock = connect({ host: "127.0.0.1", port })
+      const finish = (connected, code) => {
+        if (settled) return
+        settled = true
+        try { sock.destroy() } catch { /* 只是收尾 */ }
+        resolve({ port, connected, code })
+      }
+      sock.setTimeout(1500, () => finish(false, "TIMEOUT"))
+      sock.once("connect", () => finish(true, "CONNECTED"))
+      sock.once("error", (e) => finish(false, String((e && e.code) || "ERROR")))
+    })
+    const push = await probeOne(process.env.NEKO_ZMQ_AGENT_PUSH_PORT)
+    const main = await probeOne(process.env.NEKO_MAIN_SERVER_PORT)
+    for (const s of FIRST_SIX) okLine(s)
+    emit("run", "ok", { exit_code: 0, data: { ...seen(o), probe: { push, main } } })
+    return 0
+  },
 
   // 说明原文里带假密钥(不带 sk- 的大写 KEY=值 赋值、网址 userinfo、用户目录):试运行版的求助文本(任务文本、复现包、失败摘要)都要脱敏
   secret: (o) => {
