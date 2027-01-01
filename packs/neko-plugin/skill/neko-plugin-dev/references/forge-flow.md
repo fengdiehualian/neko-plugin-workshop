@@ -1,7 +1,7 @@
 # plugin-forge 接入线 · 流程（forge-flow）
 
-> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 main 上的 `769e6e6`，版本 2.9.0；
-> 试运行的 `run` 子命令在 v2.9.0 标签之后才加，所以没钉标签；2026-12-08 上游仓库已归档，main 停在这个提交）。
+> 正典只有一份：本机语料 `<WORKSHOP_DIR>/market-corpus/plugin-forge/src`（钉 main 上的 `db620f5`，版本 2.9.0；
+> 试运行的 `run` 子命令在 v2.9.0 标签之后才加，所以没钉标签；2026-12-08 上游仓库已归档，维护者 fork 的 main 在归档之后又有提交）。
 > 本文件是**接入线**，只写「什么时候用、怎么走、去哪查」，铁律与条文一律不抄。
 >
 > **`<FORGE>` 的定义**：`node workbench/pull_forge.cjs` 打印的 `corpus_root`。
@@ -65,7 +65,8 @@ N.E.K.O 相关任务先读 `forge-reading-map.md` 定平台；其他平台没有
 - 工作流 A/F/G/H 的验收末尾要贴**闸门快照**。
 - 小改动也要给得出验证命令（`references/task-size-routing.md`）。
 - 跑 `dry_load` 时必须看「模式：」那一行：`real-import` 才算真装载，
-  `ast-fallback` 或 `blocked` 不许汇报成「通过」。
+  `ast-fallback` 或 `blocked` 不许汇报成「通过」。`dry_load.py` 的 `real-import` 会真导入插件（执行顶层代码），
+  确认前别单独跑 `dry_load.py`；走 `sandbox.py run`，它让 `guard` 先扫描确认、确认前不导入插件。
 - 可运行交付物还要跑过 **Workflow I**（压力测试；或用户书面豁免）并做过 **Workflow J**（收尾）：
   沙箱无残留、交付包已核内容并记 sha256、删除清单与保留清单齐全（见正典 `workflows.md` 末尾的交付前检查）。
 

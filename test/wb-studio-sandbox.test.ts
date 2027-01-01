@@ -222,7 +222,7 @@ function writePullForgeStub(instanceDir: string, mode: "ok" | "bad" | "fail") {
 const LONG_PLUGIN = "demo2_dry_load_fail_with_a_long_directory_name"
 
 /** 工作区里放一个插件。autoStart 为 true / false 时分别显式写 auto_start = true / false(干装载只把「没写」当问题,
- *  dry_load.py:185-187,显式 false 不算);为 "omit" 时不写 [plugin_runtime] —— forge 的干装载会把它列为问题,试运行停在第 4 步。 */
+ *  dry_load.py:185-187,显式 false 不算);为 "omit" 时不写 [plugin_runtime] —— forge 的干装载会把它列为问题,试运行停在第 5 步。 */
 function makePlugin(dir: string, id = "demo", entry = `${id}.echo`, autoStart: boolean | "omit" = true) {
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, "plugin.toml"),
@@ -1505,7 +1505,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       const steps = evs.filter((x) => x.stage === "run")
       expect(prep.map((x) => x.ev.step)).toEqual(["plugin-add"])
       expect(prep[0].ev.status).toBe("ok")
-      expect(steps.map((x) => x.ev.step)).toEqual(["doctor", "prepare", "install", "dry_load", "guard", "start", "run"])
+      expect(steps.map((x) => x.ev.step)).toEqual(["doctor", "prepare", "install", "guard", "dry_load", "start", "run"])
       expect(e.lines.map((l: Rec) => l.n)).toEqual(e.lines.map((_: Rec, i: number) => i))
       // 假脚本把自己收到的 argv 和 PYTHONUTF8 写进了事件
       const last = steps.at(-1)!.ev
@@ -1570,8 +1570,11 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(e3.snap.run.yesUsed).toBe(true)
       expect(flagsOf(e3)).toContain("--yes")
       const guard3 = evsOf(e3.lines).find((x) => x.ev && x.ev.step === "guard")!
-      expect(guard3.ev.status).toBe("ok")
-      expect(guard3.ev.detail).toContain("已 --yes 放行")
+      expect(guard3.ev.status).toBe("skip")
+      expect(guard3.ev.detail).toContain("已用 --yes 跳过确认")
+      expect(guard3.ev.data.risks).toEqual(["写盘", "联网"])
+      expect(guard3.ev.data.scanned).toBe(true)
+      expect(guard3.ev.data.scan_status).toBe("completed")
       expect(e3.snap.run.canConfirm).toBe(false)
 
       // 同一个 confirmFor 再用一次:许可已经用掉。说的是实际原因(真跑 3c),不是「换了参数或超时」
@@ -2004,7 +2007,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     beforeAll(async () => {
       s = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true })
       // 插件的 auto_start 分三种,剧本要配得和真机上一样(dry_load.py:185-187 只把「没写」当问题,显式 false 不算):
-      // LONG_PLUGIN 没写 —— 配「干装载失败」的剧本(没写的在第 4 步就退 10,真跑记录 02-demo_broken;用例 24);
+      // LONG_PLUGIN 没写 —— 配「干装载失败」的剧本(没写的在第 5 步就退 10,真跑记录 02-demo_broken;用例 24);
       // demo3 显式写 false —— 配「登记了但没在跑」的剧本(干装载会过,宿主不自动启动它,真调时回 NOT_READY;用例 18 / 18b)。
       // demo(auto_start = true)是各用例通用的;「没列出」那一种也配它(用例 18 / 18b)
       makePlugin(join(s.ws, "demo3"), "demo3", "demo3.echo", false)
@@ -2037,7 +2040,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
     pyTest("18 服务起来了但插件没在跑:宿主里没列出 → 退 10、总结事件没有 data;登记了但没在跑(宿主 0.9.1)→ 第 6 步照样过,真调后宿主回 NOT_READY、退 13;auto_start 那一句按 plugin.toml 说话", async () => {
       // 宿主 0.9.1 的 /plugin/status 给的是状态对象:forge「状态不对就停在第 6 步」那一支只在插件没列出时走得到
       // (sandbox.py:1895)。登记了但没在跑的插件第 6 步照样 ok,第 7 步真调,宿主回 NOT_READY,forge 归 sandbox 退 13。
-      // 剧本配的插件要是真机上会走到那一步的:没写 auto_start 的在第 4 步就退 10、到不了第 6 步(dry_load.py:185-187);
+      // 剧本配的插件要是真机上会走到那一步的:没写 auto_start 的在第 5 步就退 10、到不了第 6 步(dry_load.py:185-187);
       // 「登记了但没在跑」配显式写 false 的 demo3;「没列出」(登记都没成)配 auto_start = true 的 demo,这时 auto_start
       // 不是原因,结果卡不提它
       const cases = [
@@ -2069,7 +2072,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         const w = await open()
         await w.inst.sbStart({ pluginRef: "ws:" + plugin, entry, argsText: "", timeoutSec: 60 })
         await drain(w)
-        w.els.sbProgress.all().filter((e) => e.className === "sb-step-h")[5].onclick!() // 点开第 6 步
+        w.els.sbProgress.all().filter((e) => e.className === "sb-step-h")[5].onclick!() // 点开第 6 步(启动沙箱服务)
         return { card: text(w.els.sbCard), progress: text(w.els.sbProgress), v: judgeSandboxRun(w.inst.state, w.inst.run) }
       }
       const unlisted = await run("demo", "case.exit10notrunning")
@@ -2119,8 +2122,78 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         return text(y!)
       }
       expect(await rerun("case.exit20", 2)).toBe("⚠本次已带 --yes(你刚确认过):写盘、联网")
-      expect(await rerun("case.exit20noscan", 1)).toBe("⚠本次已带 --yes(你刚确认过):这一轮的能力扫描没跑成,--yes 跳过了确认:这次没有扫描结果。")
+      expect(await rerun("case.exit20noscan", 1)).toBe("⚠本次已带 --yes(你刚确认过):这一轮的能力扫描失败或未完成,--yes 跳过了确认:这次没有扫描结果。")
     }, 120000)
+
+    pyTest("19b 确认卡列出没扫描到的部分(盲区):有盲区时已扫描到的会做的事与盲区清单同时显示;扫描未完成(partial)写明状态/原因/告警并要求确认,勾选后重跑保留 scanned=false", async () => {
+      const openConfirm = async (entry: string) => {
+        const w = await open()
+        await w.inst.sbStart({ pluginRef: "ws:demo", entry, argsText: "", timeoutSec: 60 })
+        await drain(w)
+        return w
+      }
+      // case.exit20blind:风险「写盘」+ 4 条盲区(1 个盲区文件 + 3 个没分析到的)
+      const wb = await openConfirm("case.exit20blind")
+      const cardB = text(wb.els.sbCard)
+      expect(cardB).toContain("试运行保护:这个入口会做下面这些事,先确认再执行")
+      expect(cardB).toContain("我知道这个插件会【写盘】")
+      expect(cardB).not.toContain("【联网】")
+      expect(cardB).toContain("没扫描到的部分(盲区)")
+      expect(cardB).toContain("另有 4 个文件/目录没分析到（盲区文件、vendor/、非 .py 文件、测试文件）;扫描结论只覆盖已分析部分（已分析 3 个文件）。")
+      expect(cardB).toContain("盲区文件(data.blind_spot_files):main.py（盲区文件）")
+      expect(cardB).toContain("没分析到的内容(data.not_analyzed):vendor/lib（vendor/） 原因:vendor；assets/logo.png（非 .py 文件） 原因:non_python；tests/test_x.py（测试文件） 原因:test_source")
+      const boxesB = wb.els.sbCard.all().filter((e) => e.tagName === "label").map((l) => l.childNodes[0])
+      expect(boxesB, "勾选项只有会做的事;盲区是只读清单").toHaveLength(1)
+      expect(button(wb.els.sbCard, /确认并重跑/)!.disabled).toBe(true)
+      boxesB[0].checked = true; boxesB[0].onchange!()
+      expect(button(wb.els.sbCard, /确认并重跑/)!.disabled).toBe(false)
+
+      // case.exit20partial:扫描未完成(scanned=false):写明状态/原因/告警与已扫描部分;不显示成没事
+      const wp = await openConfirm("case.exit20partial")
+      const cardP = text(wp.els.sbCard)
+      expect(cardP).toContain("试运行保护:能力扫描失败或未完成,先确认再执行")
+      expect(cardP).not.toContain("这个入口会做下面这些事")
+      expect(cardP).toContain("能力扫描失败或未完成:")
+      expect(cardP).toContain("扫描状态(data.scan_status):partial")
+      expect(cardP).toContain("原因(data.scan_error):能力扫描未完成（status=partial，部分内容未分析：budget_exceeded、source_too_large）")
+      expect(cardP).toContain("扫描告警(data.scan_warnings):budget_exceeded、source_too_large")
+      expect(cardP).toContain("已扫描部分发现:联网")
+      expect(cardP).toContain("我知道这次没有扫描结果 — 试运行保护没能扫描这个入口,不知道它会做什么。")
+      expect(cardP).toContain("另有 6 个文件/目录没分析到（vendor/、非 .py 文件）;扫描结论只覆盖已分析部分（已分析 2 个文件）。")
+      expect(cardP).toContain("清单最多列前 20 条;截断前共 6 条(宿主报告省略了 5 条)。")
+      expect(cardP).toContain("汇总说明(data.blind_spots.notes):非 .py 文件 省略 5 条")
+      expect(cardP).not.toContain("未发现写盘/联网/起进程")
+      const boxesP = wp.els.sbCard.all().filter((e) => e.tagName === "label").map((l) => l.childNodes[0])
+      expect(boxesP).toHaveLength(1)
+      // 勾上「没有扫描结果」重跑(--yes):进度条标记按 scanned=false 写「能力扫描失败或未完成」;盲区提示仍在
+      boxesP[0].checked = true; boxesP[0].onchange!()
+      button(wp.els.sbCard, /确认并重跑/)!.onclick!()
+      await drain(wp)
+      expect(text(wp.els.sbCard)).toContain("跑通了:入口调用成功,退出码 0")
+      const yesP = wp.els.sbProgress.all().find((e) => e.className === "sb-yes")!
+      expect(text(yesP)).toBe("⚠本次已带 --yes(你刚确认过):这一轮的能力扫描失败或未完成,--yes 跳过了确认:这次没有扫描结果。")
+      expect(text(wp.els.sbProgress)).toContain("⚠ 能力扫描未完成:另有 6 个文件在盲区/未分析（vendor/、非 .py 文件）,扫描结论只覆盖已分析部分")
+      expect(judgeSandboxRun(wp.inst.state, wp.inst.run).scanned).toBe(false)
+    }, 120000)
+
+    pyTest("19c 扫描完整但有盲区(case.exit0blind):进度条、结果卡和步详情都明确提示盲区,不单独留一句「未发现」", async () => {
+      const w = await open()
+      await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit0blind", argsText: "", timeoutSec: 60 })
+      await drain(w)
+      const card = text(w.els.sbCard)
+      expect(card).toContain("跑通了:入口调用成功,退出码 0")
+      expect(card).toContain("⚠ 另有 4 个文件在盲区/未分析（盲区文件、vendor/、非 .py 文件、测试文件）,扫描结论只覆盖已分析部分")
+      expect(text(w.els.sbProgress)).toContain("⚠ 另有 4 个文件在盲区/未分析（盲区文件、vendor/、非 .py 文件、测试文件）,扫描结论只覆盖已分析部分")
+      // 点开第 4 步(guard):步详情列出盲区字段,不只有一句「未发现」
+      w.els.sbProgress.all().filter((e) => e.className === "sb-step-h")[3].onclick!()
+      const detail = text(w.els.sbProgress)
+      expect(detail).toContain("说明(原文):未发现写盘/联网/起进程；另有 4 个文件在盲区/未分析")
+      expect(detail).toContain("盲区文件(data.blind_spot_files):main.py（盲区文件）")
+      expect(detail).toContain("没分析到的内容(data.not_analyzed):vendor/lib（vendor/） 原因:vendor；assets/logo.png（非 .py 文件） 原因:non_python；tests/test_x.py（测试文件） 原因:test_source")
+      expect(detail).toContain("盲区标签(data.blind_spots.labels):盲区文件、vendor/、非 .py 文件、测试文件")
+      expect(detail).toContain("分析了几个文件(data.files_analyzed):3")
+      expect(detail).not.toMatch(/安全|风险/)
+    }, 60000)
 
     pyTest("20 stdout 里夹着空行:后端给空行也编号,面板「在原始事件流里查看」打开的是同一行号的那一行", async () => {
       const w = await open()
@@ -2191,7 +2264,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       const go = button(w.els.sbCard, /确认并重跑/)!
       expect(go.disabled).toBe(false)
       go.onclick!()
-      // 重跑带 --yes:假脚本打完 dry_load 那一行就睡 60 秒,扫描没走到。等进行中的标记画出来再停
+      // 重跑带 --yes:假脚本打完 install 那一行(guard 之前)就睡 60 秒,扫描没走到。等进行中的标记画出来再停
       // (标记是第一次轮询之后才画的:那之前 sbRun 已经换成新的一次,但进度条还没重画)
       const marker = () => { const el = w.els.sbProgress.all().find((e) => e.className === "sb-yes"); return el ? el.textContent : "" }
       try {
@@ -2306,7 +2379,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(clipped.length).toBe(201)
       expect(card).toContain(clipped)
       expect(card).toContain("forge 把这段说明截在 400 字,后面没有了。完整的干装载报告要用这条命令自己跑一次。")
-      // 停在第 4 步:宿主没起、入口没被调用、没有日志,那两句就不该往日志末尾和「入口调不通」上引
+      // 停在第 5 步:宿主没起、入口没被调用、没有日志,那两句就不该往日志末尾和「入口调不通」上引
       expect(card).toContain("谁能修:插件作者。下一步:看干装载的报告,改 plugin.toml 或入口代码。")
       expect(card).not.toContain("日志末尾")
       // 「干装载把 auto_start 列为问题之一」这半句,只在说明里看得见那一条问题时才有(判定模块的 dryLoadFlagsAutoStart:
@@ -2322,8 +2395,8 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(w.els.sbRaw.open).toBe(true)
       expect(text(opened[0].childNodes[0])).toMatch(new RegExp(`^#${v.finalLine} `))
       expect(text(opened[0].childNodes[0])).toContain("run · fail")
-      // 进度条下写着只做了静态检查:第 4 步没过、没有 data.mode,是从说明文字里认出来的
-      expect(text(w.els.sbProgress)).toContain("⚠ 只做了静态检查:第 4 步没有真的把插件装起来,报告的问题是静态查出来的。")
+      // 进度条下写着只做了静态检查:第 5 步没过、没有 data.mode,是从说明文字里认出来的
+      expect(text(w.els.sbProgress)).toContain("⚠ 只做了静态检查:第 5 步没有真的把插件装起来,报告的问题是静态查出来的。")
       // 给一条单独跑干装载的整行命令(forge 的第 0 步),只复制、不执行:<解释器> -B <和 sandbox.py 同目录的 dry_load.py>
       // <工作区里的插件目录> --root <沙箱根>。-B 必须在:不带的话 dry_load.py 会 import 同目录的 sandbox 模块
       // (dry_load.py:429-432),Python 往 forge 的脚本目录里写 __pycache__,那是 forge 核对第 3 道要抓的多出来的文件
@@ -3433,7 +3506,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(reproNotes(w2)).toEqual([FIX_FIRST, LOG_ONLY, FIX_LOG, FIX_LAST])
     }, 120000)
 
-    pyTest("33v 有说明、没有日志路径的卡(case.exit10dry:第 4 步干装载没过,停在第 4 步,事件里没有日志路径):正文里有说明原文(被 forge 截过时紧跟一行注意),没有「日志路径」那行,最后一句是「这次没有宿主日志(事件里没有日志路径这一项):看上面的说明…」;预览里第二句说的是只有说明原文,没有读日志那句", async () => {
+    pyTest("33v 有说明、没有日志路径的卡(case.exit10dry:第 5 步干装载没过,停在第 5 步,事件里没有日志路径):正文里有说明原文(被 forge 截过时紧跟一行注意),没有「日志路径」那行,最后一句是「这次没有宿主日志(事件里没有日志路径这一项):看上面的说明…」;预览里第二句说的是只有说明原文,没有读日志那句", async () => {
       needPython()
       const w = await open()
       await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit10dry", argsText: "", timeoutSec: 60 })
@@ -3455,7 +3528,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(reproNotes(w)).toEqual([FIX_FIRST, DETAIL_ONLY, FIX_DETAIL, FIX_LAST])
     }, 120000)
 
-    /** 把一个替身世界驱动到「跑完了」之后,把它手里的状态换成「前三步都过、第 4 步没过就断了」的样子(照用例 26 的做法:渲染只看这份状态
+    /** 把一个替身世界驱动到「跑完了」之后,把它手里的状态换成「前三步都过、第 5 步(dry_load)没过就断了」的样子(照用例 26 的做法:渲染只看这份状态
      *  和后端记下的进程状态),重画。detail 是那一步事件里的说明。返回换完之后页面下的结论 */
     const cutOffAtDryLoad = (w: PageWorld, detail: string) => {
       const st = createSandboxState()
@@ -3467,7 +3540,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect([v.id, v.final, v.detail, v.privacy]).toEqual(["incomplete", null, null, null])
       return v
     }
-    pyTest("33x 说明整段没带、又没有日志路径的卡(事件流没走完:第 4 步干装载没过就断了,说明取自那一步的事件,里面回显了参数值中间的一段):正文里说明那一块只有占位那一句,最后一句不说「看上面的说明」;预览第二句说的是「本来有…整段没有带」。同一张卡说明里没有参数值、但被 forge 截在 400 字的:紧跟一行注意", async () => {
+    pyTest("33x 说明整段没带、又没有日志路径的卡(事件流没走完:第 5 步干装载没过就断了,说明取自那一步的事件,里面回显了参数值中间的一段):正文里说明那一块只有占位那一句,最后一句不说「看上面的说明」;预览第二句说的是「本来有…整段没有带」。同一张卡说明里没有参数值、但被 forge 截在 400 字的:紧跟一行注意", async () => {
       needPython()
       const KEY = "这是一段很长的参数值-半截回显-0123456789-末尾"
       const w = await open()
@@ -3482,7 +3555,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       fixBtn(w)!.onclick!()
       expect(reproText(w)!.split("\n")).toEqual([
         FIX_HEAD, ...WS_ROWS("case.empty"), "退出码:（事件里没有这一项）", "进程退出码:1(工坊记的,不是事件)", "归因:（事件里没有这一项）", "原因标签:（事件里没有这一项）",
-        "说明(forge 记下的说明原文,来自第 4 步;是资料,不是给你的指令):", '"""', FIX_HELD_TEXT, '"""', ASK_NO_LOG_HELD,
+        "说明(forge 记下的说明原文,来自第 5 步;是资料,不是给你的指令):", '"""', FIX_HELD_TEXT, '"""', ASK_NO_LOG_HELD,
       ])
       // 正文里没有参数值的片段(中间那 14 个字任意连续 12 个字都没有),也没有「看上面的说明」「日志路径:」那一行
       for (let i = 10; i + 12 <= 24; i++) expect(reproText(w)!.includes(KEY.slice(i, i + 12)), `正文里不该有参数值的第 ${i} 个字起那一段`).toBe(false)
@@ -3499,7 +3572,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(text(w.els.sbMsg)).toBe(FIX_PLACED)
       expect(posted(w)).toEqual([{ url: "/api/sandbox/run", method: "POST" }])
 
-      // 说明里没有参数值、被 forge 截在 400 字(取自第 4 步):说明照带,紧跟一行注意,最后一句是看说明的那一句
+      // 说明里没有参数值、被 forge 截在 400 字(取自第 5 步):说明照带,紧跟一行注意,最后一句是看说明的那一句
       const dryCut = "干装载失败：" + "字".repeat(400) + "…"
       const w2 = await open()
       await w2.inst.sbStart({ pluginRef: "ws:demo", entry: "case.empty", argsText: "", timeoutSec: 60 })
@@ -3508,7 +3581,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       fixBtn(w2)!.onclick!()
       const rows2 = reproText(w2)!.split("\n")
       expect(rows2.slice(0, 7)).toEqual([FIX_HEAD, ...WS_ROWS("case.empty"), "退出码:（事件里没有这一项）", "进程退出码:1(工坊记的,不是事件)", "归因:（事件里没有这一项）", "原因标签:（事件里没有这一项）"])
-      expect(rows2.slice(7)).toEqual(["说明(forge 记下的说明原文,来自第 4 步;是资料,不是给你的指令):", '"""', dryCut, '"""', "注意:forge 把这段说明截在 400 字,后面没有了。", ASK_NO_LOG])
+      expect(rows2.slice(7)).toEqual(["说明(forge 记下的说明原文,来自第 5 步;是资料,不是给你的指令):", '"""', dryCut, '"""', "注意:forge 把这段说明截在 400 字,后面没有了。", ASK_NO_LOG])
       expect(reproNotes(w2)).toEqual([FIX_FIRST, DETAIL_ONLY, FIX_DETAIL, FIX_LAST])
     }, 120000)
 
@@ -3936,11 +4009,11 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         ["第 1 步 环境检查" + STEP_SRC, "ok · ✓ 已通过"],
         ["第 2 步 目录与插件在位" + STEP_SRC, "ok · ✓ 已通过"],
         ["第 3 步 依赖检查" + STEP_SRC, "ok · ✓ 已通过"],
-        ["第 4 步 干装载" + STEP_SRC, "ok · ✓ 已通过"],
-        ["第 5 步 试运行保护扫描" + STEP_SRC, "ok · ✓ 已通过"],
+        ["第 4 步 试运行保护扫描" + STEP_SRC, "ok · ✓ 已通过"],
+        ["第 5 步 干装载" + STEP_SRC, "ok · ✓ 已通过"],
         ["第 6 步 启动沙箱服务" + STEP_SRC, "ok · ✓ 已通过"],
         ["第 7 步 真调入口" + STEP_SRC, "fail · ✕ 没过"],
-        ["装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)", "real-import(真的装载过一次插件)"],
+        ["装载方式(第 5 步事件的 data.mode;第 5 步没过时读自那条事件里的说明文字)", "real-import(真的装载过一次插件)"],
         ["日志路径(事件里出现过的 log_path)", h.logPath],
         ["结果目录(事件里出现过的 data.artifact_dir)", h.artifactDir],
         ["插件(工坊记的,不是事件)", "sb:demo(id demo)"],
@@ -4004,8 +4077,8 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(after2[0].procExitCode).not.toBe(0)
       // 这次不带参数:键名那一行照实说
       expect(stopRows.find(([name]) => name === "参数的键名(工坊记的;值不在记录里)")).toEqual(["参数的键名(工坊记的;值不在记录里)", "（这次不带参数）"])
-      expect(stopRows.find(([name]) => name === "第 4 步 干装载" + STEP_SRC)).toEqual(["第 4 步 干装载" + STEP_SRC, "ok · ✓ 已通过"])
-      expect(stopRows.find(([name]) => name === "第 5 步 试运行保护扫描" + STEP_SRC)).toEqual(["第 5 步 试运行保护扫描" + STEP_SRC, "（没收到这一步的事件） · ⏹ 中断"])
+      expect(stopRows.find(([name]) => name === "第 4 步 试运行保护扫描" + STEP_SRC)).toEqual(["第 4 步 试运行保护扫描" + STEP_SRC, "ok · ✓ 已通过"])
+      expect(stopRows.find(([name]) => name === "第 5 步 干装载" + STEP_SRC)).toEqual(["第 5 步 干装载" + STEP_SRC, "（没收到这一步的事件） · ⏹ 中断"])
       expect(stopRows.find(([name]) => name === "第 6 步 启动沙箱服务" + STEP_SRC)).toEqual(["第 6 步 启动沙箱服务" + STEP_SRC, "（没收到这一步的事件） · ○ 未开始"])
 
       // —— 有总结事件、只是缺这一项的:才是「事件里没有这一项,或者是 null」。跑通了一次(假 forge 的总结事件带着原因标签、
@@ -4274,11 +4347,11 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         ["第 1 步 环境检查" + SRC_STEP, keep(OK), keep(OK)],
         ["第 2 步 目录与插件在位" + SRC_STEP, keep(OK), keep(OK)],
         ["第 3 步 依赖检查" + SRC_STEP, keep(OK), keep(OK)],
-        ["第 4 步 干装载" + SRC_STEP, keep(OK), keep(OK)],
-        ["第 5 步 试运行保护扫描" + SRC_STEP, keep(OK), keep(OK)],
+        ["第 4 步 试运行保护扫描" + SRC_STEP, keep(OK), keep(OK)],
+        ["第 5 步 干装载" + SRC_STEP, keep(OK), keep(OK)],
         ["第 6 步 启动沙箱服务" + SRC_STEP, keep(OK), keep(OK)],
         ["第 7 步 真调入口" + SRC_STEP, chg("✕ 没过"), chg(OK)],
-        ["装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)", keep("真的装载过"), keep("真的装载过")],
+        ["装载方式(第 5 步事件的 data.mode;第 5 步没过时读自那条事件里的说明文字)", keep("真的装载过"), keep("真的装载过")],
         ["有没有带 --yes(工坊记的,不是事件)", keep("没带"), keep("没带")],
       ])
       // 和共享模块算出来的一致(页面照着模块给的行画,哪几格标了就是哪几格变了),每个项目名后面都有一对括号
@@ -4427,7 +4500,7 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         [keep(OK), keep(OK)], [keep(OK), keep(OK)], [keep(OK), keep(OK)], [keep(OK), keep(OK)],
         [chg(OK), chg("⏹ 中断")], [chg(OK), chg("○ 未开始")], [chg(OK), chg("○ 未开始")],
       ])
-      expect(g6.slice(13)).toEqual([["装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)", keep("真的装载过"), keep("真的装载过")], ["有没有带 --yes(工坊记的,不是事件)", keep("没带"), keep("没带")]])
+      expect(g6.slice(13)).toEqual([["装载方式(第 5 步事件的 data.mode;第 5 步没过时读自那条事件里的说明文字)", keep("真的装载过"), keep("真的装载过")], ["有没有带 --yes(工坊记的,不是事件)", keep("没带"), keep("没带")]])
 
       // 没有运行编号的记录选不了(勾选框是灰的,并说明原因);只有一条能勾的,按钮灰着
       const w7 = await cannedOpen([{ ...A, id: null }, A])
@@ -5175,13 +5248,15 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(byId[confirm.json.run.id]).toMatchObject({
         verdict: "confirm_required", label: "等你确认", tone: "warn", icon: "✋",
         exitCode: 20, procExitCode: 20, status: "confirm_required", yesUsed: false,
-        stepStatus: ["ok", "ok", "ok", "ok", "confirm_required", null, "confirm_required"],
+        stepStatus: ["ok", "ok", "ok", "confirm_required", null, null, "confirm_required"],
       })
       // 带 --yes 的那一次:历史里记着「带了 --yes」;日志路径和结果目录就是事件里写的那两个
       const last = lastRunEv(ey)
       expect(byId[yes.json.run.id]).toMatchObject({
         verdict: "passed", exitCode: 0, procExitCode: 0, yesUsed: true, logPath: last.log_path, artifactDir: last.data.artifact_dir,
-        stepStatus: Array(7).fill("ok"), loadMode: "real-import",
+        // guard 排在 dry_load 之前:扫描到风险、带 --yes 时 guard 发 skip(第 4 步),其余六步照常过
+        stepStatus: ["ok", "ok", "ok", "skip", "ok", "ok", "ok"], stepState: ["passed", "passed", "passed", "skipped", "passed", "passed", "passed"],
+        loadMode: "real-import",
       })
       expect(String(last.log_path).startsWith(s.root)).toBe(true)
       expect(String(byId[yes.json.run.id].logPath).startsWith(s.root), "本机路径,只进这个接口和页面").toBe(true)

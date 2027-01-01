@@ -26,12 +26,17 @@ const SHORTS = [
 ]
 
 describe("forge 接入线:钉版与锁一致", () => {
-  test("forge-pin.json 与 corpus.lock 的 source / commit / ref / version 一致", () => {
+  test("forge-pin.json 与 corpus.lock 的 source / commit / ref / version / 哈希 / 文件数一致", () => {
     expect(entry, "锁里没有 " + pin.slug).toBeTruthy()
     expect(pin.source, "pin 与锁的 source 不一致(pull_forge --check 会报口径冲突)").toBe(entry.source)
     expect(pin.commit, "pin 与锁的 commit 不一致").toBe(entry.commit)
     expect(pin.ref, "pin 与锁的 ref 不一致").toBe(entry.ref)
     expect(pin.version, "pin 与锁的 version 不一致").toBe(entry.version)
+    expect(pin.version_source, "pin 与锁的 version_source 不一致").toBe(entry.version_source)
+    expect(pin.archive_format, "pin 与锁的 archive_format 不一致").toBe(entry.archive_format)
+    expect(pin.archive_sha256, "pin 与锁的 archive_sha256 不一致").toBe(entry.archive_sha256)
+    expect(pin.computedHash, "pin 与锁的 computedHash 不一致").toBe(entry.computedHash)
+    expect(pin.files, "pin 与锁的文件数不一致").toBe(entry.files)
     expect(pin.corpus_root).toBe("market-corpus/" + pin.slug + "/src")
     expect(pin.kind).toBe("forge")
   })

@@ -369,8 +369,8 @@ Linux 首装包**不带 `_engine`**,也不带市场语料与便携版 git(v1.2.8
 ### `plugin-forge`(插件制造专家团,`fengdiehualian/plugin-forge`)
 
 - 上游:`fengdiehualian/plugin-forge`,**MIT**(依据本机语料的 `src/LICENSE`,每次生成时现读;版权人 `云朵 (HorizonCloudy)`)。另有一份 `NOTICE`,是署名与设计致谢,自己写明不附加许可条件。
-- **fork 来源**:`fengdiehualian/plugin-forge` 是 N.E.K.O 插件工坊维护者的 fork,**经原作者同意 fork**;原上游 `HorizonCloudy/plugin-forge` 已归档(只读)。版权声明与许可全文(`src/LICENSE`、`src/NOTICE`)原样保留,正文未改,commit、`archive_sha256`、`computedHash` 与上游归档时的 main 相同。
-- **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `main` 上的完整提交 `769e6e6aeefbae794b98e8e0d7c04690bcdd2725`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `0f1203bef97abdbc12c20d47bf48e7cdc170c380b5d83dbeaff2b32289616c60`;树哈希 `computedHash` `5a877432a39de772042c3def1b19f5a366b7105d8008f9f19935f2d211b786d2`;共 85 个文件,落盘在 `market-corpus/plugin-forge/src`。
+- **fork 来源**:`fengdiehualian/plugin-forge` 是 N.E.K.O 插件工坊维护者的 fork,**经原作者同意 fork**;原上游 `HorizonCloudy/plugin-forge` 已归档(只读)。版权声明与许可全文(`src/LICENSE`、`src/NOTICE`)原样保留;fork 在归档时的 main 之后还有自己的提交,本仓库钉的是 fork main 上的提交(commit、`archive_sha256`、`computedHash` 见下一条),不再与上游归档时的 main 相同。
+- **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `main` 上的完整提交 `db620f57c5efe90c24d7c4a35b3b7cab62c16997`(版本 `2.9.0`,照上游的 `plugin.json`);`archive_sha256` `a62d23fa4a97f52df4a2b8469253c50eb523a6e06b4886bd0c072a97d83964d7`;树哈希 `computedHash` `32a7f242c47173c116d2a5778e1ca9325cddf3e86507ac6cc7cb4c6ba2ed1870`;共 86 个文件,落盘在 `market-corpus/plugin-forge/src`。
 - **为什么锁提交、不锁标签**(issue #51):工坊的试运行面板要调 forge 的 `sandbox.py run` 子命令,它在 `v2.9.0` 标签之后才加进 `main`,标签指向的提交里还没有。所以 `ref` 如实写 `main`、不写成标签;上游发了含 `run` 的标签就切回标签。
 - 拉取与核对:`node workbench/pull_forge.cjs`。钉版记了两处:`market-corpus/corpus.lock.json` 的 `plugin-forge` 条目与 `packs/neko-plugin/skill/neko-plugin-dev/references/forge-pin.json`,两处不一致由 `test/forge-wire.test.ts` 拦。
 - 分发口径:**v1.2.89 起随 Windows 安装包分发**——在 `corpus.tar.xz` 里,与整个语料一起;上游的 MIT 全文与版权声明(连同其 `NOTICE`)都在语料目录里原样带上。
@@ -442,4 +442,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-生成于:2026-12-29
+生成于:2027-01-01

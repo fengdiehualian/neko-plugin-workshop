@@ -73,13 +73,13 @@
       "source": "fengdiehualian/plugin-forge",
       "kind": "forge",
       "ref": "main",
-      "commit": "769e6e6aeefbae794b98e8e0d7c04690bcdd2725",
+      "commit": "db620f57c5efe90c24d7c4a35b3b7cab62c16997",
       "version": "2.9.0",
       "version_source": "plugin.json",
       "archive_format": "tar",
-      "archive_sha256": "0f1203bef97abdbc12c20d47bf48e7cdc170c380b5d83dbeaff2b32289616c60",
-      "computedHash": "5a877432a39de772042c3def1b19f5a366b7105d8008f9f19935f2d211b786d2",
-      "files": 85,
+      "archive_sha256": "a62d23fa4a97f52df4a2b8469253c50eb523a6e06b4886bd0c072a97d83964d7",
+      "computedHash": "32a7f242c47173c116d2a5778e1ca9325cddf3e86507ac6cc7cb4c6ba2ed1870",
+      "files": 86,
       "anchors": [
         {
           "id": "plugin-manifest",
@@ -112,7 +112,7 @@
           ]
         }
       ],
-      "updated_at": "2026-12-18T15:13:11.562Z",
+      "updated_at": "2027-01-01T08:29:35.927Z",
       "transport": "git"
     },
     "neko-plugin-skill": {

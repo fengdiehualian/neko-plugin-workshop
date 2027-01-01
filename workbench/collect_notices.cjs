@@ -477,8 +477,8 @@ lines.push("")
         : "(本机没有这份语料,`src/LICENSE` 没读到;判定见第 2 节)") + "。")
     if (forge.fork_of) {
       lines.push("- **fork 来源**:`" + forge.source + "` 是 N.E.K.O 插件工坊维护者的 fork,**" + (forge.fork_note || "经原作者同意 fork")
-        + "**;原上游 `" + forge.fork_of + "` 已归档(只读)。版权声明与许可全文(`src/LICENSE`、`src/NOTICE`)原样保留,正文未改,"
-        + "commit、`archive_sha256`、`computedHash` 与上游归档时的 main 相同。")
+        + "**;原上游 `" + forge.fork_of + "` 已归档(只读)。版权声明与许可全文(`src/LICENSE`、`src/NOTICE`)原样保留;"
+        + "fork 在归档时的 main 之后还有自己的提交,本仓库钉的是 fork main 上的提交(commit、`archive_sha256`、`computedHash` 见下一条),不再与上游归档时的 main 相同。")
     }
     lines.push("- **正文在开发仓库里**:v1.2.64 至 v1.2.88 不进安装包,v1.2.89 起随 Windows 安装包分发(见第 0 节)。上游 `" + forgeRef + "` 上的完整提交 `" + forgeCommit + "`(版本 `" + forgeVersion
       + "`,照上游的 `" + String(forge.version_source || "?") + "`);`archive_sha256` `" + String(forge.archive_sha256 || "?")

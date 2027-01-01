@@ -1553,13 +1553,13 @@ const HELP_DOC=[
     '想先试试插件能不能跑通?点右上角「⚙ 设置」→ 最后一个页签「🐾 试运行沙箱」:选插件、选入口、填参数,点「▶ 开始试运行」,七步进度和结果都在那里看。第一次用要在命令行里跑一遍面板里列的几条命令(取 forge、取源码、装依赖这几条都要联网);试运行会真的执行插件代码。'
   ]},
   {t:'试运行沙箱',ls:[
-    '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境(叫沙箱,在工坊文件夹的 runtime\\\\sandbox 里)真的调用一次插件入口,看它跑不跑得通;沙箱用的是另一套端口和数据目录,和平时的 N.E.K.O 分开。',
+    '「⚙ 设置」的最后一个页签「🐾 试运行沙箱」:在一个独立的小环境(叫沙箱,在工坊文件夹的 runtime\\\\sandbox 里)真的调用一次插件入口,看它跑不跑得通;沙箱用的是另一套端口和数据目录,和平时的 N.E.K.O 分开。沙箱不是权限隔离:插件以用户权限运行,能读到本机文件,只试运行信得过的插件。',
     '几个词:哈基米就是工坊里的 AI 助手(按钮上写的「AI」、规则里写的 Agent 都是它);沙箱服务是沙箱里替你跑插件的程序,面板上说的宿主就是它;forge 是试运行用的工具(开源项目 plugin-forge 里的脚本 sandbox.py),每一步都是它在做;入口是插件能被调用的一项功能(名字叫入口 id,下拉里列的是从插件源码里扫出来的);参数是调用入口时给的内容,形如 {"text": "你好"},用不到就留空;退出码是跑完留下的一个数字,0 是跑通了,别的各代表一种没跑通的原因;原因标签是没跑通时宿主或 forge 给的一个简短代号(英文大写),面板在后面附中文名;导出(export)是入口被调用后插件交回来的数据;原始事件流是 forge 每做完一步吐出的一行行记录;占位是用一句固定的字代替原来的内容,比如 <参数已略去>、<用户>。',
     '一键安装部署:沙箱还没准备过、或者只差装依赖的运行环境时,面板最上面有「🚀 一键安装部署」或「🧩 一键补齐环境」按钮:点它并确认后,工坊会按顺序自动做五步:取 forge、环境检查、取源码、同步源码、装依赖(已经就位的步骤会自动跳过)。要联网,克隆模式会下载几百 MB 的 N.E.K.O 源码,装依赖大约 200 个包、300 MB(有 uv 大约 2 分钟,只有 pip 十几分钟);进行中面板显示每一步的状态和当前阶段,可以随时点「⏹ 按 PID 停止」;哪一步没成都会停下来并显示原因,可以点「重试」接着来(已经完成的步骤会跳过),什么时候失败都不会自动删掉沙箱文件夹。第一次点一键之前可以在下拉里选模式:克隆模式把 N.E.K.O 源码下载一份进沙箱文件夹(推荐);外部模式要填你自己的 N.E.K.O 源码文件夹的完整路径(里面有 plugin/user_plugin_server.py 和 requirements.txt),它不会改你的源码文件,但装依赖会在那个目录里执行依赖安装(可能运行源码里的构建脚本),也不会同步你的源码目录(需要更新请自己 git pull)。沙箱配置读不动、源码目录不完整或者 forge 修不了(对不上、多出文件、版本不对)时不会给一键按钮,按面板上的提示处理。一键安装部署和试运行一样只由你在面板上点按钮触发;不想用一键,下面列出的整行命令照旧可以手动跑。部署没成功时(结论是「没成功」「安装脚本没起来」「等太久了」),结果卡上还有「🛠 让 AI 帮我修（部署）」按钮:点了先出预览(预览里写明这段话会进入对话记录、发给模型服务商,不会自动发送),点「放进输入框(不发送)」才进输入框;里面是结果卡上的模式、失败步骤、退出码和每一步的状态,加上工坊记下的脱敏诊断(沙箱文件夹和源码目录的真实路径、每一步的说明最多 500 字、stderr 末尾最多 8192 字、部署开始时的环境预检);能认出来的密钥类内容已换成 <已隐去>,说明、stderr 和环境预检里用户文件夹下的用户名已换成 <用户>(环境预检里解释器那一行也换),沙箱文件夹和源码目录两行保留真实路径,所以这段话不能往公开的地方贴;工坊没有附上入口参数值(部署没有)、原始事件行和插件返回的数据;刷新页面后只要工坊还留着这次诊断,结果卡和按钮照常恢复;部署进行中、已经完成或者你自己点停止的卡上没有这个按钮。',
     '第一次用要先准备沙箱:可以点面板上的「🚀 一键安装部署」自动准备(要联网,按顺序自动做取 forge、环境检查、取源码、同步源码、装依赖,进行中显示每一步的状态,失败可以重试);也可以按下面列出的几条整行命令手动跑(取 forge、环境检查、取源码、同步源码、装依赖),每条右边有「📋 复制」。打开命令行(Windows 上按 Win+R、输入 cmd、回车),把命令贴进去(按 Ctrl+V 或者点鼠标右键)按回车跑,一条跑完再跑下一条;全部跑完点「🔄 刷新」,上面的提示消失就是准备好了。几条各是干什么的:取 forge 是把 forge 下载到工坊文件夹的 market-corpus 里(只是一批脚本文件),要联网(电脑上没装 Git 也行:v1.2.89 起 Windows 安装包自带便携版 git,更早装的工坊要先装 Git);环境检查只看不改;取源码、同步源码是把 N.E.K.O 源码弄进沙箱、更新到最新,要联网;装依赖是把沙箱里那套 N.E.K.O 要用的库装齐(大约 200 个包、300 MB),要联网,有 uv 大约 2 分钟,只有 pip 十几分钟。装依赖需要 uv,或者带 venv 的 Python(装 Python 库用的部件)。${process.platform === "win32" ? "工坊自带的 Python 能不能用来装依赖,以面板为准(v1.2.87 起新安装的工坊能;更早安装、后来只升级的工坊不一定能):面板在「装依赖」那一行的位置写明原因、不给这条命令时,装一个完整版的 Python(带 venv)或者 uv;用完整版 Python 的话,在工坊文件夹里新建 wb-studio.config.json,写 {\"sandboxPython\": \"C:/完整版 Python 的安装文件夹/python.exe\"}(路径换成你的),保存后重新打开工坊。" : "Linux 首装包自带的 Python 带 venv,可以直接用;万一不能用,面板会在「装依赖」那一行的位置写明原因、不给这条命令,这时在工坊文件夹里新建或打开 wb-studio.config.json,在 sandboxPython 里填一个带 venv 的 Python 的路径。"}',
     '「取源码」有两条,只能跑其中一条,跑哪一条决定沙箱是哪种模式:不带 --repo 是克隆模式(推荐),N.E.K.O 源码下载一份进沙箱文件夹(runtime\\\\sandbox,几百 MB),以后试运行工作区里的插件会自动复制进沙箱;带 --repo 是外部模式,直接用你自己的 N.E.K.O 源码目录(手里要有源码文件夹),命令里尖括号括着的那一段换成那个文件夹的路径;这种模式下工坊不会自动复制,要按面板给的 plugin-add 命令(「手动放入插件」,命令里的尖括号换成插件文件夹的路径)自己放,再从「沙箱里已有的插件」里选。',
     '跑完之后插件副本会留在沙箱里,不会自动撤掉:结果卡上「放进沙箱的副本」那一段写着副本在哪,并有「📋 复制撤掉插件的命令」(就是 forge 的 plugin-rm 命令)。试运行的产物(导出、入口参数值这些,在沙箱文件夹的 runs 子文件夹里)按 forge 的默认值保留 7 天,之后每跑一次试运行顺手清掉过期的;沙箱服务的日志在沙箱文件夹的 logs 子文件夹里,每启动一次沙箱服务多一个,forge 不会自动清,想删要自己删(logs 这个文件夹本身别删,forge 启动沙箱服务时要往里写)。',
-    '没跑通时看退出码:10 插件代码有问题(找插件作者)、11 缺依赖(你或插件作者)、12 宿主不允许这个能力(平台的限制,不是插件的 bug)、13 沙箱或环境没配好、14 宿主接口版本对不上(先同步沙箱里的源码,别改插件)、16 没跑完(等太久或者被取消);卡上「谁能修 / 下一步」是照它给的建议。20 是试运行保护拦下了、还没有执行:卡上列出这个入口会做的事,逐项勾选后点「确认并重跑(带 --yes)」才跑(--yes 就是「我确认过了」的开关),勾完不会自己重跑;确认只对这一次有效,换了参数、换了入口或改了插件代码都要重新确认。',
+    '没跑通时看退出码:10 插件代码有问题(找插件作者)、11 缺依赖(你或插件作者)、12 宿主不允许这个能力(平台的限制,不是插件的 bug)、13 沙箱或环境没配好、14 宿主接口版本对不上(先同步沙箱里的源码,别改插件)、16 没跑完(等太久或者被取消);卡上「谁能修 / 下一步」是照它给的建议。20 是试运行保护拦下了、还没有执行(确认前连干装载都没跑,插件代码没有导入、没有执行):卡上列出这个入口会做的事,逐项勾选后点「确认并重跑(带 --yes)」才跑(--yes 就是「我确认过了」的开关),勾完不会自己重跑;确认只对这一次有效,换了参数、换了入口或改了插件代码都要重新确认。能力扫描失败或未完成时也会拦下来先让你确认:卡上写明扫描状态和原因,不当作没事;vendor/、非 .py 文件、测试文件等没分析到的部分会列在确认卡上,扫描结论只覆盖已分析部分。',
     '参数预设:参数框旁可以按「插件 + 入口」存几套参数,下次从下拉里选一套点「填入参数框」。预设连参数值一起原样存(不加密)在工坊文件夹的 runtime 文件夹里(sandbox-presets.json),参数里别放密码;试运行的参数也一样,forge 每次都把入口参数值原样写进沙箱文件夹里的结果目录(默认留 7 天)。填入只会填参数,不会运行。要改一套预设:先在下拉里选中它(名字框会跟着显示这套的名字;你自己在名字框里敲过字的不跟着变),改好参数再点「保存为预设」,会先问你一句,确定后换掉它原来的参数;想另存一套,就把名字换成别的。「删除」删掉下拉里选中的那套,会先问你一句。',
     '运行历史:面板下方的「🕘 运行历史」每跑完一次试运行多一条,记时间、结论、退出码和七步各自的状态;参数只记名字(键名,最多列前 50 个)、不记值,不含插件返回的数据和事件原文。原因标签是宿主回的一个代号,面板在后面附中文名:里面和这次参数值相同的片段换成 <参数已略去>再记,认得出是长参数值的半截时,原因标签这一项不记(换成一句占位);插件只把参数的一小段拼进去的,工坊认不出来。历史只在内存里,工坊重启就没有了;最多留 50 条,满了挤掉最旧的。',
     '两次对比:展开「运行历史」,在两条记录前面勾上「用来对比」,点「对比选中的两条」,两条并排成一张表,不一样的格子标着「变了」(一次只比两条:勾第三条时最早勾的那条自动取消)。比的是退出码、七步各自的状态、原因标签这些,不比插件返回的数据。',
@@ -3264,7 +3264,7 @@ function sbRenderGate(){
 }
 function sbRenderFoot(){
   sbEmpty(sbFoot);
-  sbPut(sbFoot,'div',null,'试运行靠的是 plugin-forge 里的脚本 sandbox.py(工坊钉住的那一份,每次运行前都会核对它的源码文件没被改过)。试运行会真的执行插件代码。退出码 20 表示试运行保护拦下了,还没有执行;你确认之后才会在沙箱里跑。');
+  sbPut(sbFoot,'div',null,'试运行靠的是 plugin-forge 里的脚本 sandbox.py(工坊钉住的那一份,每次运行前都会核对它的源码文件没被改过)。试运行会真的执行插件代码。退出码 20 表示试运行保护拦下了,还没有执行(确认前连干装载都没跑,插件代码没有导入、没有执行);你确认之后才会在沙箱里跑。能力扫描失败或未完成也会先拦下确认;vendor/、非 .py 文件、测试文件等没分析到的部分会列出来,扫描结论只覆盖已分析部分。');
   // 「Agent 不自己跑试运行脚本」这条拦截在当前底座下生不生效(后端按当前底座判):只在 OpenCode 内置引擎下生效,
   // ZCode / CLI 底座不向工坊转交权限询问,拦不住 —— 照实写,不让人以为两种底座下都拦得住
   const gate=sbSt.agentGate;
@@ -3351,12 +3351,12 @@ function sbOnPlugin(){
   // plugin.toml 的 id 不一样时两样都要看见,不能把目录名说成「读自 plugin.toml」
   const diff=sbDirDiffers(t);
   sbPut(sbPluginInfo,'div',null,(diff?('目录 '+t.ref.slice(3)+' · id '+(t.tomlId||'(没写)')):('id:'+(t.id||'(没写)')))+' · 名称:'+(t.name||'(没写)')+' · 版本:'+(t.version||'(没写)')+'(读自 plugin.toml)');
-  if(diff)sbPut(sbPluginInfo,'div','warn','⚠ 目录名和 plugin.toml 里的 id 不一样:试运行按目录名「'+t.ref.slice(3)+'」找这个插件;forge 的干装载按 plugins.<目录名> 解析入口,两者对不上时第 4 步会没过。要让它们一致:改目录名,或者改 plugin.toml 里的 id。');
+  if(diff)sbPut(sbPluginInfo,'div','warn','⚠ 目录名和 plugin.toml 里的 id 不一样:试运行按目录名「'+t.ref.slice(3)+'」找这个插件;forge 的干装载按 plugins.<目录名> 解析入口,两者对不上时第 5 步会没过。要让它们一致:改目录名,或者改 plugin.toml 里的 id。');
   // auto_start 的原值也读自 plugin.toml;不是 true 就提醒。两种情况在 forge 那儿结局不一样(dry_load.py:185-187 只把「没写」当问题,
-  // 显式写 false 不算;真跑记录 02-demo_broken 没写,停在第 4 步、宿主根本没起):没写的过不了干装载;显式 false 的干装载会过,
+  // 显式写 false 不算;真跑记录 02-demo_broken 没写,停在第 5 步、宿主根本没起):没写的过不了干装载;显式 false 的干装载会过,
   // 到真调入口时宿主不会自动启动它,回「登记了但没在跑」(plugin/runs/trigger_service.py:252-262)
   if(t.autoStart===false)sbPut(sbPluginInfo,'div','warn','⚠ plugin.toml 里 auto_start 是 false:宿主不会自动启动它,真调入口时大概率调不通。');
-  else if(t.autoStart!==true)sbPut(sbPluginInfo,'div','warn','⚠ plugin.toml 里没写 auto_start:forge 的干装载会把它列为问题,试运行会停在第 4 步(退出码 10),宿主根本不会启动。想让宿主自动启动,在 [plugin_runtime] 下加一行 auto_start = true;不需要自动启动的也显式写上 auto_start = false,干装载才过得了');
+  else if(t.autoStart!==true)sbPut(sbPluginInfo,'div','warn','⚠ plugin.toml 里没写 auto_start:forge 的干装载会把它列为问题,试运行会停在第 5 步(退出码 10),宿主根本不会启动。想让宿主自动启动,在 [plugin_runtime] 下加一行 auto_start = true;不需要自动启动的也显式写上 auto_start = false,干装载才过得了');
   sbEmpty(sbEntryInfo);
   if(!(t.entries&&t.entries.length))sbPut(sbEntryInfo,'div','warn','⚠ 没扫到入口:可以选「手动填写」');
   sbPut(sbEntryInfo,'div',null,'入口是从插件源码里扫出来的(@plugin_entry),可能不全;没看到就选「手动填写」');
@@ -3447,6 +3447,7 @@ function sbBegin(run,req){
   sbRunSvcSeq=sbSvcSeqGot;
   sbRenderFormLock();sbRenderService();sbSchedule(0);
 }
+function sbStepOf(v,key){return v&&Array.isArray(v.steps)?(v.steps.find(function(s){return s&&s.key===key})||null):null}
 async function sbStart(req){
   const body=req||sbValidate();
   if(!body)return;
@@ -3466,7 +3467,7 @@ async function sbStart(req){
     // 带 --yes 重跑:记下上一轮确认卡列出的事(扫描没跑成时是空的),重跑标记在这次扫描结果还没到时先写它
     let yes=[];
     if(body.confirmFor&&sbState&&sbRun){
-      const pg=sbMod.judgeSandboxRun(sbState,sbRun).steps[4];
+      const pg=sbStepOf(sbMod.judgeSandboxRun(sbState,sbRun),'guard');
       yes=(pg&&pg.risks?pg.risks.map(function(x){return x.label}):[]);
     }
     sbBegin(j.run,body);sbYesRisks=yes;
@@ -3582,21 +3583,21 @@ function sbRenderProgress(v){
       sbPut(s,'span',null,p.label);
     });
   }
-  // 带 --yes 重跑时把这次确认过的事亮出来(方案 6.9)。写什么按第 5 步已经收到的事件来:
+  // 带 --yes 重跑时把这次确认过的事亮出来(方案 6.9)。写什么按第 4 步(guard)已经收到的事件来:
   //   还没收到 guard 的事件 → 进行中就说「扫描结果还没到」,已经结束就说「没走到扫描这一步」;上一轮确认时列出的事
-  //   另起一句写明是上一轮的;最后一条是 warn / skip(能力扫描没跑成,--yes 跳过了确认)→ 这次没有扫描结果;
+  //   另起一句写明是上一轮的;scanned=false 或最后一条是 warn(能力扫描失败/未完成,--yes 跳过了确认)→ 这次没有扫描结果;
   //   扫描跑成了、列了会做的事 → 原样列出;没列 → 「这次扫描没有列出会做的事」。
   // 以前的写法在事件到之前就写「这次扫描没有列出会做的事」,那是替 forge 下结论。
   if(sbRun.yesUsed){
-    const g=v.steps[4],y=sbPut(sbProgress,'div','sb-yes');
+    const g=sbStepOf(v,'guard'),y=sbPut(sbProgress,'div','sb-yes');
     sbPut(y,'span','sb-i-warn','⚠');
     const last='上一轮确认时列出的是:'+sbYesRisks.join('、')+'。';
     let text='本次已带 --yes(你刚确认过):';
-    if(g.status===null){
+    if(!g||g.status===null){
       text+=sbRun.alive?'这一轮的扫描结果还没到。':'这次没有走到扫描这一步,没有新的扫描结果。';
       if(sbYesRisks.length)text+=last;
-    }else if(g.status==='skip'||g.status==='warn'){
-      text+='这一轮的能力扫描没跑成,--yes 跳过了确认:这次没有扫描结果。';
+    }else if(g.scanned===false||g.status==='warn'){
+      text+='这一轮的能力扫描失败或未完成,--yes 跳过了确认:这次没有扫描结果。';
     }else if(g.risks&&g.risks.length){
       text+=g.risks.map(function(x){return x.label}).join('、');
     }else{
@@ -3604,6 +3605,9 @@ function sbRenderProgress(v){
     }
     sbPut(y,'span',null,text);
   }
+  // 盲区提示(guard 有盲区、扫描失败/未完成):进度条上方明说结论只覆盖已分析部分,不单独留一句「未发现」
+  const blindHint=sbMod.sandboxBlindHint(v);
+  if(blindHint)sbPut(sbProgress,'div','sb-note plain',blindHint);
   const fill=sbPut(sbPut(sbProgress,'div','sb-bar'),'i');
   fill.style.width=Math.round(v.progress.done*100/7)+'%';
   const grid=sbPut(sbProgress,'div','sb-steps');
@@ -3626,6 +3630,23 @@ function sbRenderProgress(v){
     if(s.key==='guard'){
       if(s.risks)line('会做的事(data.risks)',s.risks.length?s.risks.map(function(x){return x.label}).join('、'):'(空列表)');
       if(s.scanned===true||s.scanned===false)line('扫描跑成了没有(data.scanned)',s.scanned?'true':'false');
+      if(s.scanStatus!==null&&s.scanStatus!==undefined)line('扫描状态(data.scan_status)',String(s.scanStatus));
+      if(s.scanError!==null&&s.scanError!==undefined)line('扫描失败或未完成的原因(data.scan_error)',sbMod.clipText(s.scanError));
+      if(s.scanWarnings)line('扫描告警(data.scan_warnings)',s.scanWarnings.length?s.scanWarnings.join('、'):'(空列表)');
+      if(s.filesAnalyzed!==null&&s.filesAnalyzed!==undefined)line('分析了几个文件(data.files_analyzed)',String(s.filesAnalyzed));
+      if(s.blindSpots){
+        const bs=s.blindSpots;
+        if(bs.available===false)line('盲区(data.blind_spots.available)','false(没有报告可读,盲区未知)');
+        else{
+          if(bs.blindSpotFilesCount!==null)line('盲区文件(data.blind_spots.blind_spot_files_count)',String(bs.blindSpotFilesCount)+(bs.blindSpotFilesTruncated===true?'(只列了前 '+(bs.limit===null?'?':bs.limit)+' 条,另有 '+(bs.blindSpotFilesOmitted===null?0:bs.blindSpotFilesOmitted)+' 条省略)':''));
+          if(bs.notAnalyzedCount!==null)line('没分析到的条数(data.blind_spots.not_analyzed_count)',String(bs.notAnalyzedCount)+(bs.notAnalyzedTruncated===true?'(只列了前 '+(bs.limit===null?'?':bs.limit)+' 条,另有 '+(bs.notAnalyzedOmitted===null?0:bs.notAnalyzedOmitted)+' 条省略)':''));
+          if(bs.labels&&bs.labels.length)line('盲区标签(data.blind_spots.labels)',bs.labels.join('、'));
+        }
+      }
+      const blindText=function(x){return (x&&x.path?x.path:'(没有路径)')+(x&&x.label?'（'+x.label+'）':'')+(x&&x.reason?' 原因:'+x.reason:'')};
+      if(s.blindSpotFiles&&s.blindSpotFiles.length)line('盲区文件(data.blind_spot_files)',s.blindSpotFiles.map(blindText).join('；'));
+      if(s.notAnalyzed&&s.notAnalyzed.length)line('没分析到的内容(data.not_analyzed)',s.notAnalyzed.map(blindText).join('；'));
+      if(s.blindSpots&&s.blindSpots.notes&&s.blindSpots.notes.length)line('盲区汇总说明(data.blind_spots.notes)',s.blindSpots.notes.map(function(n){return (n.label||n.reason||n.list||'(没有标签)')+(n.omitted?' 省略 '+n.omitted+' 条':'')}).join('；'));
     }
     if(s.key==='dry_load'&&s.mode!==null&&s.mode!==undefined)line('装载方式(data.mode)',sbMod.clipText(s.mode,300));
     if(s.line!==null){const row=sbPut(b,'div');sbBtn(row,'在原始事件流里查看',function(){sbOpenLine(s.line)},'sb-link')}
@@ -3634,8 +3655,9 @@ function sbRenderProgress(v){
   if(v.id==='prep_failed'&&sbRun.stageAborted==='没确认停掉')sbPut(notes,'div','sb-card-s','⚠ 没确认停掉:停止沙箱服务之后,没能确认它已经退出。为了不沿用旧的沙箱服务,这次没有继续;等它停了再试。');
   v.notes.forEach(function(n){if(n.kind==='multi_run'||n.kind==='overflow')sbPut(notes,'div','sb-card-s',n.text)});
   if(v.rejected.text)sbPut(notes,'div','sb-card-s',v.rejected.text);
-  // 装载方式(方案 7.7):只在第 4 步真发过事件时显示,到本次运行结束;它不改变结论
-  if(v.steps[3].status!==null)sbPut(notes,'div','sb-note plain',v.loadMode.text);
+  // 装载方式(方案 7.7):只在第 5 步(dry_load)真发过事件时显示,到本次运行结束;它不改变结论
+  const dryView=sbStepOf(v,'dry_load');
+  if(dryView&&dryView.status!==null)sbPut(notes,'div','sb-note plain',v.loadMode.text);
 }
 function sbIconClass(v){
   if(v.id==='passed')return 'sb-i-ok';
@@ -3646,7 +3668,7 @@ function sbIconClass(v){
 /** 「谁能修 / 下一步」(方案 7.2、8.2)。全是 forge 文档写明的事实或标签的白话,不猜。 */
 function sbNextText(v){
   const c=v.exitCode;
-  // 退出码 10 而且停在第 6 步之前(就是第 4 步干装载没过):宿主没起、入口没被调用、没有宿主日志(真跑记录 02-demo_broken),
+  // 退出码 10 而且停在第 6 步之前(就是第 5 步干装载没过):宿主没起、入口没被调用、没有宿主日志(真跑记录 02-demo_broken),
   // 那就别让人去看日志末尾和入口代码,该看的是干装载的报告
   if(v.id==='failed'&&c===10)return sbFailedBeforeHost(v)?'谁能修:插件作者。下一步:看干装载的报告,改 plugin.toml 或入口代码。':'谁能修:插件作者。下一步:看下面的失败说明和日志末尾,改入口代码。';
   if(v.id==='failed'&&c===11)return '谁能修:你或插件作者。下一步:先在沙箱里装依赖,或让作者补上依赖声明。';
@@ -3681,13 +3703,13 @@ function sbFailedBeforeHost(v){
   return at>=0&&at<5;
 }
 /** auto_start 提醒的那一句。这一行读自 plugin.toml,不是事件;按这次失败停在哪一步说话 ——
- *  宿主起来了、入口调过(第 6、7 步)才可能是「没自动启动」的锅,没走到那儿就别往这上面引(真跑记录 02-demo_broken 停在第 4 步)。
+ *  宿主起来了、入口调过(第 6、7 步)才可能是「没自动启动」的锅,没走到那儿就别往这上面引(真跑记录 02-demo_broken 停在第 5 步)。
  *  干装载没过时:没写 auto_start 本身就是 forge 报的问题之一(dry_load.py:185-187 只把「没写」当问题,显式写 false 不算;
  *  有问题就退 1,:468),事件里的说明看得见这一条就照实说(「看得见」由判定模块认:结论对象的 dryLoadFlagsAutoStart;页面脚本
- *  只展示 detail,不拿它做判断);第 4 步更早就没过的,和 auto_start 无关。 */
+ *  只展示 detail,不拿它做判断);第 5 步更早就没过的,和 auto_start 无关。 */
 function sbAutoStartText(v,tgt){
   const raw=tgt.autoStart===false?'false':'没写';
-  const dry=v.steps[3];
+  const dry=sbStepOf(v,'dry_load')||{state:'pending'};
   if(!sbFailedBeforeHost(v))return 'plugin.toml 里 auto_start 是 '+raw+':宿主不会自动启动这个插件,入口调不通可能和这有关。';
   if(dry.state==='failed'&&tgt.autoStart!==false)return 'plugin.toml 里 auto_start 是 没写:'+(v.dryLoadFlagsAutoStart?'干装载把 auto_start 列为问题之一 —— ':'')+'forge 的干装载只要 plugin.toml 没写 auto_start 就过不了。';
   if(dry.state==='failed')return 'plugin.toml 里 auto_start 是 false:干装载不把显式的 false 当问题,这次没过是别的原因,看上面干装载的说明。';
@@ -3714,6 +3736,9 @@ function sbRenderCard(v){
   if(v.id==='confirm_required')sbPut(card,'div','sb-card-s ink','已收起确认:这次没有调用入口。想继续就点「再跑一次」,会重新弹出确认。');
   const next=sbNextText(v);
   if(next)sbPut(card,'div','sb-card-s ink',next);
+  // 盲区提示(guard 有盲区、扫描失败/未完成):结果卡上也明说结论只覆盖已分析部分,不单独留一句「未发现」
+  const blindNote=sbMod.sandboxBlindHint(v);
+  if(blindNote)sbPut(card,'div','sb-card-s ink',blindNote);
   // 失败说明(方案 7.2、7.6):总结事件自己的 detail;它没有时,判定模块并入了第一条没过的步骤事件的 detail,并标了来自第几步。
   // 卡片里最多 200 字,全文在原始事件流的那一行里。以前卡片不写这一行,「下一步:看下面的失败说明」下面却是空的
   const tgt=sbTargetOf(sbRun.pluginRef);
@@ -3732,7 +3757,7 @@ function sbRenderCard(v){
       if(dryCut&&tgt&&tgt.dryLoadCmd){
         const acts=sbPut(card,'div','sb-acts');
         sbBtn(acts,'📋 复制干装载的整行命令',function(){sbCopy(tgt.dryLoadCmd)},'ghost');
-        sbPut(acts,'span','sb-msg','它和第 4 步做的是同一件事,报告不截断。-B 是让 Python 不往 forge 的脚本目录里写缓存文件:写进去了会过不了工坊的 forge 核对,试运行就起不来了。');
+        sbPut(acts,'span','sb-msg','它和第 5 步做的是同一件事,报告不截断。-B 是让 Python 不往 forge 的脚本目录里写缓存文件:写进去了会过不了工坊的 forge 核对,试运行就起不来了。');
       }
     }
   }
@@ -3800,13 +3825,24 @@ function sbCopyNote(card,v){
   if(tgt&&tgt.removeCmd){const acts=sbPut(card,'div','sb-acts');sbBtn(acts,'📋 复制撤掉插件的命令',function(){sbCopy(tgt.removeCmd)},'ghost')}
   else sbPut(card,'div','sb-card-s','(插件清单里已经没有这一项,给不出撤掉的命令:去 forge 的文档里查 plugin-rm 的写法)');
 }
-/** 退出码 20 的确认卡(方案 7.5):每项一个勾选框,全勾上才能带 --yes 重跑;确认只对接下来这一次有效。 */
+/** 退出码 20 的确认卡(方案 7.5):每项一个勾选框,全勾上才能带 --yes 重跑;确认只对接下来这一次有效。
+ *  试运行保护扫描(guard)的 data 还带扫描状态与盲区:有盲区时在勾选项之外列出没扫描到的部分;
+ *  扫描失败/未完成(scanned=false)时写明 scan_status / scan_error / scan_warnings 与已扫描部分,不能显示成没事。 */
 function sbRenderRisk(v){
   const card=sbPut(sbCard,'div','sb-card sb-card-warn');
   const t=sbPut(card,'div','sb-card-t');
   sbPut(t,'span','sb-i-warn','✋ ');
   sbPut(t,'span',null,v.title.slice(v.icon.length).trim());
-  sbPut(card,'div','sb-card-s ink','这次试运行没有调用入口。这只是防手滑:扫描只读源码,运行时拼出来的路径、动态加载的代码扫不到。');
+  sbPut(card,'div','sb-card-s ink','这次试运行没有调用入口,确认前连干装载都没跑,插件代码没有导入、没有执行。这只是防手滑:扫描只读源码,运行时拼出来的路径、动态加载的代码扫不到。扫描失败或未完成时也要先确认;没分析到的部分会列在下面,扫描结论只覆盖已分析部分。');
+  // 扫描失败/未完成:原因、状态、告警、已扫描部分发现的事
+  if(v.scanned===false){
+    const info=sbPut(card,'div','sb-card-s ink');
+    sbPut(info,'div',null,'能力扫描失败或未完成:');
+    sbPut(info,'div',null,'扫描状态(data.scan_status):'+(v.scanStatus===null||v.scanStatus===undefined?'（事件里没有这一项）':v.scanStatus));
+    sbPut(info,'div',null,'原因(data.scan_error):'+(v.scanError===null||v.scanError===undefined?'（事件里没有这一项）':sbMod.clipText(v.scanError)));
+    if(v.scanWarnings&&v.scanWarnings.length)sbPut(info,'div',null,'扫描告警(data.scan_warnings):'+v.scanWarnings.join('、'));
+    sbPut(info,'div',null,v.risks&&v.risks.length?'已扫描部分发现:'+v.risks.map(function(x){return x.label}).join('、'):'已扫描部分没有列出会做的事,不代表没有。');
+  }
   const box=sbPut(card,'div','sb-risk');
   const need=v.scanned===false?[{label:null}]:v.risks;
   const keyOf=function(r){return r.label===null?'__noscan':r.label};
@@ -3816,13 +3852,33 @@ function sbRenderRisk(v){
     cb.onchange=function(){sbRiskChecks[keyOf(r)]=cb.checked;sbRender()};
     if(r.label===null){
       sbPut(lab,'span',null,'我知道这次没有扫描结果 — 试运行保护没能扫描这个入口,不知道它会做什么。');
-      const guard=v.steps[4];
+      const guard=sbStepOf(v,'guard');
       sbPut(box,'p',null,'上一步的说明:'+(guard&&guard.detail!==null&&guard.detail!==undefined?sbMod.clipText(guard.detail):SB_NONE));
     }else{
       sbPut(lab,'span',null,'我知道这个插件会【'+r.label+'】');
       sbPut(box,'p',null,r.known?SB_RISK_TEXT[r.label]:(r.label+' — forge 没给这一项的说明,请先看插件代码再决定。'));
     }
   });
+  // 没分析到的部分(盲区):只读清单,不参与勾选;事件里没有盲区字段(旧 forge)时不显示
+  const bs=v.blindSpots,bsFiles=v.blindSpotFiles||[],na=v.notAnalyzed||[];
+  if(bs||bsFiles.length||na.length){
+    sbPut(card,'div','sb-h','没扫描到的部分(盲区)');
+    const blind=sbPut(card,'div','sb-card-s');
+    if(bs&&bs.available===false){
+      sbPut(blind,'div',null,'能力扫描没有返回报告:盲区未知。下面没有清单,不代表全都看过了。');
+    }else{
+      const total=bs&&typeof bs.totalCount==='number'?bs.totalCount:bsFiles.length+na.length;
+      sbPut(blind,'div',null,'另有 '+total+' 个文件/目录没分析到'+(bs&&bs.labels&&bs.labels.length?'（'+bs.labels.join('、')+'）':'')+';扫描结论只覆盖已分析部分'+(v.filesAnalyzed!==null&&v.filesAnalyzed!==undefined?'（已分析 '+v.filesAnalyzed+' 个文件）':'')+'。');
+      if(bs&&bs.truncated===true){
+        const omitted=(bs.blindSpotFilesOmitted||0)+(bs.notAnalyzedOmitted||0);
+        sbPut(blind,'div',null,'清单最多列前 '+(bs.limit===null?'?':bs.limit)+' 条;截断前共 '+total+' 条'+(omitted>0?'(宿主报告省略了 '+omitted+' 条)':'')+'。');
+      }
+    }
+    const itemText=function(x){return (x&&x.path?x.path:'(没有路径)')+(x&&x.label?'（'+x.label+'）':'')+(x&&x.reason?' 原因:'+x.reason:'')};
+    if(bsFiles.length)sbPut(blind,'div',null,'盲区文件(data.blind_spot_files):'+bsFiles.map(itemText).join('；'));
+    if(na.length)sbPut(blind,'div',null,'没分析到的内容(data.not_analyzed):'+na.map(itemText).join('；'));
+    if(bs&&bs.notes&&bs.notes.length)sbPut(blind,'div',null,'汇总说明(data.blind_spots.notes):'+bs.notes.map(function(n){return (n.label||n.reason||n.list||'(没有标签)')+(n.omitted?' 省略 '+n.omitted+' 条':'')}).join('；'));
+  }
   const all=need.length>0&&need.every(function(r){return !!sbRiskChecks[keyOf(r)]});
   const acts=sbPut(card,'div','sb-acts');
   const go=sbBtn(acts,'确认并重跑(带 --yes)',function(){
@@ -4657,7 +4713,7 @@ function sbHistoryLine(h){
     row('第 '+(i+1)+' 步 '+sbMod.SANDBOX_STEPS[i].name+'(每一步最后一条事件的状态;按事件算出来的显示状态)',
       (status===null||status===undefined?'（没收到这一步的事件）':String(status))+' · '+(meta?meta.icon+' '+meta.label:'没见过的状态:'+sbHistVal(st)));
   }
-  row('装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)',sbHistLoadMode(h.loadMode));
+  row('装载方式(第 5 步事件的 data.mode;第 5 步没过时读自那条事件里的说明文字)',sbHistLoadMode(h.loadMode));
   row('日志路径(事件里出现过的 log_path)',sbHistVal(h.logPath));
   row('结果目录(事件里出现过的 data.artifact_dir)',sbHistVal(h.artifactDir));
   row('插件(工坊记的,不是事件)',(h.pluginRef===null||h.pluginRef===undefined?SB_HIST_NONE:h.pluginRef)+'(id '+(h.pluginId===null||h.pluginId===undefined?SB_HIST_NONE:h.pluginId)+')');

@@ -2340,7 +2340,7 @@ function sandboxTargets() {
   const scriptPath = locateSandboxScript(__dirname).script
   const script = quoteCmdArg(scriptPath)
   const root = quoteCmdArg(paths.root)
-  // 单独跑一次干装载(forge 的第 0 步):第 4 步的说明被 forge 截在 400 字时,结果卡靠它让人看完整报告
+  // 单独跑一次干装载(forge 的第 0 步):第 5 步的说明被 forge 截在 400 字时,结果卡靠它让人看完整报告
   const dryLoadCmd = sandboxCommandLines(__dirname, { ...paths, script: scriptPath }).dryLoad
   const items = []
   const errors = []

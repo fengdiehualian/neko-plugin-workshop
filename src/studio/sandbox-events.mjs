@@ -1,9 +1,9 @@
 // 试运行沙箱:事件流的解析与判定。页面与服务端共用,零依赖。
 //
-// 契约全部来自 plugin-forge(main 769e6e6)的 skills/neko-plugin-sandbox,文档和代码对不上时以代码为准:
+// 契约全部来自 plugin-forge(main db620f5)的 skills/neko-plugin-sandbox,文档和代码对不上时以代码为准:
 //   · 一行的形状、键的写出顺序、哪些键会省略:sandbox.py:1217-1240(_EventLog.emit)
-//   · 七步各自发什么、失败时怎么补一条 run:sandbox.py:1731-1948(cmd_run)
-//   · stop / plugin-add 带 --json 时的一行:sandbox.py:2950-2979(_run_with_events)
+//   · 七步各自发什么、失败时怎么补一条 run:sandbox.py:1983-2221(cmd_run;guard 排在 dry_load 之前)
+//   · stop / plugin-add 带 --json 时的一行:sandbox.py:3553-3582(_run_with_events)
 //   · 字段说明:references/run-events.md
 //
 // 为什么单独成文件:页面要逐行解析 stdout,解析器又必须有单测,而 wb-studio.mjs 顶层就 boot()、单测 import 不了。
@@ -24,9 +24,9 @@
 //     刷新页面之后没法核的整段不带;export 不拼;后端照样不碰这两样,只在记运行历史时给原因标签过一遍换参数值(maskSandboxReasonLabel)
 //   · 结论只看总结事件(step=run)的 status / exit_code / attribution / data.reason 与后端记下的进程状态。
 //     detail、data.status、http_status、duration_ms 只展示,不参与判断(run-events.md:24)。
-//   · 拿 detail 来给提示的只有三处,都在这个模块里(页面脚本只展示它,不拿它做判断):sandboxLoadMode(第 4 步没过时 fail 事件没有
+//   · 拿 detail 来给提示的只有三处,都在这个模块里(页面脚本只展示它,不拿它做判断):sandboxLoadMode(第 5 步没过时 fail 事件没有
 //     data.mode,装载方式只写在 detail 里,真跑记录 02-demo_broken)、forgeDetailCut(按码点数认出 forge 自己的截断,结论对象里
-//     多一个 detailCut)、dryLoadFlagsAutoStart(第 4 步没过的说明里看得见「没写 auto_start」那一条问题)。三处只做子串匹配
+//     多一个 detailCut)、dryLoadFlagsAutoStart(第 5 步没过的说明里看得见「没写 auto_start」那一条问题)。三处只做子串匹配
 //     或数长度,只改提示文字,不进结论。
 
 export const SANDBOX_EVENT_SCHEMA = "neko-sandbox/run-event@1"
@@ -36,8 +36,8 @@ export const SANDBOX_STEPS = [
   { key: "doctor", name: "环境检查" },
   { key: "prepare", name: "目录与插件在位" },
   { key: "install", name: "依赖检查" },
-  { key: "dry_load", name: "干装载" },
   { key: "guard", name: "试运行保护扫描" },
+  { key: "dry_load", name: "干装载" },
   { key: "start", name: "启动沙箱服务" },
   { key: "run", name: "真调入口" },
 ]
@@ -188,7 +188,7 @@ const STEP_INDEX = Object.fromEntries(SANDBOX_STEPS.map((x, i) => [x.key, i]))
 /** forge 给干装载失败那条说明加的固定前缀(sandbox.py:1839),6 个字 */
 const DRY_FAIL_PREFIX = "干装载失败："
 /** dry_load.py:186 的原文。plugin.toml 没写 [plugin_runtime] auto_start 时干装载一定把这一条列为问题(:185-187),
- *  有问题就退 1(:468),forge 停在第 4 步退 10 —— 所以没写 auto_start 的插件到不了第 6、7 步(真跑记录 02-demo_broken) */
+ *  有问题就退 1(:468),forge 停在第 5 步退 10 —— 所以没写 auto_start 的插件到不了第 6、7 步(真跑记录 02-demo_broken) */
 const AUTO_START_PROBLEM = "没写 [plugin_runtime] auto_start"
 /** 宿主回这三个错误码时 forge 都归 sandbox、退 13(sandbox.py:1403-1404):插件登记在宿主里,但调用时没在跑 */
 const PLUGIN_NOT_RUNNING_REASONS = ["NOT_READY", "PLUGIN_NOT_RUNNING", "PLUGIN_CRASHED"]
@@ -420,6 +420,16 @@ export function judgeSandboxRun(state, proc) {
     loadMode: sandboxLoadMode(s),
     risks: [],
     scanned: null,
+    // 试运行保护扫描(guard 事件;总结事件的 data 也带同一组字段,缺的字段从 guard 那条兜底):
+    // 扫描状态/原因/告警、分析过的文件数、盲区条目(blind_spot_files / not_analyzed)与汇总(blind_spots)。
+    // 事件里没有这些字段(旧 forge 只发 risks / scanned)时是 null —— 不补、不猜
+    scanStatus: null,
+    scanError: null,
+    scanWarnings: null,
+    filesAnalyzed: null,
+    blindSpotFiles: null,
+    notAnalyzed: null,
+    blindSpots: null,
     facts: F ? buildFacts(F) : [],
     detail: null,
     detailFrom: null,
@@ -449,11 +459,25 @@ export function judgeSandboxRun(state, proc) {
   // 脚本没起来、整条流版本不认识:不出进度条,七步全是「未开始」;没走到 run 阶段同理。
   const track = inRun && id !== "spawn_failed" && id !== "unknown_version"
   computeSteps(s, track, !alive, id === "inconclusive").forEach((st, i) => v.steps.push(stepView(s, st, i)))
-  // 第 4 步没过、说明里看得见「没写 auto_start」那一条问题(dry_load.py:186 的原文):页面据此决定说不说「干装载把 auto_start
+  // 第 5 步没过、说明里看得见「没写 auto_start」那一条问题(dry_load.py:186 的原文):页面据此决定说不说「干装载把 auto_start
   // 列为问题之一」。只认这一句原文;说明被 forge 截在这一句之前时看不见,就是 false。只用于提醒,不进结论
-  const dryStep = v.steps[3]
+  const dryStep = v.steps[STEP_INDEX.dry_load]
   v.dryLoadFlagsAutoStart = !!dryStep && dryStep.state === "failed" && typeof dryStep.detail === "string" &&
     dryStep.detail.includes(AUTO_START_PROBLEM)
+
+  // 试运行保护扫描的结果:guard 那条事件的 data 与总结事件的 data 同一组字段(总结事件有的话以它为准,缺的从 guard 兜底;
+  // 旧 forge 的 guard 只有 risks / scanned,盲区字段全是 null)
+  const d = fieldObj(F && F.data)
+  const guard = parseGuard(mergedGuardRaw(s, F))
+  v.risks = guard && guard.risks ? guard.risks : []
+  v.scanned = guard ? guard.scanned : null
+  v.scanStatus = guard ? guard.scanStatus : null
+  v.scanError = guard ? guard.scanError : null
+  v.scanWarnings = guard ? guard.scanWarnings : null
+  v.filesAnalyzed = guard ? guard.filesAnalyzed : null
+  v.blindSpotFiles = guard ? guard.blindSpotFiles : null
+  v.notAnalyzed = guard ? guard.notAnalyzed : null
+  v.blindSpots = guard ? guard.blindSpots : null
 
   if (id === "running") {
     v.title = `⏳ 正在试运行 · 进程号(PID) ${v.pid === null ? "(后端没给)" : v.pid}`
@@ -497,7 +521,10 @@ export function judgeSandboxRun(state, proc) {
     v.title = "✅ 跑通了:入口调用成功,退出码 0。"
     v.actions = ["view_export", "rerun"]
   } else if (id === "confirm_required") {
-    v.title = "✋ 试运行保护:这个入口会做下面这些事,先确认再执行"
+    // 扫描失败/未完成(scanned=false)时不能写「这个入口会做下面这些事」:risks 可能为空,它只覆盖已扫描的部分
+    v.title = v.scanned === false
+      ? "✋ 试运行保护:能力扫描失败或未完成,先确认再执行"
+      : "✋ 试运行保护:这个入口会做下面这些事,先确认再执行"
     v.whoCanFix = "你(确认后重跑)"
   } else if (id === "inconclusive") {
     if (inconclusiveKind === "unknown_exit_code") {
@@ -515,10 +542,6 @@ export function judgeSandboxRun(state, proc) {
     if (code === 14) v.actions.push("copy_sync_cmd")
   }
 
-  const d = fieldObj(F && F.data)
-  v.risks = describeRisks(d ? d.risks : undefined)
-  v.scanned = d && typeof d.scanned === "boolean" ? d.scanned : null
-
   // 退出码 16:归因和原因标签都不固定(sandbox.py:1536-1541 走 classify_run_failure),按 data.reason 分
   if (code === 16) {
     v.timeoutKind = timeoutKindOf(d ? d.reason : undefined)
@@ -532,7 +555,7 @@ export function judgeSandboxRun(state, proc) {
   // 退出码 13 里「插件在宿主里没在跑」的这一种:宿主回 NOT_READY / PLUGIN_NOT_RUNNING / PLUGIN_CRASHED,forge 归 sandbox 退 13
   // (sandbox.py:1403-1404)。宿主 0.9.1 的 /runs 在插件「登记了但没在跑」时回 NOT_READY(plugin/runs/trigger_service.py:252-262)。
   // 真机上走到这一步的是显式写 auto_start = false 的插件(干装载不把显式的 false 当问题,dry_load.py:185-187)或启动后
-  // 崩了的(plugin/runs/trigger_service.py:320 起「process is not alive」);没写 auto_start 的在第 4 步就退 10,到不了这儿。
+  // 崩了的(plugin/runs/trigger_service.py:320 起「process is not alive」);没写 auto_start 的在第 5 步就退 10,到不了这儿。
   // 这不是沙箱环境的事:页面的「谁能修 / 下一步」按它单独说,结论对象里的谁能修也跟着改,别一处说环境、一处说插件
   if (code === 13 && PLUGIN_NOT_RUNNING_REASONS.includes(v.reason.raw)) {
     v.pluginNotRunning = true
@@ -940,7 +963,7 @@ const COMPARE_ROW_LABELS = {
   reason: "原因标签(总结事件)",
   hostStatus: "宿主里的运行状态(总结事件)",
   http: "HTTP 码(总结事件)",
-  loadMode: "装载方式(第 4 步事件的 data.mode;第 4 步没过时读自那条事件里的说明文字)",
+  loadMode: "装载方式(第 5 步事件的 data.mode;第 5 步没过时读自那条事件里的说明文字)",
   yesUsed: "有没有带 --yes(工坊记的,不是事件)",
 }
 /** 格子里的值是 null(事件里没有这一项,或者事件里就是 null:摘要里合成了一种)时写这一句,和运行历史的字段清单同一句。
@@ -1850,8 +1873,8 @@ export function buildSandboxFixTask(v, proc, argsText, pluginDir) {
   const detail = echo.text.trim()
   if (src && detail !== "") {
     // 截在几个字:总结事件的说明(和判定时并入的那一条)用判定模块算好的 detailCut;取自没过的那一步的说明(事件流没走完就是这样)这里现算,
-    // 第 4 步干装载那一条按 400 字的刀口认 —— 和判定模块同一个函数
-    const cut = Number.isInteger(judge.detailCut) ? judge.detailCut : src.from !== null ? forgeDetailCut(src.text, src.from === 4) : null
+    // 第 5 步干装载那一条按 400 字的刀口认 —— 和判定模块同一个函数
+    const cut = Number.isInteger(judge.detailCut) ? judge.detailCut : src.from !== null ? forgeDetailCut(src.text, src.from === STEP_INDEX.dry_load + 1) : null
     const from = src.from !== null ? `,来自第 ${src.from} 步` : ""
     const fence = fixFence(detail)
     L.push(FIX_DETAIL_HEAD + from + FIX_DETAIL_TAIL)
@@ -2398,6 +2421,113 @@ function forgeDetailCut(text, fromDryLoad) {
   return null
 }
 
+/** 试运行保护扫描(guard)在事件 data 里的原始字段。ok / warn / confirm_required / skip 四个分支形状一致;
+ *  总结事件(step=run)的 data 也带同一组可选字段(run-events.md 第二节)。 */
+const GUARD_DATA_KEYS = ["risks", "scanned", "scan_status", "scan_error", "scan_warnings",
+  "blind_spot_files", "not_analyzed", "files_analyzed", "blind_spots"]
+
+/** guard 那条事件的 data 打底,总结事件的 data 里有同一字段时以总结事件为准(新 forge 两者相同;
+ *  旧 forge 的总结事件只有 risks / scanned 时,guard 的 scanned 等仍用得上)。两边都没有就是 null。 */
+function mergedGuardRaw(state, F) {
+  const fin = fieldObj(F && F.data)
+  const rec = lastLineOf(state, (l) => l.kind === "event" && l.step === "guard")
+  const gd = fieldObj(rec && rec.ev && rec.ev.data)
+  if (!fin && !gd) return null
+  const raw = {}
+  let any = false
+  for (const k of GUARD_DATA_KEYS) {
+    if (fin && Object.prototype.hasOwnProperty.call(fin, k)) { raw[k] = fin[k]; any = true }
+    else if (gd && Object.prototype.hasOwnProperty.call(gd, k)) { raw[k] = gd[k]; any = true }
+  }
+  return any ? raw : null
+}
+
+function parseBlindItems(v) {
+  if (!Array.isArray(v)) return null
+  const out = []
+  for (const it of v) {
+    const o = fieldObj(it)
+    if (!o || typeof o.path !== "string") continue
+    out.push({ path: o.path, label: strOr(o.label, ""), reason: strOr(o.reason, null) })
+  }
+  return out
+}
+
+function parseBlindSpots(v) {
+  const o = fieldObj(v)
+  if (!o) return null
+  const countOrNull = (x) => (Number.isInteger(x) && x >= 0 ? x : null)
+  const boolOrNull = (x) => (typeof x === "boolean" ? x : null)
+  const bsfCount = countOrNull(o.blind_spot_files_count)
+  const naCount = countOrNull(o.not_analyzed_count)
+  const labels = Array.isArray(o.labels) ? o.labels.filter((x) => typeof x === "string" && x !== "") : []
+  const notes = []
+  if (Array.isArray(o.notes)) {
+    for (const n of o.notes) {
+      const no = fieldObj(n)
+      if (!no) continue
+      notes.push({ list: strOr(no.list, null), reason: strOr(no.reason, null), label: strOr(no.label, null), omitted: countOrNull(no.omitted) })
+    }
+  }
+  const bsfT = boolOrNull(o.blind_spot_files_truncated)
+  const naT = boolOrNull(o.not_analyzed_truncated)
+  return {
+    available: boolOrNull(o.available),
+    limit: countOrNull(o.limit),
+    blindSpotFilesCount: bsfCount,
+    blindSpotFilesTruncated: bsfT,
+    blindSpotFilesOmitted: countOrNull(o.blind_spot_files_omitted),
+    notAnalyzedCount: naCount,
+    notAnalyzedTruncated: naT,
+    notAnalyzedOmitted: countOrNull(o.not_analyzed_omitted),
+    labels,
+    notes,
+    totalCount: bsfCount !== null && naCount !== null ? bsfCount + naCount : null,
+    truncated: bsfT === true || naT === true ? true : bsfT === false && naT === false ? false : null,
+  }
+}
+
+/** 把 guard 的 data(旧 forge 只有 risks / scanned)整理成结论对象与步详情共用的形状。没有 data 时 null;
+ *  事件里没写的字段记 null,不补、不猜。 */
+function parseGuard(raw) {
+  if (!raw) return null
+  return {
+    risks: Array.isArray(raw.risks) ? describeRisks(raw.risks) : null,
+    scanned: typeof raw.scanned === "boolean" ? raw.scanned : null,
+    scanStatus: strOr(raw.scan_status, null),
+    scanError: strOr(raw.scan_error, null),
+    scanWarnings: Array.isArray(raw.scan_warnings) ? raw.scan_warnings.filter((x) => typeof x === "string" && x !== "") : null,
+    filesAnalyzed: Number.isInteger(raw.files_analyzed) && raw.files_analyzed >= 0 ? raw.files_analyzed : null,
+    blindSpotFiles: parseBlindItems(raw.blind_spot_files),
+    notAnalyzed: parseBlindItems(raw.not_analyzed),
+    blindSpots: parseBlindSpots(raw.blind_spots),
+  }
+}
+
+/** 盲区提示的一句话(页面进度条、步详情共用)。输入是结论对象或 guard 步详情(都有 scanned / blindSpots);
+ *  没有可提示的盲区信息时是 null:
+ *    · 扫描失败/未完成(scanned=false):扫描结论只覆盖已分析部分(盲区未知或没列全)
+ *    · 扫描完整但 blind_spots 有计数:另有 N 个文件在盲区/未分析(标签),扫描结论只覆盖已分析部分
+ *    · 扫描完整、blind_spots 有报告且计数为 0:null(扫全了)
+ *  旧 forge 没发 blind_spots 时也返回 null —— 事件里没有这一项,不替它编。 */
+export function sandboxBlindHint(info) {
+  const x = info && typeof info === "object" ? info : {}
+  const bs = fieldObj(x.blindSpots)
+  const labels = bs && Array.isArray(bs.labels) && bs.labels.length ? `（${bs.labels.join("、")}）` : ""
+  if (x.scanned === false) {
+    if (bs && bs.available === false) return "⚠ 能力扫描失败或未完成,没有报告可读:盲区未知,扫描结论只覆盖已分析部分"
+    if (bs && bs.available === true) {
+      if (typeof bs.totalCount === "number" && bs.totalCount > 0) return `⚠ 能力扫描未完成:另有 ${bs.totalCount} 个文件在盲区/未分析${labels},扫描结论只覆盖已分析部分`
+      return "⚠ 能力扫描未完成:扫描结论只覆盖已分析部分"
+    }
+    return "⚠ 能力扫描失败或未完成:扫描结论只覆盖已分析部分"
+  }
+  if (x.scanned === true && bs && typeof bs.totalCount === "number" && bs.totalCount > 0) {
+    return `⚠ 另有 ${bs.totalCount} 个文件在盲区/未分析${labels},扫描结论只覆盖已分析部分`
+  }
+  return null
+}
+
 /** 一步的详情:这一步最后一条事件的 status / http_status / log_path / detail,加按 data 给的提示。不显示 duration_ms。 */
 function stepView(state, st, i) {
   const def = SANDBOX_STEPS[i]
@@ -2430,8 +2560,18 @@ function stepView(state, st, i) {
   if (st === "unknown") view.label = `没见过的状态:${last.status}`
   if (def.key === "doctor") view.hints = doctorHints(d)
   if (def.key === "guard") {
-    view.risks = d && Array.isArray(d.risks) ? describeRisks(d.risks) : null
-    view.scanned = d && typeof d.scanned === "boolean" ? d.scanned : null
+    const g = parseGuard(d)
+    view.risks = g ? g.risks : null
+    view.scanned = g ? g.scanned : null
+    view.scanStatus = g ? g.scanStatus : null
+    view.scanError = g ? g.scanError : null
+    view.scanWarnings = g ? g.scanWarnings : null
+    view.filesAnalyzed = g ? g.filesAnalyzed : null
+    view.blindSpotFiles = g ? g.blindSpotFiles : null
+    view.notAnalyzed = g ? g.notAnalyzed : null
+    view.blindSpots = g ? g.blindSpots : null
+    const hint = sandboxBlindHint(g)
+    if (hint) view.hints.push(hint)
   }
   if (def.key === "dry_load") view.mode = strOr(d && d.mode, null)
   return view
@@ -2453,11 +2593,11 @@ function doctorHints(d) {
  * 装载方式:看 dry_load 步最后一条被接受的事件,按子串判(run-events.md:45)。
  * 它不改变结论 —— 降级时 forge 这一关的 status 仍是 ok。mode 是 dry_load 输出里「模式：」那一整行(dry_load.py:475-476)。
  *
- * 第 4 步没过时 fail 事件没有 data(sandbox.py:1760-1762),装载方式只写在 detail 里 —— dry_load 输出的末 6 行用「 | 」
- * 接起来、前面加「干装载失败：」(sandbox.py:1838-1839),「模式：」那一行在其中。这时对 detail 做同样的子串匹配,
+ * 第 5 步没过时 fail 事件没有 data(sandbox.py:2115-2138),装载方式只写在 detail 里 —— dry_load 输出的末 6 行用「 | 」
+ * 接起来、前面加「干装载失败：」(sandbox.py:2128-2129),「模式：」那一行在其中。这时对 detail 做同样的子串匹配,
  * 只用于提示、不参与判断:forge 真机上唯一的 ast-fallback 样例就是这样(真跑记录 02-demo_broken),
  * 只读 data.mode 的话这次运行一句「只做了静态检查」都提示不出来。
- * 没过就别写「第 4 步到底怎么过的」:它没过。
+ * 没过就别写「第 5 步到底怎么过的」:它没过。
  */
 export function sandboxLoadMode(state) {
   const s = state || createSandboxState()
@@ -2465,7 +2605,7 @@ export function sandboxLoadMode(state) {
   const d = fieldObj(rec && rec.ev && rec.ev.data)
   const mode = strOr(d && d.mode, "") || ""
   const failed = !!rec && rec.status === "fail"
-  const fromDetail = !mode && failed // 第 4 步没过、没有 data.mode:装载方式只可能写在 detail 里
+  const fromDetail = !mode && failed // 第 5 步没过、没有 data.mode:装载方式只可能写在 detail 里
   const text = fromDetail ? strOr(rec.ev.detail, "") || "" : mode
   if (text.includes("ast-fallback")) {
     let rest = ""
@@ -2481,7 +2621,7 @@ export function sandboxLoadMode(state) {
         kind: "ast-fallback",
         mode,
         degradeReason: reason || null,
-        text: "⚠ 只做了静态检查:第 4 步没有真的把插件装起来(事件 data.mode 里写的是 ast-fallback)。静态检查过了不代表入口能被调用,结论要看后面的步骤。" +
+        text: "⚠ 只做了静态检查:第 5 步没有真的把插件装起来(事件 data.mode 里写的是 ast-fallback)。静态检查过了不代表入口能被调用,结论要看后面的步骤。" +
           (reason ? `降级原因:${reason}` : ""),
       }
     }
@@ -2489,7 +2629,7 @@ export function sandboxLoadMode(state) {
       kind: "ast-fallback",
       mode: null, // 事件里没有 data.mode,这一条是从 detail 认出来的
       degradeReason: reason || null,
-      text: "⚠ 只做了静态检查:第 4 步没有真的把插件装起来,报告的问题是静态查出来的。" + (reason ? `降级原因:${reason}` : ""),
+      text: "⚠ 只做了静态检查:第 5 步没有真的把插件装起来,报告的问题是静态查出来的。" + (reason ? `降级原因:${reason}` : ""),
     }
   }
   if (mode.includes("real-import")) return { kind: "real-import", mode, degradeReason: null, text: "✓ 真的装载过一次插件(data.mode:real-import)" }
@@ -2499,7 +2639,7 @@ export function sandboxLoadMode(state) {
     degradeReason: null,
     text: failed
       ? "⚠ 没拿到装载方式:干装载这一步没过,事件里没有 data.mode。"
-      : "⚠ 没拿到装载方式:" + (mode ? "" : "事件 data.mode 是空的。") + "第 4 步到底怎么过的,请看原始事件流。",
+      : "⚠ 没拿到装载方式:" + (mode ? "" : "事件 data.mode 是空的。") + "第 5 步到底怎么过的,请看原始事件流。",
   }
 }
 

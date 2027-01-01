@@ -1344,6 +1344,258 @@ def guard_risks(report) -> list:
     return [RISKY_CAPS[k] for k in RISKY_CAPS if RISKY_CAPS[k] in found]
 
 
+# 盲区列表最多保留多少条给前端展示；截断前的总数另给 count，是否截断另给 truncated。
+GUARD_BLIND_LIMIT = 20
+
+
+# 宿主 capability_analysis 的 not_analyzed / warnings reason → 可读标签。
+# reason 来自宿主 plugin/core/capability_analysis.py：_skipped_parts（vendor/skipped_dir/
+# non_python/test_source/budget_exceeded/unreadable）与读取警告（source_too_large/
+# source_unreadable/analysis_failed）。
+_BLIND_REASON_LABELS = {
+    "non_python": "非 .py 文件",
+    "test_source": "测试文件",
+    "budget_exceeded": "超出扫描预算",
+    "unreadable": "目录不可读",
+    "source_unreadable": "源码不可读",
+    "source_too_large": "源码过大",
+    "analysis_failed": "分析失败",
+}
+_BLIND_DIR_NAMES = ("vendor", "node_modules", ".venv", "venv")
+
+
+def _blind_item_path(item) -> str:
+    """从 capability_analysis 的盲区条目里取路径：条目可能是字符串，也可能是带 file/path 的 dict。"""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("path", "file", "relpath", "rel_path", "file_path", "filepath", "name", "source"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _blind_item_reason(item) -> str:
+    """条目的原因：宿主 not_analyzed 行带 reason（vendor/skipped_dir/non_python/test_source/…）。"""
+    if isinstance(item, dict):
+        for key in ("reason", "code"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _blind_item_omitted(item) -> int:
+    """宿主每类盲区最多列 20 条，超出时追加一行 {reason, file: null, omitted: N}。"""
+    if isinstance(item, dict):
+        n = item.get("omitted")
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            return n
+    return 0
+
+
+def _blind_path_text(raw: str) -> str:
+    p = str(raw or "").replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return _short(p, 200)
+
+
+def _blind_label(raw: str, kind: str, reason: str = "") -> str:
+    """盲区条目的可读标签：优先按宿主 reason，其次按路径（vendor/、node_modules/、.venv/、venv/、非 .py 文件）。"""
+    p = str(raw or "").replace("\\", "/")
+    parts = [x for x in p.split("/") if x]
+    r = str(reason or "").strip()
+    if r == "vendor":
+        return "vendor/"
+    if r == "skipped_dir":
+        return (parts[-1] + "/") if parts else "跳过的目录"
+    if r in _BLIND_REASON_LABELS:
+        return _BLIND_REASON_LABELS[r]
+    for name in _BLIND_DIR_NAMES:
+        if name in parts:
+            return name + "/"
+    ext = os.path.splitext(parts[-1])[1].lower() if parts else ""
+    if ext and ext not in (".py", ".pyi"):
+        return "非 .py 文件"
+    return "盲区文件" if kind == "blind_spot_files" else "未分析文件"
+
+
+def _guard_blind_list(report, key: str, limit: int = GUARD_BLIND_LIMIT) -> dict:
+    """把一个盲区列表（blind_spot_files / not_analyzed）整理成截断后的条目 + 总数 + 标签。
+
+    宿主条目形状：blind_spot_files 为 {file, count, types, high_risk}；not_analyzed 为
+    {type, file, line, reason}。每类盲区超过 20 条时宿主追加 {reason, file: null, omitted: N}，
+    budget_exceeded/unreadable 也是 file=None 行。没有路径的行不放进 items（items 只列真实
+    路径），但 omitted 计入截断前总数并置 truncated=True，原因/省略数保留在 notes 里。
+    """
+    raw = report.get(key) if isinstance(report, dict) else None
+    rows = []       # [(path, reason)]
+    notes_raw = []  # [(reason, omitted)]
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            p = _blind_item_path(item)
+            if p:
+                rows.append((p, _blind_item_reason(item)))
+                continue
+            n = _blind_item_omitted(item)
+            r = _blind_item_reason(item)
+            if n or r:
+                notes_raw.append((r, n))
+    elif isinstance(raw, dict):
+        for p in raw:
+            if isinstance(p, str) and p.strip():
+                rows.append((p.strip(), ""))
+    items = [{"path": _blind_path_text(p), "label": _blind_label(p, key, r),
+              "reason": r or None} for p, r in rows[:limit]]
+    labels = []
+    for p, r in rows:
+        lb = _blind_label(p, key, r)
+        if lb not in labels and len(labels) < 12:
+            labels.append(lb)
+    omitted = 0
+    notes = []
+    for r, n in notes_raw[:limit]:
+        omitted += n
+        lb = _blind_label("", key, r)
+        if lb not in labels and len(labels) < 12:
+            labels.append(lb)
+        notes.append({"list": key, "reason": r or None, "label": lb, "omitted": n})
+    for _r, n in notes_raw[limit:]:
+        omitted += n
+    return {"items": items, "count": len(rows) + omitted,
+            "truncated": len(rows) > limit or omitted > 0,
+            "omitted": omitted, "notes": notes, "labels": labels}
+
+
+def _scan_warning_codes(report) -> list:
+    """宿主报告 warnings 里的告警码（budget_exceeded / source_too_large / …），去重保序。"""
+    raw = report.get("warnings") if isinstance(report, dict) else None
+    codes = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            code = item.get("code") if isinstance(item, dict) else item
+            if isinstance(code, str) and code.strip() and code.strip() not in codes:
+                codes.append(code.strip())
+    return codes
+
+
+def _scan_status_error(report) -> str:
+    """报告 status 不是 completed 时给出降级原因；completed 返回空串。
+
+    宿主 analyze_capabilities 的 status 只有 completed / partial / unavailable：
+    partial 表示预算耗尽或有文件没读成，unavailable 表示没有可分析的 .py 源码。
+    这两种都不能当作「扫完了、没风险」放行。
+    """
+    raw = report.get("status") if isinstance(report, dict) else None
+    status = raw.strip() if isinstance(raw, str) and raw.strip() else ""
+    if status == "completed":
+        return ""
+    codes = _scan_warning_codes(report)
+    tail = ("：" + "、".join(codes)) if codes else ""
+    if status == "partial":
+        return f"能力扫描未完成（status=partial，部分内容未分析{tail}）"
+    if status == "unavailable":
+        return f"能力扫描不可用（status=unavailable，没有可分析的 .py 文件{tail}）"
+    return f"能力扫描报告 status 不是 completed（status={status or '缺失'}{tail}）"
+
+
+def guard_assessment(report, scan_err=None):
+    """把能力扫描结果整理成 guard 事件 data：风险标签 + 没分析到的盲区。
+
+    只有 report 是 dict、status == "completed" 且 scan_err 为空才算 scanned=True。
+    扫描失败（scan_err 非空、report 不是 dict，或 status 为 partial/unavailable/缺失）
+    绝不当作「无风险」：scanned=False，scan_error 写明原因，调用方必须要求 --yes。
+    返回 (risks, data)；data 的形状对所有 guard 分支（ok/warn/confirm_required/skip）一致。
+    """
+    limit = GUARD_BLIND_LIMIT
+    has_report = isinstance(report, dict)
+    scan_status = None
+    warnings = []
+    if has_report:
+        raw_status = report.get("status")
+        scan_status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+        warnings = _scan_warning_codes(report)
+    if scan_err:
+        error = str(scan_err)
+    elif not has_report:
+        error = "能力扫描没有返回报告"
+    else:
+        error = _scan_status_error(report)
+    scanned = has_report and not error
+    if has_report:
+        risks = guard_risks(report)
+        bsf = _guard_blind_list(report, "blind_spot_files", limit)
+        na = _guard_blind_list(report, "not_analyzed", limit)
+        fa = report.get("files_analyzed")
+        files_analyzed = fa if isinstance(fa, int) and not isinstance(fa, bool) else None
+        labels = []
+        for lb in bsf["labels"] + na["labels"]:
+            if lb not in labels:
+                labels.append(lb)
+        notes = (bsf["notes"] + na["notes"])[:limit]
+        data = {
+            "risks": risks,
+            "scanned": scanned,
+            "scan_status": scan_status,
+            "scan_error": None if scanned else error,
+            "scan_warnings": warnings,
+            "blind_spot_files": bsf["items"],
+            "not_analyzed": na["items"],
+            "files_analyzed": files_analyzed,
+            "blind_spots": {
+                "available": True,
+                "limit": limit,
+                "blind_spot_files_count": bsf["count"],
+                "blind_spot_files_truncated": bsf["truncated"],
+                "blind_spot_files_omitted": bsf["omitted"],
+                "not_analyzed_count": na["count"],
+                "not_analyzed_truncated": na["truncated"],
+                "not_analyzed_omitted": na["omitted"],
+                "labels": labels,
+                "notes": notes,
+            },
+        }
+        return risks, data
+    data = {
+        "risks": [],
+        "scanned": False,
+        "scan_status": None,
+        "scan_error": error,
+        "scan_warnings": [],
+        "blind_spot_files": [],
+        "not_analyzed": [],
+        "files_analyzed": None,
+        "blind_spots": {
+            "available": False,
+            "limit": limit,
+            "blind_spot_files_count": 0,
+            "blind_spot_files_truncated": False,
+            "blind_spot_files_omitted": 0,
+            "not_analyzed_count": 0,
+            "not_analyzed_truncated": False,
+            "not_analyzed_omitted": 0,
+            "labels": [],
+            "notes": [],
+        },
+    }
+    return [], data
+
+
+def _guard_blind_hint(data: dict) -> str:
+    """guard ok 的说明尾巴：有盲区时明说结论只覆盖已分析部分。"""
+    bs = data.get("blind_spots") if isinstance(data, dict) else None
+    if not isinstance(bs, dict):
+        return ""
+    total = int(bs.get("blind_spot_files_count") or 0) + int(bs.get("not_analyzed_count") or 0)
+    if not total:
+        return ""
+    labels = "、".join(bs.get("labels") or [])
+    tail = f"（{labels}）" if labels else ""
+    return f"；另有 {total} 个文件在盲区/未分析{tail}，扫描结论只覆盖已分析部分"
+
+
 _SCAN_CODE = (
     "import json,sys\n"
     "sys.path.insert(0, sys.argv[1])\n"
@@ -1351,7 +1603,7 @@ _SCAN_CODE = (
     "from plugin.core.capability_analysis import analyze_capabilities\n"
     "rep = analyze_capabilities(Path(sys.argv[2]))\n"
     "print(json.dumps({k: rep.get(k) for k in "
-    "('status','permissions','blind_spot_files','not_analyzed','files_analyzed')},"
+    "('status','warnings','permissions','blind_spot_files','not_analyzed','files_analyzed')},"
     " ensure_ascii=False))\n"
 )
 
@@ -1729,11 +1981,14 @@ def _plugin_state(port: int, plugin_id: str):
 
 
 def cmd_run(args):
-    """真调一次入口：dry_load → 能力扫描 → 起宿主 → POST /runs → 轮询 → export。
+    """真调一次入口：能力扫描/试运行保护 → dry_load → 起宿主 → POST /runs → 轮询 → export。
 
     默认开启「试运行保护」：入口代码涉及写盘 / 联网 / 起进程时，先只报告不动手
     （exit 20），前端亮红字确认后带 --yes 再来。它防手滑，防不了故意绕过——
     所以对外只说「试运行保护」，不说「安全」。
+
+    试运行保护排在 dry_load 之前：dry_load 的真装载会执行插件顶层代码，确认之前
+    一行插件代码都不能导入/执行；能力扫描只用宿主的 capability_analysis 做静态分析。
     """
     root = Path(args.root).expanduser().resolve()
     repo = repo_dir(root)
@@ -1822,7 +2077,42 @@ def cmd_run(args):
                 detail=_LAST_ERROR["msg"], duration_ms=(time.monotonic() - t_all) * 1000)
         return int(e.code or 11)
 
-    # 4) dry_load —— 装载不起来就没有「调入口」这回事
+    # 4) guard —— 能力扫描 + 试运行保护。必须排在 dry_load 之前：dry_load 的真装载会
+    #    import 插件（顶层代码立刻执行），确认之前一行插件代码都不能跑。
+    #    scan_capabilities 只用宿主的 capability_analysis 做静态分析，不 import 插件。
+    report, scan_err = scan_capabilities(root, repo, py, plugin_dir)
+    risks, guard_data = guard_assessment(report, scan_err)
+    if not guard_data["scanned"]:
+        # 扫描失败 / status 为 partial、unavailable / 报告缺失：都不能当作「没风险」。
+        reason = guard_data["scan_error"]
+        risk_hint = ("；已扫描部分涉及：" + "、".join(guard_data["risks"])) if guard_data["risks"] else ""
+        hint = "；未分析到的内容见 data" if guard_data["blind_spots"]["available"] else "；盲区未知"
+        ev.emit("guard", "warn", attribution="sandbox", data=guard_data,
+                detail=f"能力扫描没跑完：{reason}。按「扫不了」处理，不能当作没有风险{risk_hint}{hint}")
+        if not args.yes:
+            ev.emit("run", "confirm_required", attribution="sandbox", exit_code=EXIT_CONFIRM,
+                    detail="试运行保护：能力扫描不可用或未完成，先确认再执行",
+                    data=guard_data,
+                    duration_ms=(time.monotonic() - t_all) * 1000)
+            return EXIT_CONFIRM
+        ev.emit("guard", "skip", data=guard_data,
+                detail="已用 --yes 跳过确认（能力扫描没跑完，风险未知，不等于没有风险）")
+    elif risks and not args.yes:
+        ev.emit("guard", "confirm_required", detail="入口涉及：" + "、".join(risks),
+                data=guard_data)
+        ev.emit("run", "confirm_required", attribution=None, exit_code=EXIT_CONFIRM,
+                detail="试运行保护：入口涉及 " + "、".join(risks) + "，确认后带 --yes 重跑",
+                data=guard_data,
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_CONFIRM
+    elif risks and args.yes:
+        ev.emit("guard", "skip", data=guard_data,
+                detail="入口涉及：" + "、".join(risks) + "（已用 --yes 跳过确认）")
+    else:
+        ev.emit("guard", "ok", data=guard_data,
+                detail="未发现写盘/联网/起进程" + _guard_blind_hint(guard_data))
+
+    # 5) dry_load —— 装载不起来就没有「调入口」这回事（只在 guard 放行之后跑）
     dry_script = Path(__file__).resolve().parent / "dry_load.py"
 
     def _dry():
@@ -1846,31 +2136,6 @@ def cmd_run(args):
         ev.emit("run", "fail", attribution=who, exit_code=code, detail=_LAST_ERROR["msg"],
                 duration_ms=(time.monotonic() - t_all) * 1000)
         return code
-
-    # 5) 能力扫描 —— 写盘 / 联网 / 起进程先亮红字
-    report, scan_err = scan_capabilities(root, repo, py, plugin_dir)
-    risks = guard_risks(report)
-    if scan_err or report is None:
-        ev.emit("guard", "warn", attribution="sandbox",
-                detail=f"能力扫描没跑成：{scan_err}。按「扫不了」处理，需 --yes 才执行")
-        if not args.yes:
-            ev.emit("run", "confirm_required", attribution="sandbox", exit_code=EXIT_CONFIRM,
-                    detail="试运行保护：能力扫描不可用，先确认再执行",
-                    data={"risks": [], "scanned": False},
-                    duration_ms=(time.monotonic() - t_all) * 1000)
-            return EXIT_CONFIRM
-        ev.emit("guard", "skip", detail="已用 --yes 跳过确认")
-    elif risks and not args.yes:
-        ev.emit("guard", "confirm_required", detail="入口涉及：" + "、".join(risks),
-                data={"risks": risks, "scanned": True})
-        ev.emit("run", "confirm_required", attribution=None, exit_code=EXIT_CONFIRM,
-                detail="试运行保护：入口涉及 " + "、".join(risks) + "，确认后带 --yes 重跑",
-                data={"risks": risks, "scanned": True},
-                duration_ms=(time.monotonic() - t_all) * 1000)
-        return EXIT_CONFIRM
-    else:
-        ev.emit("guard", "ok", data={"risks": risks, "scanned": True},
-                detail=("入口涉及：" + "、".join(risks) + "（已 --yes 放行）") if risks else "未发现写盘/联网/起进程")
 
     # 6) start —— 复用已在跑的服务，没有就起一个
     t_start = time.monotonic()
@@ -1944,7 +2209,15 @@ def cmd_run(args):
             data={"run_id": run_id, "status": (out.get("record") or {}).get("status"),
                   "reason": out.get("reason"), "http": out["http"], "export": summary,
                   "artifact_dir": str(art), "canceled": out.get("canceled", False),
-                  "risks": risks})
+                  "risks": risks,
+                  "scanned": guard_data["scanned"],
+                  "scan_status": guard_data["scan_status"],
+                  "scan_error": guard_data["scan_error"],
+                  "scan_warnings": guard_data["scan_warnings"],
+                  "blind_spot_files": guard_data["blind_spot_files"],
+                  "not_analyzed": guard_data["not_analyzed"],
+                  "files_analyzed": guard_data["files_analyzed"],
+                  "blind_spots": guard_data["blind_spots"]})
     return out["exit"]
 
 
@@ -2382,6 +2655,335 @@ def _run_cases(bad):
     if "repro" not in lines[0] or "repro" in lines[1] or "repro" not in lines[2]:
         bad.append("repro 只该出现在第一条与 run 事件上：%r"
                    % (["repro" in ln for ln in lines],))
+    return n
+
+
+def _guard_cases(bad):
+    """试运行保护（guard）回归：盲区字段形状 + 扫描失败语义 + guard 排在 dry_load 之前。
+
+    「确认前不导入插件」用假插件目录里的 marker 文件验证：dry_load 被调用时才写 marker
+    （真实 dry_load 的真装载会执行插件顶层代码）；confirm_required 之后 marker 不存在。
+    """
+    import contextlib
+    import io
+    import tempfile
+    n = 0
+
+    # ① 盲区整理：vendor/ 与非 .py 文件、路径/标签/计数/截断上限
+    many_bsf = ["vendor/lib/a.py", "vendor/lib/data.json", "main.py", "docs/readme.md"] + \
+               ["vendor/pkg_%02d/mod.py" % i for i in range(20)]
+    many_na = ["assets/logo.png", "vendor/tools/helper.py", "notes.txt"] + \
+              ["static/f_%02d.bin" % i for i in range(18)]
+    report = {
+        "status": "completed",
+        "permissions": {"system.fs:write": {"declared": "require", "findings": []}},
+        "blind_spot_files": many_bsf,
+        "not_analyzed": many_na,
+        "files_analyzed": 7,
+    }
+    risks, data = guard_assessment(report)
+    n += 1
+    if risks != ["写盘"] or data.get("scanned") is not True:
+        bad.append("guard_assessment 风险/扫描标记不对：%r / %r" % (risks, data.get("scanned")))
+    n += 1
+    if len(data.get("blind_spot_files") or []) != GUARD_BLIND_LIMIT \
+            or len(data.get("not_analyzed") or []) != GUARD_BLIND_LIMIT:
+        bad.append("guard 盲区列表没有按上限 %d 截断：%d / %d"
+                   % (GUARD_BLIND_LIMIT, len(data.get("blind_spot_files") or []),
+                      len(data.get("not_analyzed") or [])))
+    bs = data.get("blind_spots") or {}
+    n += 1
+    if (bs.get("limit") != GUARD_BLIND_LIMIT or bs.get("blind_spot_files_count") != len(many_bsf)
+            or bs.get("not_analyzed_count") != len(many_na)
+            or bs.get("blind_spot_files_truncated") is not True
+            or bs.get("not_analyzed_truncated") is not True
+            or bs.get("available") is not True or data.get("files_analyzed") != 7):
+        bad.append("guard 盲区计数/截断标记不对：%r" % (bs,))
+    paths_bsf = [x.get("path") for x in data.get("blind_spot_files") or [] if isinstance(x, dict)]
+    paths_na = [x.get("path") for x in data.get("not_analyzed") or [] if isinstance(x, dict)]
+    labels = set(bs.get("labels") or [])
+    n += 1
+    if "vendor/lib/a.py" not in paths_bsf or "assets/logo.png" not in paths_na \
+            or "vendor/" not in labels or "非 .py 文件" not in labels:
+        bad.append("guard 盲区缺路径或标签：%r / %r / %r" % (paths_bsf[:4], paths_na[:4], sorted(labels)))
+    n += 1
+    if any(not x.get("label") for x in (data.get("blind_spot_files") or [])
+           + (data.get("not_analyzed") or [])):
+        bad.append("guard 盲区条目有缺 label 的")
+
+    # ①b 宿主真实条目形状：blind_spot_files 为 {file,count,types,high_risk}，
+    #    not_analyzed 为 {type,file,line,reason} 与 {reason,file:null,omitted:N}；
+    #    嵌套 vendor / .venv / venv / node_modules / test_source 的标签要按 reason/路径判对。
+    small_na = [
+        {"type": "not_analyzed", "file": "vendor", "line": None, "reason": "vendor"},
+        {"type": "not_analyzed", "file": "sub/vendor", "line": None, "reason": "vendor"},
+        {"type": "not_analyzed", "file": ".venv", "line": None, "reason": "skipped_dir"},
+        {"type": "not_analyzed", "file": "venv", "line": None, "reason": "skipped_dir"},
+        {"type": "not_analyzed", "file": "sub/node_modules", "line": None, "reason": "skipped_dir"},
+        {"type": "not_analyzed", "file": "tests/test_a.py", "line": None, "reason": "test_source"},
+        {"type": "not_analyzed", "file": "assets/logo.png", "line": None, "reason": "non_python"},
+    ]
+    small = {"status": "completed", "permissions": {}, "blind_spot_files": [], "not_analyzed": small_na,
+             "files_analyzed": 2}
+    _sr, sdata = guard_assessment(small)
+    want_labels = ["vendor/", "vendor/", ".venv/", "venv/", "node_modules/", "测试文件", "非 .py 文件"]
+    got_labels = [x.get("label") for x in sdata.get("not_analyzed") or []]
+    n += 1
+    if got_labels != want_labels:
+        bad.append("宿主真实形状的 not_analyzed 标签不对：%r != %r" % (got_labels, want_labels))
+    n += 1
+    if any(x.get("reason") is None for x in sdata.get("not_analyzed") or []):
+        bad.append("宿主真实形状的 not_analyzed 条目丢了 reason：%r" % (sdata.get("not_analyzed"),))
+
+    host_bsf = [
+        {"file": "main.py", "count": 2, "types": {"dynamic_import": 2}, "high_risk": True},
+        {"file": "sub/vendor/helper.py", "count": 1, "types": {"code_exec": 1}, "high_risk": True},
+    ]
+    host_na = [
+        {"type": "not_analyzed", "file": "src/view_%02d.tsx" % i, "line": None, "reason": "non_python"}
+        for i in range(20)
+    ] + [
+        {"type": "not_analyzed", "file": None, "line": None, "reason": "non_python", "omitted": 5},
+        {"type": "not_analyzed", "file": "sub/vendor", "line": None, "reason": "vendor"},
+        {"type": "not_analyzed", "file": ".venv", "line": None, "reason": "skipped_dir"},
+        {"type": "not_analyzed", "file": "tests/test_a.py", "line": None, "reason": "test_source"},
+    ]
+    host = {"status": "completed", "permissions": {}, "blind_spot_files": host_bsf,
+            "not_analyzed": host_na, "files_analyzed": 12}
+    _hr, hdata = guard_assessment(host)
+    hbs = hdata.get("blind_spots") or {}
+    n += 1
+    hbsf_items = hdata.get("blind_spot_files") or []
+    if len(hbsf_items) != 2 or [x.get("path") for x in hbsf_items] != ["main.py", "sub/vendor/helper.py"] \
+            or [x.get("label") for x in hbsf_items] != ["盲区文件", "vendor/"]:
+        bad.append("宿主形状的 blind_spot_files 整理不对：%r" % (hbsf_items,))
+    n += 1
+    # 20 条 .tsx + sub/vendor + .venv + test_source = 23 条路径 + 5 条省略 = 28
+    if (len(hdata.get("not_analyzed") or []) != GUARD_BLIND_LIMIT
+            or hbs.get("not_analyzed_count") != 28 or hbs.get("not_analyzed_truncated") is not True
+            or hbs.get("not_analyzed_omitted") != 5
+            or hbs.get("blind_spot_files_count") != 2
+            or hbs.get("blind_spot_files_truncated") is not False
+            or hbs.get("blind_spot_files_omitted") != 0):
+        bad.append("宿主形状的 omitted 计数/截断标记不对：%r" % (hbs,))
+    n += 1
+    hnotes = hbs.get("notes") or []
+    if {"list": "not_analyzed", "reason": "non_python", "label": "非 .py 文件", "omitted": 5} not in hnotes:
+        bad.append("宿主形状的 omitted 行没保留原因/省略数：%r" % (hnotes,))
+    n += 1
+    if not {"vendor/", ".venv/", "非 .py 文件", "测试文件"} <= set(hbs.get("labels") or []):
+        bad.append("宿主形状的盲区标签缺失：%r" % (sorted(hbs.get("labels") or []),))
+
+    # ② 扫描失败：绝不当成无风险
+    risks2, data2 = guard_assessment(None, "能力扫描退出码 1：boom")
+    n += 1
+    if risks2 != [] or data2.get("scanned") is not False \
+            or data2.get("scan_error") != "能力扫描退出码 1：boom" \
+            or data2.get("blind_spot_files") != [] or data2.get("not_analyzed") != [] \
+            or data2.get("files_analyzed") is not None \
+            or (data2.get("blind_spots") or {}).get("available") is not False:
+        bad.append("扫描失败时 guard data 形状不对：%r" % (data2,))
+
+    # ②b 宿主 status=partial / unavailable / 缺失：都不能算 scanned=True，必须按降级处理
+    partial_rep = {"status": "partial", "permissions": {}, "warnings": [{"code": "budget_exceeded"}],
+                   "blind_spot_files": [],
+                   "not_analyzed": [{"type": "not_analyzed", "file": None, "line": None,
+                                     "reason": "budget_exceeded"}],
+                   "files_analyzed": 500}
+    rp, dp = guard_assessment(partial_rep)
+    dps = dp.get("blind_spots") or {}
+    n += 1
+    if rp != [] or dp.get("scanned") is not False or dp.get("scan_status") != "partial" \
+            or "partial" not in str(dp.get("scan_error") or "") \
+            or "budget_exceeded" not in str(dp.get("scan_error") or "") \
+            or dp.get("scan_warnings") != ["budget_exceeded"] \
+            or dp.get("files_analyzed") != 500 or dps.get("available") is not True \
+            or "超出扫描预算" not in (dps.get("labels") or []) \
+            or not any(x.get("reason") == "budget_exceeded" for x in (dps.get("notes") or [])):
+        bad.append("status=partial 没按降级处理：%r / %r" % (dp.get("scanned"), dp,))
+    unavail_rep = {"status": "unavailable", "permissions": {}, "not_analyzed": [], "files_analyzed": 0}
+    ru, du = guard_assessment(unavail_rep)
+    n += 1
+    if ru != [] or du.get("scanned") is not False or du.get("scan_status") != "unavailable" \
+            or "unavailable" not in str(du.get("scan_error") or "") \
+            or (du.get("blind_spots") or {}).get("available") is not True:
+        bad.append("status=unavailable 没按降级处理：%r / %r" % (du.get("scanned"), du,))
+    rm, dm = guard_assessment({"permissions": {}, "files_analyzed": 1})
+    n += 1
+    if rm != [] or dm.get("scanned") is not False or dm.get("scan_status") is not None \
+            or "status" not in str(dm.get("scan_error") or ""):
+        bad.append("缺 status 的报告没按降级处理：%r / %r" % (dm.get("scanned"), dm,))
+    n += 1
+    if "'status'" not in _SCAN_CODE or "'warnings'" not in _SCAN_CODE:
+        bad.append("_SCAN_CODE 没把宿主 status/warnings 带回来，guard 看不到降级原因与告警码")
+
+    # ③ cmd_run 顺序：guard 在 dry_load 之前；确认前不跑 dry_load
+    root = Path(tempfile.mkdtemp(prefix="sb-guard-"))
+    real_subprocess = subprocess
+    saved = {}
+    saved_json = _JSON_MODE["on"]
+    try:
+        repo = root / "repo"
+        plugin_dir = repo / "plugin" / "plugins" / "demo_plugin"
+        plugin_dir.mkdir(parents=True)
+        (repo / "plugin" / "user_plugin_server.py").write_text("", encoding="utf-8")
+        (plugin_dir / "plugin.toml").write_text('[plugin]\nid = "demo_plugin"\n', encoding="utf-8")
+        marker = plugin_dir / "marker.txt"
+        state = {"scan_marker": [], "dry_marker": [], "scan": (report, None)}
+
+        def fake_scan(root_, repo_, py_, plugin_dir_, timeout=120.0):
+            state["scan_marker"].append(marker.exists())
+            return state["scan"]
+
+        class _FakeSp:
+            def __getattr__(self, name):
+                return getattr(real_subprocess, name)
+
+            def run(self, cmd, *a, **kw):
+                if isinstance(cmd, (list, tuple)):
+                    if any("import fastapi, uvicorn" in str(x) for x in cmd):
+                        return real_subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    if any(str(x).endswith("dry_load.py") for x in cmd):
+                        state["dry_marker"].append(marker.exists())
+                        marker.write_text("imported", encoding="utf-8")
+                        return real_subprocess.CompletedProcess(
+                            cmd, 0, "模式：real-import\n".encode("utf-8"), b"")
+                return real_subprocess.run(cmd, *a, **kw)
+
+        def fake_ensure(*a, **kw):
+            return 43117, str(root / "logs" / "fake.log"), True
+
+        def fake_http(**kw):
+            return {"exit": 0, "attribution": None, "reason": "succeeded",
+                    "http": {"create": 200, "get": 200, "export": 200, "cancel": None},
+                    "record": {"run_id": "run-guard-1", "status": "succeeded"},
+                    "items": [], "detail": "", "canceled": False}
+
+        for name, val in (("scan_capabilities", fake_scan), ("_ensure_server", fake_ensure),
+                          ("_plugin_state", lambda *a, **k: "running"),
+                          ("run_over_http", fake_http), ("subprocess", _FakeSp())):
+            saved[name] = globals()[name]
+            globals()[name] = val
+
+        def _mk(yes):
+            return argparse.Namespace(
+                root=str(root), plugin="demo_plugin", entry="hello", json=True,
+                args_json=None, args_parsed={}, timeout=5.0, port=43117, python=None,
+                start_timeout=1.0, plugin_startup_timeout=10.0, no_isolate_home=False,
+                yes=yes, keep=False, keep_days=7.0)
+
+        def _go(yes):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cmd_run(_mk(yes))
+            evs = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            return rc, evs
+
+        # 不带 --yes：扫描到写盘 → guard confirm_required + run confirm_required(20)，不跑 dry_load
+        rc, evs = _go(False)
+        steps = [e.get("step") for e in evs]
+        n += 1
+        if rc != EXIT_CONFIRM or steps != ["doctor", "prepare", "install", "guard", "run"]:
+            bad.append("未确认时应退 20 且不跑 dry_load/start：rc=%r steps=%r" % (rc, steps))
+        n += 1
+        if marker.exists() or state["dry_marker"] or state["scan_marker"] != [False]:
+            bad.append("确认之前插件顶层代码被导入了（marker=%s dry=%r scan=%r）"
+                       % (marker.exists(), state["dry_marker"], state["scan_marker"]))
+        g = next((e for e in evs if e.get("step") == "guard"), {})
+        n += 1
+        if g.get("status") != "confirm_required" or (g.get("data") or {}).get("risks") != ["写盘"] \
+                or (g.get("data") or {}).get("blind_spots", {}).get("blind_spot_files_count") != len(many_bsf):
+            bad.append("guard confirm_required 事件的 risks/盲区不对：%r" % (g,))
+        n += 1
+        run_ev = evs[-1] if evs else {}
+        if run_ev.get("step") != "run" or run_ev.get("status") != "confirm_required" \
+                or run_ev.get("exit_code") != EXIT_CONFIRM \
+                or (run_ev.get("data") or {}).get("scanned") is not True:
+            bad.append("确认路径的总结 run 事件不对：%r" % (run_ev,))
+
+        # 带 --yes：guard skip → dry_load → start → run ok；dry_load 调用时 marker 还不存在
+        rc2, evs2 = _go(True)
+        steps2 = [e.get("step") for e in evs2]
+        n += 1
+        if rc2 != 0 or steps2 != ["doctor", "prepare", "install", "guard", "dry_load", "start", "run"]:
+            bad.append("带 --yes 的步骤顺序不对：rc=%r steps=%r" % (rc2, steps2))
+        n += 1
+        if "guard" not in steps2 or "dry_load" not in steps2 \
+                or steps2.index("guard") >= steps2.index("dry_load"):
+            bad.append("guard 没排在 dry_load 之前：%r" % (steps2,))
+        n += 1
+        if not marker.exists() or state["dry_marker"] != [False]:
+            bad.append("带 --yes 时 dry_load 应在 guard 放行后执行插件顶层代码：marker=%s dry=%r"
+                       % (marker.exists(), state["dry_marker"]))
+        g2 = next((e for e in evs2 if e.get("step") == "guard"), {})
+        n += 1
+        if g2.get("status") != "skip" or "已用 --yes 跳过确认" not in str(g2.get("detail") or ""):
+            bad.append("带 --yes 跳过风险确认时 guard 应发 skip 并写明 --yes：%r" % (g2,))
+        n += 1
+        d2 = (evs2[-1] if evs2 else {}).get("data") or {}
+        if d2.get("scanned") is not True or "blind_spots" not in d2 or "blind_spot_files" not in d2:
+            bad.append("最终 run 事件 data 缺盲区/扫描字段：%r" % (sorted(d2.keys()),))
+
+        # 扫描失败：不带 --yes 退 20；带 --yes 保留 scanned:false 警示后继续；都不出现 guard ok/未发现
+        marker.unlink(missing_ok=True)
+        state["dry_marker"].clear()
+        state["scan_marker"].clear()
+        state["scan"] = (None, "能力扫描退出码 1：boom")
+        rc3, evs3 = _go(False)
+        g3 = [e for e in evs3 if e.get("step") == "guard"]
+        n += 1
+        if rc3 != EXIT_CONFIRM or any(e.get("step") in ("dry_load", "start") for e in evs3) \
+                or marker.exists():
+            bad.append("扫描失败不带 --yes 应退 20 且不跑 dry_load/start：rc=%r steps=%r marker=%s"
+                       % (rc3, [e.get("step") for e in evs3], marker.exists()))
+        n += 1
+        if len(g3) != 1 or g3[0].get("status") != "warn" \
+                or (g3[0].get("data") or {}).get("scanned") is not False \
+                or "boom" not in str((g3[0].get("data") or {}).get("scan_error") or ""):
+            bad.append("扫描失败的 guard warn 事件不对：%r" % (g3,))
+        rc4, evs4 = _go(True)
+        g4 = [e for e in evs4 if e.get("step") == "guard"]
+        n += 1
+        if rc4 != 0 or [e.get("status") for e in g4] != ["warn", "skip"] \
+                or any((e.get("data") or {}).get("scanned") is not False for e in g4) \
+                or any(e.get("status") == "ok" for e in g4) \
+                or any("未发现" in str(e.get("detail") or "") for e in g4) \
+                or not marker.exists():
+            bad.append("扫描失败带 --yes 的 guard 事件/后续流程不对：rc=%r guard=%r marker=%s"
+                       % (rc4, [(e.get("status"), e.get("detail")) for e in g4], marker.exists()))
+
+        # status=partial：同样按扫描未完成处理，绝不当成「未发现」放行
+        marker.unlink(missing_ok=True)
+        state["dry_marker"].clear()
+        state["scan_marker"].clear()
+        state["scan"] = (partial_rep, None)
+        rc5, evs5 = _go(False)
+        g5 = [e for e in evs5 if e.get("step") == "guard"]
+        n += 1
+        if rc5 != EXIT_CONFIRM or any(e.get("step") in ("dry_load", "start") for e in evs5) \
+                or marker.exists() or len(g5) != 1 or g5[0].get("status") != "warn" \
+                or (g5[0].get("data") or {}).get("scanned") is not False \
+                or (g5[0].get("data") or {}).get("scan_status") != "partial" \
+                or "未发现" in json.dumps(g5, ensure_ascii=False):
+            bad.append("status=partial 不带 --yes 应退 20 且发 warn：rc=%r steps=%r guard=%r"
+                       % (rc5, [e.get("step") for e in evs5], [(e.get("status"), e.get("detail")) for e in g5]))
+        rc6, evs6 = _go(True)
+        g6 = [e for e in evs6 if e.get("step") == "guard"]
+        n += 1
+        if rc6 != 0 or [e.get("status") for e in g6] != ["warn", "skip"] \
+                or any((e.get("data") or {}).get("scanned") is not False for e in g6) \
+                or any((e.get("data") or {}).get("scan_status") != "partial" for e in g6) \
+                or any(e.get("status") == "ok" for e in g6) \
+                or any("未发现" in str(e.get("detail") or "") for e in g6) \
+                or not marker.exists():
+            bad.append("status=partial 带 --yes 的 guard 事件/后续流程不对：rc=%r guard=%r marker=%s"
+                       % (rc6, [(e.get("status"), e.get("detail")) for e in g6], marker.exists()))
+    except Exception as e:
+        bad.append("guard 顺序用例没跑成：%s: %s" % (type(e).__name__, e))
+    finally:
+        globals().update(saved)
+        _JSON_MODE["on"] = saved_json
+        shutil.rmtree(root, ignore_errors=True)
     return n
 
 
@@ -2936,7 +3538,8 @@ def _self_test():
     cf_n = _casefold_cases(bad)
     jc_n = _junction_cases(bad)
     run_n = _run_cases(bad)
-    total = cf_n + jc_n + run_n + (len(keep) + len(drop) + len(bad_ids) + len(good_ids) + len(stop_cases)
+    guard_n = _guard_cases(bad)
+    total = cf_n + jc_n + run_n + guard_n + (len(keep) + len(drop) + len(bad_ids) + len(good_ids) + len(stop_cases)
              + len(verdict_cases) + len(posix_cases) + len(no_ps_cases)
              + len(stat_cases) + len(alive_cases) + wg_n + len(x_tomls) + len(x_flags)
              + len(x_rows) + x_n + hw_n + ra_n + len(kill_cases) + kill_extra_n

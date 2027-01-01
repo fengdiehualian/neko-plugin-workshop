@@ -107,7 +107,7 @@ python $D --self-test                                                  # 自检�
 ```bash
 S=skills/neko-plugin-sandbox/scripts/sandbox.py
 
-python skills/neko-plugin-sandbox/scripts/dry_load.py <插件目录> --root <ROOT>   # 第 0 步：先干装载
+python skills/neko-plugin-sandbox/scripts/dry_load.py <插件目录> --root <ROOT>   # 第 0 步：先干装载（real-import 会真导入插件，确认前别单跑，见下）
 
 python $S doctor    --root <ROOT>                        # 前置检查
 python $S prepare   --root <ROOT> --repo <已有源码目录>   # 挂载已有 checkout（推荐，免克隆）
@@ -124,6 +124,10 @@ python $S plugin-rm --root <ROOT> --id <插件id>          # 撤掉插件，恢�
 #   两条防误删：id 只差大小写不算另一个插件（NTFS 上是同一个目录，直接拒绝）；
 #   junction / 悬空联接点按链接摘除，不会被当成「不存在」留在插件树里
 ```
+
+**单独跑 `dry_load.py` 会真导入插件**：`--root` 指向已有沙箱且 venv/checkout 都在时，`real-import`
+会执行插件顶层代码，绕开 `run` 的 `guard` 确认。`sandbox.py run` 里 `guard` 排在 `dry_load` 之前，
+确认（exit 20）之前不导入插件；没确认风险前别单独跑 `dry_load.py`，用 `run` 让它先扫描。
 
 **为什么每次都要 sync**：官方仓库迭代很快（实测一次同步就落后 1 个提交）。拿旧源码验出来的结论，
 可能对应一个已经修掉的 bug——这类"验证过时"比没验证更糟。
@@ -148,8 +152,8 @@ python $S run <插件id> <入口id> --root <ROOT> --yes --keep # 已确认风险
 | `doctor` | Python / git / uv / 解释器 / 源码目录在位 | 沙箱或环境配置错 |
 | `prepare` | 建 `<ROOT>/runs` 与 `<ROOT>/runwork/server`；确认插件目录有 `plugin.toml` | 沙箱或环境配置错 |
 | `install` | 用目标解释器 `import fastapi, uvicorn`（依赖真装没装） | 依赖缺失 |
-| `dry_load` | 调 `dry_load.py` 再装一遍（不重复实现装载逻辑） | 插件代码缺陷 / 依赖缺失 |
-| `guard` | 用宿主 `capability_analysis` 扫入口代码，挑出写盘 / 联网 / 起进程 | 扫不了 → 需 `--yes` |
+| `guard` | 用宿主 `capability_analysis` 静态扫描入口代码，挑出写盘 / 联网 / 起进程，并把 `vendor/`、非 `.py` 文件、测试文件等盲区（含宿主 `omitted` 省略数）写进事件 `data`；**排在 `dry_load` 之前**，确认前不导入插件 | 扫不了 / 没扫完（`status` 不是 `completed`）→ 需 `--yes`（不当作无风险） |
+| `dry_load` | 调 `dry_load.py` 再装一遍（不重复实现装载逻辑）；真装载会执行插件顶层代码，所以只在 `guard` 放行后才跑 | 插件代码缺陷 / 依赖缺失 |
 | `start` | 复用已在跑的服务，没有就起一个；再查 `/plugin/status` 里它是不是 running | 沙箱或环境配置错 / 依赖缺失 |
 | `run` | `POST /runs` → 轮询 `GET /runs/{id}` → `GET /runs/{id}/export`；超时先 cancel | 见下表 |
 
@@ -164,7 +168,7 @@ python $S run <插件id> <入口id> --root <ROOT> --yes --keep # 已确认风险
 | 13 | 沙箱或环境配置错 | 宿主没起来、插件不在 `/plugins`、403 鉴权、export 取不到 |
 | 14 | 宿主接口版本不符 | 状态路由通了，但 `POST /runs` 404/405/422、返回里没有 `run_id`、状态字符串不认识 |
 | 16 | 没跑完（客户端超时已 cancel，或宿主侧 canceled/timeout） | `http.cancel` 有值；`canceled=true` |
-| 20 | 试运行保护要求先确认（还没执行） | `status=confirm_required` + `data.risks` |
+| 20 | 试运行保护要求先确认（还没执行，插件代码未导入） | `status=confirm_required` + `data.risks`（扫描失败/未完成时 `data.scanned=false` + `data.scan_status` + `data.scan_error`） |
 
 宿主侧还有两个自己的预算，`--timeout` 管不到它们：单入口 `NEKO_PLUGIN_EXECUTION_TIMEOUT`（默认 **30s**）、
 整次 run `NEKO_RUN_EXECUTION_TIMEOUT`（默认 **300s**）。超过宿主预算时你拿到的是 `timeout` 终态
@@ -172,10 +176,21 @@ python $S run <插件id> <入口id> --root <ROOT> --yes --keep # 已确认风险
 
 ### 试运行保护（默认开启）
 
-`run` 会**真执行插件代码**，所以默认多一道确认：跑之前用宿主自己的 `analyze_capabilities` 扫一遍，
+`run` 会**真执行插件代码**，所以默认多一道确认：在 `dry_load` **之前**先用宿主自己的
+`analyze_capabilities` 静态扫一遍入口代码（只读源码，不导入插件），
 入口代码涉及**写盘 / 联网 / 起进程**（权限 id `system.fs:write`、`system.network:connect`/`:listen`、
-`system.process:spawn`）时，只输出 `confirm_required` 并以 **20** 退出，一行 HTTP 都不发；
-确认后带 `--yes` 再来。扫描本身跑不起来时按「扫不了」处理，同样要 `--yes`。
+`system.process:spawn`）时，只输出 `confirm_required` 并以 **20** 退出，此时 `dry_load` / `start` / `run`
+都没跑，一行插件代码都没导入/执行、一行 HTTP 都不发；确认后带 `--yes` 再来。
+扫描本身跑不起来时按「扫不了」处理，同样要 `--yes`（`guard` 发 `warn` 且 `data.scanned=false`，
+绝不会当成「未发现」放行；带 `--yes` 时 `guard` 的 `warn` / `skip` 仍保留 `scanned=false` 与失败原因）。
+宿主报告 `status` 不是 `completed` 也一样：`partial`（预算耗尽或有文件没读成）与 `unavailable`
+（没有可分析的 `.py` 源码）都按扫描未完成处理——`data.scanned=false`、`data.scan_status` 给状态、
+`data.scan_warnings` 给告警码，未带 `--yes` 退 20，带 `--yes` 也保留警示后才继续。
+扫描到风险且带 `--yes` 时 `guard` 发 `skip`（`detail` 写明已用 `--yes` 跳过确认），然后才 `dry_load`。
+`guard` 事件（`ok` / `warn` / `confirm_required` / `skip`）的 `data` 还会列出没分析到的内容
+（`blind_spot_files` / `not_analyzed`：`vendor/`、`.venv/`、`node_modules/`、非 `.py` 文件、测试文件等，
+每条 `{path, label, reason}`，最多 20 条 + 截断前总数 + 宿主 `omitted` 省略数 + 可读标签，字段见
+`references/run-events.md`），结论只覆盖已分析部分。
 
 它是**防手滑**，不是安全边界：静态分析只读源码，运行时拼出来的路径、动态 import 都扫不到；
 `--yes` 一旦写进自动化脚本，这层就形同不存在。所以对外只说「试运行保护」，不写「安全」。
@@ -281,7 +296,7 @@ Linux 读 `/proc/<pid>/cmdline` 与 `/proc/<pid>/stat`。macOS 没有 `/proc`，
 | 插件 `status: running` 但 LLM 工具注册报 `httpx.ConnectTimeout` | 工具注册要回调主程序（`plugin/core/communication.py`），沙箱里没有主程序 | **可忽略的噪声**：不影响插件本体运行，别把它当失败 |
 | 一次加载出十几个陌生插件 | 数据根没隔离，读到真实 `%LOCALAPPDATA%\N.E.K.O` | 确认 `LOCALAPPDATA` 已被重定向（别用 `--no-isolate-home`） |
 | `GET /runs` 返回 405 | 正常：该路径只有 `POST`（创建 run），没有列表 | 列表看 `/plugins`；单次 run 看 `/runs/{run_id}` |
-| `run` 退 20，事件 `confirm_required` | 试运行保护拦下：入口涉及写盘/联网/起进程，或能力扫描跑不起来 | 看 `data.risks` 与 `guard` 那条事件；确认后带 `--yes` |
+| `run` 退 20，事件 `confirm_required` | 试运行保护拦下：入口涉及写盘/联网/起进程，或能力扫描失败/未完成（`data.scanned=false`，`data.scan_status` 可能是 `partial`/`unavailable`）；此时还没跑 `dry_load`，插件代码未导入 | 看 `data.risks`、`data.scan_status`、`data.scan_error` 与 `guard` 那条事件的 `data.blind_spots`（含 `notes`/`omitted`）；确认后带 `--yes` |
 | `run` 退 14 | 状态路由通了但 `/runs` 调不通 / 字段对不上 | 先 `sync` 到 profile 钉的 main；仍不符就是版本问题，别去改插件 |
 | `run` 退 16 且 `reason=host_timeout` | 撞上宿主自己的执行预算（入口 30s / 整次 300s） | 这是插件慢，不是 `--timeout` 小；看 export 里有没有半成品 |
 | `run` 退 13 且 `reason=auth` | 403 `csrf_validation_failed`：请求带了 Origin 或错 token | 本机脚本别发 `Origin`/`Referer`/`Sec-Fetch-*`；需要 token 时先 `GET /security/csrf-token` |

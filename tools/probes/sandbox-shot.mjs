@@ -110,7 +110,7 @@ const requireCjs = createRequire(import.meta.url)
 const SHOTS = [
   ["p1-01-form.png", "初始态:表单、插件的两个分组、入口、参数"],
   ["p1-02-no-forge.png", "还没取到 forge 的引导态和可复制的整行命令"],
-  ["p1-03-running.png", "运行中:走到第 4 步、进程号、停止按钮、计时"],
+  ["p1-03-running.png", "运行中:走到第 4 步(试运行保护扫描已过)、进程号、停止按钮、计时"],
   ["p1-04-result-0.png", "退出码 0 的结果卡,返回结果展开"],
   ["p1-05-confirm-unchecked.png", "退出码 20 的确认卡:没勾选,按钮灰着"],
   ["p1-06-confirm-checked.png", "同一张卡:全部勾选,按钮可点"],
@@ -1592,7 +1592,7 @@ const GROUPS_CLONED = ["工作区里的插件(运行前会自动复制进沙箱)
 const GROUPS_EXTERNAL = ["工作区里的插件(外部模式:不可选)", "已关联的外部插件(外部模式:不可选)", "沙箱里已有的插件"]
 const RUNNING = [
   ["#sbCard", "has", "正在试运行"], ["#sbCard", "has", "进程号(PID)"], ["#sbCard", "has", "已进行"], ["#sbCard", "no", "已进行 0 分 0 秒"], ["#sbCard", "btnOn", "按 PID 停止"],
-  ["#sbProgress", "shown"], ["#sbProgress", "has", "第 5/7 步:试运行保护扫描"],
+  ["#sbProgress", "shown"], ["#sbProgress", "has", "第 5/7 步:干装载"],
   ["#sbProgress", "is", "el.querySelectorAll('.sb-prep').length === 2"],
   ["#sbProgress .sb-steps", "is", "el.querySelectorAll('.sb-step').length === 7 && el.querySelectorAll('.sb-st-passed').length === 4 && el.querySelectorAll('.sb-st-running').length === 1"],
   // 减少动效已模拟:进行中的 ⏳ 不该闪(animation-name 是 none)
@@ -1979,7 +1979,7 @@ async function sceneDefault(ctx, s) {
       fakeServiceState(s)
       await page.call("watch")
       await page.call("run")
-      await page.call("running", "第 5/7 步:试运行保护扫描")
+      await page.call("running", "第 5/7 步:干装载")
       await page.call("elapsed", 1)
       await shot(ctx, page, "p1-03-running.png", { rules: RUNNING })
       await page.call("stop")
@@ -2025,7 +2025,7 @@ async function sceneDefault(ctx, s) {
       await shot(ctx, page, "p1-12-yes-mark.png", { rules: [
         ["#sbProgress .sb-yes", "shown"], ["#sbProgress .sb-yes", "has", "本次已带 --yes(你刚确认过):写盘、联网"],
         ["#sbCard", "has", "跑通了:入口调用成功,退出码 0"],
-        ["#sbProgress .sb-steps", "is", "el.querySelectorAll('.sb-st-passed').length === 7"],
+        ["#sbProgress .sb-steps", "is", "el.querySelectorAll('.sb-st-passed').length === 6 && el.querySelectorAll('.sb-st-skipped').length === 1"],
       ] })
     })
 
@@ -2092,7 +2092,7 @@ async function sceneDefault(ctx, s) {
       fakeServiceState(s)
       await page.call("watch")
       await page.call("run")
-      await page.call("running", "第 5/7 步:试运行保护扫描")
+      await page.call("running", "第 5/7 步:干装载")
       await page.call("elapsed", 1)
       await shot(ctx, page, "p1-13-dark-progress.png", { theme: "black", rules: RUNNING })
       await page.call("stop")
@@ -2329,12 +2329,12 @@ async function scenePhase2(ctx, s) {
       try { await runToEnd(page) } finally { mark(RUN_FAIL, false) }
       const t1 = await cardTitle()
       if (!t1.includes("没跑通:插件代码有问题(退出码 10)")) throw new Error("第一条记录应当是没跑通,结果卡的标题是:" + t1)
-      // 已停止:停在干装载之后,卡片上点「⏹ 按 PID 停止」
+      // 已停止:停在 guard 之后、干装载之前(guard 已通过,干装载还在跑),卡片上点「⏹ 按 PID 停止」
       mark(RUN_HANG, true)
       try {
         await page.call("watch")
         await page.call("run")
-        await page.call("running", "第 5/7 步:试运行保护扫描")
+        await page.call("running", "第 5/7 步:干装载")
         await page.call("stop")
         await page.call("settled")
       } finally { mark(RUN_HANG, false) }

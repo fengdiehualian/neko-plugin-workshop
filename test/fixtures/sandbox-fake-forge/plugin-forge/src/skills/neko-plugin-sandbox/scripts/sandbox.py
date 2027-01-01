@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """工坊测试用的假 sandbox.py —— 「试运行沙箱」面板端到端测试的替身（一期建，二期加了 start）。
 
-真脚本是 plugin-forge 的 skills/neko-plugin-sandbox/scripts/sandbox.py（main，769e6e6），
+真脚本是 plugin-forge 的 skills/neko-plugin-sandbox/scripts/sandbox.py（main，db620f5），
 下文写的「sandbox.py:行号」都指它。这里只实现面板会调的四个子命令：stop、plugin-add、run、start。
 开关与真脚本一致：--json（写在子命令前后都行）、--root、--args、--timeout、--yes、--src；
 run 的其余开关（--port、--python、--keep-days 等）照真脚本收下：--port 进 start 事件的 detail，
 --python 只影响 doctor / install 事件里的解释器路径，别的用不上。start 的开关（--port、--timeout、
 --python、--plugin-startup-timeout、--no-isolate-home）也照真脚本收下：只有 --timeout 进失败时那句说明。
 
-**事件的形状照真脚本抄**：出口 _EventLog.emit、七步的先后、每一条带哪些键、键的先后、
-哪些键省略，都对得上 sandbox.py:1217-1237 与 1731-1948；判定逻辑（run_over_http、
-_cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_short、guard_risks）
-是原样照搬，所以 detail 原文、http 的键序、reason 标签都是代码算出来的，不是手写的。
-只有一处是测试要求、真脚本没有的：每条事件最后多一个顶层键 `fake`（见下文）。
+**事件的形状照真脚本抄**：出口 _EventLog.emit、七步的先后（guard 排在 dry_load 之前）、每一条带哪些键、键的先后、
+哪些键省略，都对得上 sandbox.py:1217-1237 与 1983-2221；判定逻辑（run_over_http、
+_cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_short、guard_risks、
+guard_assessment、_guard_blind_hint）是原样照搬，所以 detail 原文、http 的键序、reason 标签都是代码算出来的，
+不是手写的。只有一处是测试要求、真脚本没有的：每条事件最后多一个顶层键 `fake`（见下文）。
 数值（run_id、宿主的报错原文、日志尾巴、耗时）是编的样例，不是实跑记录。
 抄来的那几段来自 plugin-forge（MIT），版权与许可见文件末尾。
 
@@ -50,7 +50,7 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
   case.brief200      跟 exit10 一样退 10，但宿主回的报错很长：forge 先把它截在 200 字再加「…」（sandbox.py:1545 的
                     _err_brief），事件里的说明正好是「run 状态 failed：」加 201 个字。核「forge 截在 200 字时，结果卡、
                     失败摘要、复现包都写明后面没有了」（二期复现包的用例）→ 10
-  case.exit10dry     第 4 步干装载失败：步骤事件归因 sandbox、总结事件归因 plugin；dry_load 的输出是真跑记录
+  case.exit10dry     第 5 步干装载失败：步骤事件归因 sandbox、总结事件归因 plugin；dry_load 的输出是真跑记录
                     02-demo_broken 那 6 行的原文（只换插件目录），forge 先截在 400 字再加「…」：插件目录 74 个字
                     及以上时正好 407 个字、以「…」结尾（S10b）→ 10
   case.exit11        缺依赖，DEPENDENCY_MISSING（S11）→ 11
@@ -63,7 +63,11 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
   case.exit16host    宿主侧超时：canceled=false（S16b）→ 16
   case.exit20        扫到「写盘、联网」，等人确认（S20）→ 20
   case.exit20noscan  能力扫描没跑成，guard 先发 warn（S20b）→ 20
-  case.ast           第 4 步是 ast-fallback（只做了静态检查）→ 0
+  case.exit20blind   扫到「写盘」且带盲区（blind_spot_files + not_analyzed），等人确认（确认卡列盲区）→ 20
+  case.exit20partial 扫描未完成（status=partial，warnings 有 budget_exceeded，带盲区与省略数）→ 20
+  case.exit20unavail 扫描不可用（status=unavailable，没有可分析的 .py）→ 20
+  case.exit0blind    跑通，但 guard ok 带盲区（进度条/步详情提示盲区）→ 0
+  case.ast           第 5 步是 ast-fallback（只做了静态检查）→ 0
   case.noise         跑通，中间夹两行不是 JSON 的文本、一条版本更新的 install 事件（S30、S31）→ 0
   case.only2         整条流都是更新的版本（S43）→ 0
   case.flood         7 行正常事件之后再打 2500 行噪声（S47）→ 0
@@ -78,20 +82,21 @@ _cancel_after_timeout、classify_run_failure、export_summary、_err_brief、_sh
   case.slow          打完 4 行停 3 秒再接着跑完（给「运行中」截图用）→ 0
   case.exit0hang     跟 exit0 一样跑通，但总结事件发出去之后睡 60 秒才退（停止落在这段里：结果已经是这一次的，
                     进程却是被结束的）→ 0
-  case.exit20hang    不带 --yes 跟 exit20 一样退 20；带 --yes 时打完 dry_load 那一行睡 60 秒（扫描之前被停掉）→ 20 / 0
+  case.exit20hang    不带 --yes 跟 exit20 一样退 20；带 --yes 时打完 install 那一行睡 60 秒（guard 扫描之前被停掉）→ 20 / 0
   case.empty         stdout 一行都不打，stderr 是 traceback（S36）→ 1
   case.exit10notrunning  第 6 步起来了、插件在宿主里没列出（detail 写「未列出」），run fail 不带 data（S10c）→ 10
   case.exit13notrunning  插件在宿主里登记了但没在跑：第 6 步照样 ok，第 7 步真调，宿主回 NOT_READY，
                         forge 归 sandbox（S13d）→ 13。真机上是这样的是显式写 auto_start = false 的插件
-                        （或启动后崩了的）；没写 auto_start 的在第 4 步就退 10，到不了这儿
+                        （或启动后崩了的）；没写 auto_start 的在第 5 步就退 10，到不了这儿
   case.realsample        跑通，repro 按真跑记录的「读得到」形状给（commit 有值、same_checkout 为 true）→ 0
   case.export12      跑通，export 里 12 条，事件里的摘要只带前 8 行、count 是 12 → 0
   case.blankline     跑通，prepare 事件之后往 stdout 夹两个空行（后端给空行也编号）→ 0
   case.break6        前 6 步都发 ok（第 6 步那条带 log_path），之后一条事件都不发、退 2，没有总结事件（S35b）。
                     二期「让 AI 帮我修」的用例：核「断在第 6 步之后」的结果卡上，任务文本里日志路径还在，
                     没被说成「这次没有宿主日志」→ 2
-表里没有的入口 id 按 case.exit0 走。带 --yes 时 case.exit20、case.exit20noscan 改走放行，都退 0：
-前者 guard 是 ok、detail 带「已 --yes 放行」（S20c）；后者 guard 先 warn 再 skip（S20d）。
+表里没有的入口 id 按 case.exit0 走。带 --yes 时 case.exit20、case.exit20noscan、case.exit20blind、
+case.exit20partial、case.exit20unavail 改走放行，都退 0：前者 guard 是 skip（detail 带「已用 --yes 跳过确认」，
+S20c）；后四个 guard 先 warn 再 skip（S20d）。
 
 **第 6 步 detail 里的插件状态**照宿主 0.9.1 的真实形状写（真跑记录 01-demo_ok）：/plugin/status 给的是状态对象
 （plugin/core/status.py:79-117），forge 原样拼进 f-string（sandbox.py:1894），所以是「插件状态={'status': 'running'}」；
@@ -101,7 +106,7 @@ forge「状态不对就停在第 6 步」那一支（sandbox.py:1895）只认字
 宿主回 NOT_READY（plugin/runs/trigger_service.py:252-262），forge 的 classify_run_failure 把它归 sandbox、退 13。
 
 **哪些插件会「登记了但没在跑」**：显式写 auto_start = false 的（dry_load.py:185-187 只把「没写」当问题，显式 false 不算，
-干装载会过；真跑记录 02-demo_broken 是没写的，停在第 4 步、宿主根本没起），或启动后崩了的
+干装载会过；真跑记录 02-demo_broken 是没写的，停在第 5 步、宿主根本没起），或启动后崩了的
 （plugin/runs/trigger_service.py:320 起「process is not alive」）。所以配 case.exit13notrunning 的测试插件要显式写
 auto_start = false；没写的配「干装载失败」的剧本（case.exit10dry，输出是 dry_load.py 真会打出来的原文，见 DRY_FAIL）。
 
@@ -446,6 +451,226 @@ def guard_risks(report) -> list:                           # sandbox.py:1332-134
     return [RISKY_CAPS[k] for k in RISKY_CAPS if RISKY_CAPS[k] in found]
 
 
+# 盲区与扫描状态：照抄 sandbox.py:1347-1597（guard_assessment 与它用的几个小函数）
+GUARD_BLIND_LIMIT = 20                                     # sandbox.py:1348
+_BLIND_REASON_LABELS = {                                   # sandbox.py:1355-1363
+    "non_python": "非 .py 文件",
+    "test_source": "测试文件",
+    "budget_exceeded": "超出扫描预算",
+    "unreadable": "目录不可读",
+    "source_unreadable": "源码不可读",
+    "source_too_large": "源码过大",
+    "analysis_failed": "分析失败",
+}
+_BLIND_DIR_NAMES = ("vendor", "node_modules", ".venv", "venv")   # sandbox.py:1364
+
+
+def _blind_item_path(item) -> str:                         # sandbox.py:1367-1376
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("path", "file", "relpath", "rel_path", "file_path", "filepath", "name", "source"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _blind_item_reason(item) -> str:                       # sandbox.py:1379-1386
+    if isinstance(item, dict):
+        for key in ("reason", "code"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _blind_item_omitted(item) -> int:                      # sandbox.py:1389-1395
+    if isinstance(item, dict):
+        n = item.get("omitted")
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            return n
+    return 0
+
+
+def _blind_path_text(raw: str) -> str:                     # sandbox.py:1398-1402
+    p = str(raw or "").replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return _short(p, 200)
+
+
+def _blind_label(raw: str, kind: str, reason: str = "") -> str:   # sandbox.py:1405-1422
+    p = str(raw or "").replace("\\", "/")
+    parts = [x for x in p.split("/") if x]
+    r = str(reason or "").strip()
+    if r == "vendor":
+        return "vendor/"
+    if r == "skipped_dir":
+        return (parts[-1] + "/") if parts else "跳过的目录"
+    if r in _BLIND_REASON_LABELS:
+        return _BLIND_REASON_LABELS[r]
+    for name in _BLIND_DIR_NAMES:
+        if name in parts:
+            return name + "/"
+    ext = os.path.splitext(parts[-1])[1].lower() if parts else ""
+    if ext and ext not in (".py", ".pyi"):
+        return "非 .py 文件"
+    return "盲区文件" if kind == "blind_spot_files" else "未分析文件"
+
+
+def _guard_blind_list(report, key: str, limit: int = GUARD_BLIND_LIMIT) -> dict:   # sandbox.py:1425-1469
+    raw = report.get(key) if isinstance(report, dict) else None
+    rows = []
+    notes_raw = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            p = _blind_item_path(item)
+            if p:
+                rows.append((p, _blind_item_reason(item)))
+                continue
+            n = _blind_item_omitted(item)
+            r = _blind_item_reason(item)
+            if n or r:
+                notes_raw.append((r, n))
+    elif isinstance(raw, dict):
+        for p in raw:
+            if isinstance(p, str) and p.strip():
+                rows.append((p.strip(), ""))
+    items = [{"path": _blind_path_text(p), "label": _blind_label(p, key, r),
+              "reason": r or None} for p, r in rows[:limit]]
+    labels = []
+    for p, r in rows:
+        lb = _blind_label(p, key, r)
+        if lb not in labels and len(labels) < 12:
+            labels.append(lb)
+    omitted = 0
+    notes = []
+    for r, n in notes_raw[:limit]:
+        omitted += n
+        lb = _blind_label("", key, r)
+        if lb not in labels and len(labels) < 12:
+            labels.append(lb)
+        notes.append({"list": key, "reason": r or None, "label": lb, "omitted": n})
+    for _r, n in notes_raw[limit:]:
+        omitted += n
+    return {"items": items, "count": len(rows) + omitted,
+            "truncated": len(rows) > limit or omitted > 0,
+            "omitted": omitted, "notes": notes, "labels": labels}
+
+
+def _scan_warning_codes(report) -> list:                   # sandbox.py:1472-1481
+    raw = report.get("warnings") if isinstance(report, dict) else None
+    codes = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            code = item.get("code") if isinstance(item, dict) else item
+            if isinstance(code, str) and code.strip() and code.strip() not in codes:
+                codes.append(code.strip())
+    return codes
+
+
+def _scan_status_error(report) -> str:                     # sandbox.py:1484-1501
+    raw = report.get("status") if isinstance(report, dict) else None
+    status = raw.strip() if isinstance(raw, str) and raw.strip() else ""
+    if status == "completed":
+        return ""
+    codes = _scan_warning_codes(report)
+    tail = ("：" + "、".join(codes)) if codes else ""
+    if status == "partial":
+        return f"能力扫描未完成（status=partial，部分内容未分析{tail}）"
+    if status == "unavailable":
+        return f"能力扫描不可用（status=unavailable，没有可分析的 .py 文件{tail}）"
+    return f"能力扫描报告 status 不是 completed（status={status or '缺失'}{tail}）"
+
+
+def guard_assessment(report, scan_err=None):               # sandbox.py:1504-1583
+    limit = GUARD_BLIND_LIMIT
+    has_report = isinstance(report, dict)
+    scan_status = None
+    warnings = []
+    if has_report:
+        raw_status = report.get("status")
+        scan_status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+        warnings = _scan_warning_codes(report)
+    if scan_err:
+        error = str(scan_err)
+    elif not has_report:
+        error = "能力扫描没有返回报告"
+    else:
+        error = _scan_status_error(report)
+    scanned = has_report and not error
+    if has_report:
+        risks = guard_risks(report)
+        bsf = _guard_blind_list(report, "blind_spot_files", limit)
+        na = _guard_blind_list(report, "not_analyzed", limit)
+        fa = report.get("files_analyzed")
+        files_analyzed = fa if isinstance(fa, int) and not isinstance(fa, bool) else None
+        labels = []
+        for lb in bsf["labels"] + na["labels"]:
+            if lb not in labels:
+                labels.append(lb)
+        notes = (bsf["notes"] + na["notes"])[:limit]
+        data = {
+            "risks": risks,
+            "scanned": scanned,
+            "scan_status": scan_status,
+            "scan_error": None if scanned else error,
+            "scan_warnings": warnings,
+            "blind_spot_files": bsf["items"],
+            "not_analyzed": na["items"],
+            "files_analyzed": files_analyzed,
+            "blind_spots": {
+                "available": True,
+                "limit": limit,
+                "blind_spot_files_count": bsf["count"],
+                "blind_spot_files_truncated": bsf["truncated"],
+                "blind_spot_files_omitted": bsf["omitted"],
+                "not_analyzed_count": na["count"],
+                "not_analyzed_truncated": na["truncated"],
+                "not_analyzed_omitted": na["omitted"],
+                "labels": labels,
+                "notes": notes,
+            },
+        }
+        return risks, data
+    data = {
+        "risks": [],
+        "scanned": False,
+        "scan_status": None,
+        "scan_error": error,
+        "scan_warnings": [],
+        "blind_spot_files": [],
+        "not_analyzed": [],
+        "files_analyzed": None,
+        "blind_spots": {
+            "available": False,
+            "limit": limit,
+            "blind_spot_files_count": 0,
+            "blind_spot_files_truncated": False,
+            "blind_spot_files_omitted": 0,
+            "not_analyzed_count": 0,
+            "not_analyzed_truncated": False,
+            "not_analyzed_omitted": 0,
+            "labels": [],
+            "notes": [],
+        },
+    }
+    return [], data
+
+
+def _guard_blind_hint(data: dict) -> str:                  # sandbox.py:1586-1596
+    bs = data.get("blind_spots") if isinstance(data, dict) else None
+    if not isinstance(bs, dict):
+        return ""
+    total = int(bs.get("blind_spot_files_count") or 0) + int(bs.get("not_analyzed_count") or 0)
+    if not total:
+        return ""
+    labels = "、".join(bs.get("labels") or [])
+    tail = f"（{labels}）" if labels else ""
+    return f"；另有 {total} 个文件在盲区/未分析{tail}，扫描结论只覆盖已分析部分"
+
+
 def classify_run_failure(record, *, log_tail: str = "") -> tuple:
     """把一次没成功的 run 归到五类之一，返回 (归因, 原因标签)。照抄 sandbox.py:1384-1407。"""
     rec = record if isinstance(record, dict) else {}
@@ -757,12 +982,39 @@ HOST_DEAD_LOG = "\n".join([
     "ImportError: cannot import name 'build_plugin_server_app' from 'plugin.core.host'",
 ])
 
-# 扫描报告里声明了写盘、代码里联网（同 sandbox.py:2315-2320 的自检）→ 标签「写盘」「联网」
-RISK_REPORT = {"status": "ok", "permissions": {
+# 扫描报告里声明了写盘、代码里联网（同 sandbox.py:2315-2320 的自检）→ 标签「写盘」「联网」。
+# 新 forge 只有 status=completed 才算扫完了（partial / unavailable / 缺失都按「扫不了」处理）。
+RISK_REPORT = {"status": "completed", "warnings": [], "permissions": {
     "system.fs:write": {"declared": "user"},
     "system.network:connect": {"findings": [{"file": "__init__.py", "line": 12}]},
-}}
-SCAN_OK = ({"status": "ok", "permissions": {}}, None)
+}, "blind_spot_files": [], "not_analyzed": [], "files_analyzed": 3}
+SCAN_OK = ({"status": "completed", "warnings": [], "permissions": {},
+            "blind_spot_files": [], "not_analyzed": [], "files_analyzed": 3}, None)
+# 带盲区的报告（case.exit20blind / case.exit0blind）：vendor/、非 .py 文件、测试文件、盲区文件各列出来
+BLIND_NOT_ANALYZED = [
+    {"type": "dir", "file": "vendor/lib", "reason": "vendor"},
+    {"type": "file", "file": "assets/logo.png", "reason": "non_python"},
+    {"type": "file", "file": "tests/test_x.py", "reason": "test_source"},
+]
+BLIND_FILES = [{"file": "main.py", "count": 2, "types": ["dynamic_import"], "high_risk": True}]
+BLIND_REPORT = {"status": "completed", "warnings": [],
+                "permissions": {"system.fs:write": {"declared": "user"}},
+                "blind_spot_files": BLIND_FILES, "not_analyzed": BLIND_NOT_ANALYZED,
+                "files_analyzed": 3}
+BLIND_OK_REPORT = {"status": "completed", "warnings": [], "permissions": {},
+                   "blind_spot_files": BLIND_FILES, "not_analyzed": BLIND_NOT_ANALYZED,
+                   "files_analyzed": 3}
+# 扫描未完成（status=partial）：预算耗尽 + 有省略行（omitted: 5），已扫描部分发现「联网」
+PARTIAL_REPORT = {"status": "partial",
+                  "warnings": [{"code": "budget_exceeded"}, {"code": "source_too_large"}],
+                  "permissions": {"system.network:connect": {"findings": [{"file": "__init__.py", "line": 3}]}},
+                  "blind_spot_files": [],
+                  "not_analyzed": [{"file": "vendor/lib", "reason": "vendor"},
+                                   {"reason": "non_python", "file": None, "omitted": 5}],
+                  "files_analyzed": 2}
+# 扫描不可用（status=unavailable）：没有可分析的 .py 源码
+UNAVAILABLE_REPORT = {"status": "unavailable", "warnings": [], "permissions": {},
+                      "blind_spot_files": [], "not_analyzed": [], "files_analyzed": 0}
 
 # 行为守卫用（方案 7.10）：宿主的报错原文里带 HTML，面板必须当纯文本显示。
 # 一行以内、不到 200 字：_err_brief 会把 \r \n 压成空格、把超出的部分截掉。
@@ -817,6 +1069,10 @@ CASES = {
     "case.exit20": _case(scan=(RISK_REPORT, None)),                    # S20
     "case.exit20noscan": _case(scan=(None,                             # S20b
         "能力扫描退出码 1：ModuleNotFoundError No module named 'plugin'")),
+    "case.exit20blind": _case(scan=(BLIND_REPORT, None)),              # 有风险 + 有盲区,等人确认
+    "case.exit20partial": _case(scan=(PARTIAL_REPORT, None)),          # status=partial,扫描未完成
+    "case.exit20unavail": _case(scan=(UNAVAILABLE_REPORT, None)),      # status=unavailable,扫描不可用
+    "case.exit0blind": _case(scan=(BLIND_OK_REPORT, None)),            # 跑通,guard ok 但有盲区
     "case.ast": _case(dry_out=DRY_AST),
     "case.noise": _case(schema_of={"install": RUN_EVENT_SCHEMA_V2},    # S30 + S31
                         raw={"prepare": ["Cloning into 'x'..."], "install": ["{not json"]}),
@@ -829,12 +1085,13 @@ CASES = {
     "case.marker": _case(plan=_ok_with({"success": True, "data": {"note": PRIVACY_SENTINEL}})),
     "case.emoji": _case(plan=_ok_with({"success": True, "data": {"text": "你好，世界 🌍", "mood": "🐱"}})),
     "case.echoargs": _case(echo_args=True),
-    "case.hang": _case(pause=("dry_load", 60.0)),
-    "case.slow": _case(pause=("dry_load", 3.0)),
+    # guard 排在 dry_load 之前（新 forge）：停在 guard 扫描之前就是打完 guard 之前那一行（install）睡
+    "case.hang": _case(pause=("guard", 60.0)),
+    "case.slow": _case(pause=("guard", 3.0)),
     # 总结事件发出去了、进程不马上退:面板的「停止」落在这段里时,结果卡是这一次的结果,进程却是被结束的
     "case.exit0hang": _case(pause_final=60.0),
-    # 带 --yes 才停,而且停在扫描之前:确认之后重跑的那一次被停掉,扫描结果还是上一轮确认时列的那些
-    "case.exit20hang": _case(scan=(RISK_REPORT, None), pause_yes=("dry_load", 60.0)),
+    # 带 --yes 才停,而且停在 guard 扫描之前:确认之后重跑的那一次被停掉,扫描结果还是上一轮确认时列的那些
+    "case.exit20hang": _case(scan=(RISK_REPORT, None), pause_yes=("install", 60.0)),
     "case.empty": _case(crash=True),                                   # S36
     # 前 6 步都发 ok(第 6 步那条带 log_path),之后一条事件都不发、退 2,没有总结事件(S35b):事件流没走完
     "case.break6": _case(break_after_start=True),
@@ -1116,7 +1373,7 @@ def cmd_run(args):
         if (root / RUN_FAIL).is_file():
             case = _case(plan=_entry_error("PLUGIN_ERROR", "boom"))
         elif (root / RUN_HANG).is_file():
-            case = _case(pause=("dry_load", 60.0))
+            case = _case(pause=("guard", 60.0))
     ev.schema = case.get("schema", RUN_EVENT_SCHEMA)
     ev.schema_of = case.get("schema_of", {})
     if case.get("crash"):
@@ -1188,8 +1445,42 @@ def cmd_run(args):
 
     step("install", _install, attribution="dependency")
 
-    # 4) dry_load。真脚本起子进程跑 dry_load.py 并 capture 它的 stdout（sandbox.py:1825-1848）；
-    #    这里 stdout 是剧本给的文本，挑模式行、判依赖、取末 6 行的代码原样照抄。
+    # 4) guard —— 能力扫描 + 试运行保护。排在 dry_load 之前（sandbox.py:2080-2113）；
+    #    这里报告与失败原因由剧本给。发事件的语句原样照抄。
+    report, scan_err = case.get("scan", SCAN_OK)
+    risks, guard_data = guard_assessment(report, scan_err)
+    if not guard_data["scanned"]:
+        reason = guard_data["scan_error"]
+        risk_hint = ("；已扫描部分涉及：" + "、".join(guard_data["risks"])) if guard_data["risks"] else ""
+        hint = "；未分析到的内容见 data" if guard_data["blind_spots"]["available"] else "；盲区未知"
+        ev.emit("guard", "warn", attribution="sandbox", data=guard_data,
+                detail=f"能力扫描没跑完：{reason}。按「扫不了」处理，不能当作没有风险{risk_hint}{hint}")
+        if not args.yes:
+            ev.emit("run", "confirm_required", attribution="sandbox", exit_code=EXIT_CONFIRM,
+                    detail="试运行保护：能力扫描不可用或未完成，先确认再执行",
+                    data=guard_data,
+                    duration_ms=(time.monotonic() - t_all) * 1000)
+            return EXIT_CONFIRM
+        ev.emit("guard", "skip", data=guard_data,
+                detail="已用 --yes 跳过确认（能力扫描没跑完，风险未知，不等于没有风险）")
+    elif risks and not args.yes:
+        ev.emit("guard", "confirm_required", detail="入口涉及：" + "、".join(risks),
+                data=guard_data)
+        ev.emit("run", "confirm_required", attribution=None, exit_code=EXIT_CONFIRM,
+                detail="试运行保护：入口涉及 " + "、".join(risks) + "，确认后带 --yes 重跑",
+                data=guard_data,
+                duration_ms=(time.monotonic() - t_all) * 1000)
+        return EXIT_CONFIRM
+    elif risks and args.yes:
+        ev.emit("guard", "skip", data=guard_data,
+                detail="入口涉及：" + "、".join(risks) + "（已用 --yes 跳过确认）")
+    else:
+        ev.emit("guard", "ok", data=guard_data,
+                detail="未发现写盘/联网/起进程" + _guard_blind_hint(guard_data))
+    after("guard")
+
+    # 5) dry_load。真脚本起子进程跑 dry_load.py 并 capture 它的 stdout（sandbox.py:2115-2138）；
+    #    这里 stdout 是剧本给的文本，挑模式行、判依赖、取末 6 行的代码原样照抄。只在 guard 放行之后跑。
     def _dry():
         out = case.get("dry_out", DRY_OK).replace("{plugin_dir}", str(plugin_dir))
         if not case.get("dry_rc"):
@@ -1208,34 +1499,7 @@ def cmd_run(args):
                 duration_ms=(time.monotonic() - t_all) * 1000)
         return code
 
-    # 5) 能力扫描。真脚本用宿主的能力分析扫插件目录（sandbox.py:1850-1873）；
-    #    这里报告与失败原因由剧本给。发事件的语句原样照抄。
-    report, scan_err = case.get("scan", SCAN_OK)
-    risks = guard_risks(report)
-    if scan_err or report is None:
-        ev.emit("guard", "warn", attribution="sandbox",
-                detail=f"能力扫描没跑成：{scan_err}。按「扫不了」处理，需 --yes 才执行")
-        if not args.yes:
-            ev.emit("run", "confirm_required", attribution="sandbox", exit_code=EXIT_CONFIRM,
-                    detail="试运行保护：能力扫描不可用，先确认再执行",
-                    data={"risks": [], "scanned": False},
-                    duration_ms=(time.monotonic() - t_all) * 1000)
-            return EXIT_CONFIRM
-        ev.emit("guard", "skip", detail="已用 --yes 跳过确认")
-    elif risks and not args.yes:
-        ev.emit("guard", "confirm_required", detail="入口涉及：" + "、".join(risks),
-                data={"risks": risks, "scanned": True})
-        ev.emit("run", "confirm_required", attribution=None, exit_code=EXIT_CONFIRM,
-                detail="试运行保护：入口涉及 " + "、".join(risks) + "，确认后带 --yes 重跑",
-                data={"risks": risks, "scanned": True},
-                duration_ms=(time.monotonic() - t_all) * 1000)
-        return EXIT_CONFIRM
-    else:
-        ev.emit("guard", "ok", data={"risks": risks, "scanned": True},
-                detail=("入口涉及：" + "、".join(risks) + "（已 --yes 放行）") if risks else "未发现写盘/联网/起进程")
-    after("guard")
-
-    # 6) start。真脚本复用在跑的服务或新起一个，再查插件状态（sandbox.py:1875-1903）。
+    # 6) start。真脚本复用在跑的服务或新起一个，再查插件状态（sandbox.py:2140-2168）。
     #    假沙箱里没有在跑的宿主，也不起：端口直接用 --port，日志路径只是拼出来的串、不建文件；
     #    host_log_tail 有内容就是「宿主没起来」。发事件的语句原样照抄。
     t_start = time.monotonic()
@@ -1316,7 +1580,15 @@ def cmd_run(args):
             data={"run_id": run_id, "status": (out.get("record") or {}).get("status"),
                   "reason": reason, "http": out["http"], "export": summary,
                   "artifact_dir": str(art), "canceled": out.get("canceled", False),
-                  "risks": risks}, extra=extra)
+                  "risks": risks,
+                  "scanned": guard_data["scanned"],
+                  "scan_status": guard_data["scan_status"],
+                  "scan_error": guard_data["scan_error"],
+                  "scan_warnings": guard_data["scan_warnings"],
+                  "blind_spot_files": guard_data["blind_spot_files"],
+                  "not_analyzed": guard_data["not_analyzed"],
+                  "files_analyzed": guard_data["files_analyzed"],
+                  "blind_spots": guard_data["blind_spots"]}, extra=extra)
     if ev.enabled:
         for i in range(case.get("flood", 0)):
             print(f"noise {i + 1}/{case['flood']}", flush=True)

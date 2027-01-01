@@ -1035,8 +1035,8 @@ export function sandboxCommandLines(workshopRoot, paths, probe) {
     stopForce: `${py} ${sc} stop --root ${root} --force`,
     // 撤掉放进沙箱的插件(sandbox.py:3031-3035)。只复制、不执行;id 不合法就不给命令
     pluginRm: (id) => (PLUGIN_ID_RE.test(String(id)) ? `${py} ${sc} plugin-rm --root ${root} --id "${id}"` : ""),
-    // 单独跑一次干装载(forge 的第 0 步,F/SKILL.md:103):第 4 步的说明被 forge 截在 400 字时(sandbox.py:1839),靠它看完整报告。
-    // dry_load.py 和 sandbox.py 在同一个目录(sandbox.py:1826),第 4 步跑得起来它就在。只复制、不执行。
+    // 单独跑一次干装载(forge 的第 0 步,F/SKILL.md:103):第 5 步的说明被 forge 截在 400 字时(sandbox.py:2129),靠它看完整报告。
+    // dry_load.py 和 sandbox.py 在同一个目录(sandbox.py:2116),第 5 步跑得起来它就在。只复制、不执行。
     // -B 必须带:带 --root 时 dry_load.py 会 import 同目录的 sandbox 模块(dry_load.py:429-432),不带 -B 时 Python 会往
     // forge 的脚本目录里写 __pycache__,那正是 forge 核对第 3 道(listExtraFiles)要抓的「多出来的文件」:之后试运行回 503,
     // 「取 forge」也不会删它。面板自己起子进程时靠的是 PYTHONDONTWRITEBYTECODE=1(见 sandboxChildEnv),用户在自己的

@@ -122,7 +122,7 @@ describe("语料锁:锁值与磁盘一致", () => {
     expect(byId["rule-numbering"].all).toEqual(expect.arrayContaining(["RULE_RE", "MULTILINE"]))
   })
 
-  test("forge 锁钉在 main 的 769e6e6(上游归档前最后的 main,带 Workflow I/J),来源是维护者经原作者同意建的 fork + git/tar 归档", () => {
+  test("forge 锁钉在 fork main 的 db620f5(上游归档后 fork 的后续提交:guard 先扫描确认再 dry_load),来源是维护者经原作者同意建的 fork + git/tar 归档", () => {
     const parsed = lock.loadLock(CORPUS)
     const entry = parsed.entries["plugin-forge"]
     expect(entry, "锁里没有 plugin-forge").toBeTruthy()
@@ -130,18 +130,20 @@ describe("语料锁:锁值与磁盘一致", () => {
     expect(entry.kind).toBe("forge")
     expect(entry.transport).toBe("git")
     // 2026-12-19 起上游 HorizonCloudy/plugin-forge 已归档,source 改指用户经原作者同意建的 fork;
-    // fork 的 main 停在 769e6e6(并打了标签 v2.9.0-neko.1),commit/archive_sha256/computedHash 都不变
+    // fork 上打了标签 v2.9.0-neko.1(在 769e6e6),main 现为 db620f5(2027-01-01 从 769e6e6 重锁)
     expect(entry.source).toBe("fengdiehualian/plugin-forge")
     // 试运行(sandbox.py 的 run 子命令)在 v2.9.0 标签之后才加:钉的是 main 上的提交,ref 如实写 main;
-    // 上游仓库 2026-12-08 归档(只读),main 停在 769e6e6,之后不会再有标签(2026-12-18 从 4bdf1ce1 重锁)
+    // 上游仓库 2026-12-08 归档(只读),上游 main 停在 769e6e6,之后不会再有标签
     expect(entry.ref).toBe("main")
-    expect(entry.commit).toBe("769e6e6aeefbae794b98e8e0d7c04690bcdd2725")
+    expect(entry.commit).toBe("db620f57c5efe90c24d7c4a35b3b7cab62c16997")
     expect(entry.version).toBe("2.9.0")
     // forge 的版本只写在 .claude-plugin/plugin.json,读不到就会静默漂
     expect(entry.version_source).toBe("plugin.json")
     // git 来源记的是 tar 流哈希,不是 codeload zip:两者字节不同,不能混为一谈
     expect(entry.archive_format).toBe("tar")
-    expect(entry.files).toBe(85)
+    expect(entry.archive_sha256).toBe("a62d23fa4a97f52df4a2b8469253c50eb523a6e06b4886bd0c072a97d83964d7")
+    expect(entry.computedHash).toBe("32a7f242c47173c116d2a5778e1ca9325cddf3e86507ac6cc7cb4c6ba2ed1870")
+    expect(entry.files).toBe(86)
     // 工具仓没有市场发布镜像,release 块不该出现在这条上
     expect(entry.release, "forge 不该有 release 镜像块").toBeUndefined()
 

@@ -38,7 +38,7 @@ import { fileURLToPath } from "node:url"
 
 const SELF = fileURLToPath(import.meta.url)
 const LIFE_MS = 25_000
-const FIRST_SIX = ["doctor", "prepare", "install", "dry_load", "guard", "start"]
+const FIRST_SIX = ["doctor", "prepare", "install", "guard", "dry_load", "start"]
 const WIN = process.platform === "win32"
 const DEFAULT_PORT = 43117 // sandbox.py:47
 const STATE_FILE = "sandbox.json"
@@ -130,6 +130,30 @@ const seenSetup = (o) => ({
 const marker = (root, name) => existsSync(join(root, name))
 const okLine = (step) => emit(step, "ok")
 
+/** guard 事件的 data：新 forge 的 ok / warn / confirm_required / skip 四个分支形状一致（run-events.md 第二节）。 */
+const guardData = (risks, scanned = true) => ({
+  risks,
+  scanned,
+  scan_status: scanned ? "completed" : null,
+  scan_error: scanned ? null : "能力扫描没有返回报告",
+  scan_warnings: [],
+  blind_spot_files: [],
+  not_analyzed: [],
+  files_analyzed: scanned ? 3 : null,
+  blind_spots: {
+    available: scanned,
+    limit: 20,
+    blind_spot_files_count: 0,
+    blind_spot_files_truncated: false,
+    blind_spot_files_omitted: 0,
+    not_analyzed_count: 0,
+    not_analyzed_truncated: false,
+    not_analyzed_omitted: 0,
+    labels: [],
+    notes: [],
+  },
+})
+
 const CASES = {
   // 七步全过。总结事件带收到的命令行与环境
   ok: (o) => {
@@ -138,19 +162,20 @@ const CASES = {
     return 0
   },
 
-  // 试运行保护拦下:guard 与 run 都是 confirm_required、退 20,还没走到启动服务那一步(sandbox.py:1851-1873)。
-  // 带了 --yes 就照常放行
+  // 试运行保护拦下:guard 与 run 都是 confirm_required、退 20,还没走到干装载、启动服务那几步(sandbox.py:2080-2113)。
+  // 带了 --yes 就放行:扫到风险时 guard 发 skip(detail 写明已用 --yes 跳过确认),然后才 dry_load → start → run
   exit20: (o) => {
-    for (const s of FIRST_SIX.slice(0, 4)) okLine(s)
+    for (const s of FIRST_SIX.slice(0, 3)) okLine(s) // doctor / prepare / install;guard 是第 4 步
     if (o.yes) {
-      emit("guard", "ok", { detail: "已 --yes 放行" })
-      emit("start", "ok")
-      emit("run", "ok", { exit_code: 0, data: seen(o) })
+      emit("guard", "skip", { detail: "入口涉及：写盘、联网（已用 --yes 跳过确认）", data: guardData(["写盘", "联网"]) })
+      okLine("dry_load")
+      okLine("start")
+      emit("run", "ok", { exit_code: 0, data: { ...seen(o), ...guardData(["写盘", "联网"]) } })
       return 0
     }
-    emit("guard", "confirm_required", { data: { risks: ["写盘", "联网"], scanned: true } })
+    emit("guard", "confirm_required", { detail: "入口涉及：写盘、联网", data: guardData(["写盘", "联网"]) })
     // 总结事件里也带上命令行:用例要能断言「这一次没有 --yes」
-    emit("run", "confirm_required", { exit_code: 20, data: { risks: ["写盘", "联网"], scanned: true, ...seen(o) } })
+    emit("run", "confirm_required", { exit_code: 20, data: { ...guardData(["写盘", "联网"]), ...seen(o) } })
     return 20
   },
 
