@@ -194,6 +194,48 @@ describe("wb-studio /api/projects* 与沙箱外部插件联动", () => {
     }
   }, 45_000)
 
+  // 同一平台也可能挂载不同大小写规则的卷,按测试目录的实际行为判断。
+  const caseSensitive = (() => {
+    const tmp = mkdtempSync(join(tmpdir(), "neko-case-probe-"))
+    try {
+      writeFileSync(join(tmp, "demo"), "")
+      return !existsSync(join(tmp, "DEMO"))
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })()
+
+  test.skipIf(caseSensitive || !["win32", "darwin"].includes(process.platform))(
+    "产物名大小写不一致时,列表和下载附件保留磁盘上的真实文件名", async () => {
+      const st = await startStudio()
+      const root = mkdtempSync(join(tmpdir(), "neko-artifact-case-"))
+      const dir = join(root, "folder")
+      try {
+        mkdirSync(join(dir, "dist"), { recursive: true })
+        writeFileSync(join(dir, "plugin.toml"), '[plugin]\nid = "demo"\n')
+        writeFileSync(join(root, "Folder.neko-plugin"), "sibling")
+        writeFileSync(join(dir, "dist", "DEMO.neko-plugin"), "dist")
+        const link = await fetch(st.base + "/api/projects/link", {
+          method: "POST", headers: { "content-type": "application/json", "x-wb-token": st.token },
+          body: JSON.stringify({ dir }),
+        })
+        expect(link.status).toBe(200)
+        const { linked } = await (await fetch(st.base + "/api/projects")).json() as any
+        const { linkId, artifacts } = linked[0]
+        expect(artifacts.map((f: { name: string }) => f.name)).toEqual(["Folder.neko-plugin", "DEMO.neko-plugin"])
+        for (const { which, name } of artifacts) {
+          const res = await fetch(st.base + "/api/projects/artifact?linkId=" + linkId + "&which=" + which)
+          expect(res.status).toBe(200)
+          expect(res.headers.get("content-disposition")).toContain(name)
+          expect(await res.text()).toBe(which)
+        }
+      } finally {
+        await st.stop()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }, 45_000,
+  )
+
   test("产物下载只认当前 linkId 和两个固定位置,不接受路径或文件名", async () => {
     const st = await startStudio()
     const root = mkdtempSync(join(tmpdir(), "neko-artifact-"))

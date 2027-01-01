@@ -366,8 +366,14 @@ function projectArtifact(dir, id, which) {
     const name = (which === "sibling" ? basename(dir) : id) + ".neko-plugin"
     const path = join(parent, name)
     const stat = lstatSync(path, { bigint: true })
-    if (!stat.isFile() || stat.isSymbolicLink() || realpathSync.native(path) !== path) return null
-    return { base, root, path, stat, info: { which, name, size: Number(stat.size), mtime: stat.mtime.toISOString() } }
+    if (!stat.isFile() || stat.isSymbolicLink()) return null
+    const real = realpathSync.native(path)
+    if (dirname(real) !== parent) return null
+    // 只允许文件名大小写不同。打开、复核和下载都沿用磁盘上的实际拼写。
+    const realName = basename(real)
+    const ignoreCase = process.platform === "win32" || process.platform === "darwin"
+    if (ignoreCase ? realName.toLowerCase() !== name.toLowerCase() : realName !== name) return null
+    return { base, root, path: real, stat, info: { which, name: realName, size: Number(stat.size), mtime: stat.mtime.toISOString() } }
   } catch { return null }
 }
 
