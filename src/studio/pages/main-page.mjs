@@ -1764,6 +1764,7 @@ function renderProjects(){
         const link=document.createElement('a');
         link.setAttribute('href','/api/projects/artifact?linkId='+encodeURIComponent(item.linkId)+'&which='+encodeURIComponent(file.which));
         link.setAttribute('download',file.name);
+        link.setAttribute('data-proj-focus','download:'+key+':'+file.which);
         link.textContent='⬇ 下载 '+(file.which==='dist'?'dist/':'')+file.name;
         row.appendChild(link);
         const info=document.createElement('span');

@@ -15,7 +15,7 @@
  */
 
 import { createServer } from "node:http"
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, createReadStream, fstatSync, constants as fsConstants, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, createReadStream, constants as fsConstants, appendFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs"
 import { join, dirname, basename, normalize, resolve, relative, isAbsolute, delimiter } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -34,7 +34,8 @@ import {
 } from "./src/studio/sandbox-runner.mjs"
 // 已有半成品插件目录的原位关联(Phase 1,Issue #55):文件路径由本文件定后传进去,模块自身不存可变单例
 import {
-  addLinkedProject, collectProjectWarnings, inspectLinkedProjects, listProjectArtifacts, PROJECT_LINK_ID_RE, resolveProjectArtifact, pickDirectoryNative, removeLinkedProject,
+  addLinkedProject, collectProjectWarnings, inspectLinkedProjects, listProjectArtifacts, matchesOpenProjectArtifact,
+  pickDirectoryNative, PROJECT_LINK_ID_RE, removeLinkedProject, resolveProjectArtifact,
   resolveLinkedProject, resolvePresetPluginRef, runPluginCheck,
 } from "./src/studio/projects.mjs"
 // 运行历史最多留多少条:接口和页面用的是共享模块里的同一个数(页面拿到的是 max,不自己写死)
@@ -3817,10 +3818,7 @@ const srv = createServer(async (req, res) => {
       res.on("error", () => stream.destroy())
       stream.once("open", (fd) => {
         if (res.destroyed) return stream.destroy()
-        // 打开后核对同一个普通文件,防止检查与打开之间文件被替换。
-        let st
-        try { st = fstatSync(fd, { bigint: true }) } catch {}
-        if (!st?.isFile() || st.dev !== artifact.stat.dev || st.ino !== artifact.stat.ino) {
+        if (!matchesOpenProjectArtifact(artifact, fd)) {
           stream.destroy()
           return missing()
         }

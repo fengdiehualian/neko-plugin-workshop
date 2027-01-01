@@ -6,7 +6,7 @@
 
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { PLUGIN_ID_RE, readPluginToml } from "./sandbox-runner.mjs"
@@ -355,19 +355,38 @@ export function resolveLinkedProject(filePath, slug, io) {
 function projectArtifact(dir, id, which) {
   if (!PLUGIN_ID_RE.test(id) || (which !== "sibling" && which !== "dist")) return null
   try {
-    let parent = dirname(dir)
+    const base = which === "dist" ? dir : dirname(dir)
+    const root = realpathSync.native(base)
+    let parent = root
     if (which === "dist") {
-      const root = realpathSync.native(dir)
-      parent = realpathSync.native(join(dir, "dist"))
+      parent = realpathSync.native(join(root, "dist"))
       const rel = relative(root, parent)
       if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) return null
     }
     const name = (which === "sibling" ? basename(dir) : id) + ".neko-plugin"
     const path = join(parent, name)
     const stat = lstatSync(path, { bigint: true })
-    if (!stat.isFile() || stat.isSymbolicLink()) return null
-    return { path, stat, info: { which, name, size: Number(stat.size), mtime: stat.mtime.toISOString() } }
+    if (!stat.isFile() || stat.isSymbolicLink() || realpathSync.native(path) !== path) return null
+    return { base, root, path, stat, info: { which, name, size: Number(stat.size), mtime: stat.mtime.toISOString() } }
   } catch { return null }
+}
+
+/** 发送响应头之前复核已打开的文件。只比对两次文件标识不够:
+ *  如果在解析 dist 后、lstat 之前换掉上级目录,两次可能都指向同一个外部文件。 */
+export function matchesOpenProjectArtifact(artifact, fd) {
+  try {
+    const { base, root, path, stat, info } = artifact
+    const opened = fstatSync(fd, { bigint: true })
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) return false
+    // Linux 可直接从文件描述符核对真实落点。各平台都重新解析关联路径和完整文件名,
+    // 并核对当前路径仍指向这个已打开的普通文件。后续只从该描述符读取。
+    if (process.platform === "linux" && readlinkSync(`/proc/self/fd/${fd}`) !== path) return false
+    if (realpathSync.native(base) !== root) return false
+    if (info.which === "dist" && realpathSync.native(join(root, "dist")) !== dirname(path)) return false
+    const current = lstatSync(path, { bigint: true })
+    return current.isFile() && current.dev === opened.dev && current.ino === opened.ino
+      && realpathSync.native(path) === path
+  } catch { return false }
 }
 
 /** 只向页面给文件信息,不暴露内部路径或文件标识。 */

@@ -37,7 +37,7 @@ CLI 入口  →  发布  →  校验  →  生成  →  契约  →  外部依�
 
 `projects.mjs`（已有插件目录原位关联，不属于六块）：同样不导出可变单例、不调用 `console.*`，清单文件路径（`runtime/projects.json`）每次由 `wb-studio.mjs` 传入；清单只存白名单字段（`slug` / `linkId` / `dir` / `addedAt`，文件上限 64 KB、最多 100 条），写盘走「写 `.tmp` → 改名 → 回读核对」并清理自己写的 `.tmp`。它不向外接插件目录写入任何文件，取消关联只改 `runtime/projects.json`。关联时按文件系统真实目录（realpath，Windows 忽略大小写）去重；参数预设按持久 `linkId` 隔离（`resolvePresetPluginRef`），解绑后同名目录复用 slug 不会串出旧预设；体检只读运行 `neko_plugin_cli check`（默认超时 30 秒，结果只在当次响应返回、不落盘；页面把它存在内存里，刷新即失，结果卡最多显示前 12 条、带入对话只带前 8 条）；系统目录选择按平台调用原生对话框，无图形环境时返回 `fallback: "manual"` 由页面降级为手填；`pickDirectoryNative` 接受 `opts.prompt`（一键部署外部模式按固定 `purpose:"neko-repo"` 传文案）。`sandbox-runner.mjs` 与 `sandbox-presets.mjs` 也直接 import 这个模块的正则与 `resolveLinkedProject`。
 
-外部插件产物下载也由 `projects.mjs` 解析。`GET /api/projects` 的每条关联带 `artifacts`（位置、文件名、字节数、修改时间）。`GET /api/projects/artifact?linkId=…&which=sibling|dist` 每次按 linkId 查表，只认同级的 `<目录名>.neko-plugin` 和项目内的 `dist/<插件ID>.neko-plugin`。dist 的真实路径须在项目内，产物须是普通文件。服务端打开后核对文件标识再发送附件，不接受路径或文件名，不打包、不写盘。
+外部插件产物下载也由 `projects.mjs` 解析。`GET /api/projects` 的每条关联带 `artifacts`（位置、文件名、字节数、修改时间）。`GET /api/projects/artifact?linkId=…&which=sibling|dist` 每次按 linkId 查表，只认同级的 `<目录名>.neko-plugin` 和项目内的 `dist/<插件ID>.neko-plugin`。dist 的真实路径须在项目内，产物须是普通文件。服务端打开后复核真实目录、文件路径和文件标识（Linux 还核对 /proc/self/fd 的目标），再从同一个描述符发送附件，不接受路径或文件名，不打包、不写盘。
 
 ## 拆分原则（硬约束）
 
