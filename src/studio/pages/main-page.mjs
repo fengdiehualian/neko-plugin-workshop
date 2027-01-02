@@ -2450,7 +2450,8 @@ function updRenderModal(s){
       // Linux 版已暂停更新:只展示暂停说明与后端原因,不给「重试」和“检查网络”副文案
       updShowModal('Linux 版已暂停更新','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">当前版本可以照常使用,无需下载或安装更新。</span>','知道了',null);
     }else{
-      updShowModal('更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">可以重试(会重新测速选通道);还是不行请检查网络或稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
+      // 后端 error 文案已带原因与下一步(如更新被沙箱占用挡下:等它结束后再点「重试」);这里不再写「重新测速/检查网络」误导下一步
+      updShowModal('更新失败','<span style="color:#c0392b">'+esc(String(why))+'</span><br><span style="color:var(--muted-2);font-size:12px">可以点「重试」再试一次;还是不行请稍后再来。</span>','重试',()=>setTimeout(updStart,50),'关闭');
     }
   }
   else if(s.phase==='done'){updCloseModal();}

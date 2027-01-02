@@ -2138,6 +2138,47 @@ describe("runner:启停沙箱服务(二期,方案 9.4)", () => {
       await settle(stateA)
     }
   }, 60_000)
+
+  test("阶段 1:更新进行中(各活动相位 / running:true / 快照函数)拦住启动与重启:429 update_running、文案与试运行同口径、不起进程;停止不被更新挡住", async () => {
+    const shop = makeShop()
+    const { logs, log } = prepared(shop)
+    const state = createSandboxState()
+    const active: unknown[] = [
+      { phase: "checking" }, { phase: "testing" }, { phase: "downloading" }, { phase: "merging" },
+      { phase: "verifying" }, { phase: "extracting" }, { phase: "applying" },
+      { phase: "applying", running: false }, { phase: "idle", running: true }, () => ({ phase: "downloading" }),
+    ]
+    try {
+      for (const upd of active) {
+        for (const action of ["start", "restart"]) {
+          const r = startOp(shop, state, action, { update: upd, log })
+          expect(r.ok, action + " " + String(upd)).toBe(false)
+          expect(r.status, action + " " + String(upd)).toBe(429)
+          expect(r.code, action + " " + String(upd)).toBe("update_running")
+          // 与试运行同一套口径:开头点明「工坊正在检查或安装更新」,后半句说等它完成再做什么
+          expect(r.error, action + " " + String(upd)).toMatch(/^工坊正在检查或安装更新,等它完成再.*沙箱服务$/)
+        }
+      }
+      expect(state.svc, "被拒的不建记录").toBe(null)
+      expect(spawned(logs), "被拒的不该起进程").toBe(0)
+      expect(existsSync(called(shop))).toBe(false)
+      // 更新进行中允许停止沙箱服务(先放一份 sandbox.json 当在跑的记录)
+      touch(stateFile(shop), "{}")
+      const stop = startOp(shop, state, "stop", { update: { phase: "applying", running: true }, log })
+      expect(stop.ok, stop.error).toBe(true)
+      expect(stop.op).toMatchObject({ kind: "service", action: "stop" })
+      const stopped = await waitOpEnd(state)
+      expect(stopped.exitCode).toBe(0)
+      expect(existsSync(stateFile(shop)), "停止确认后状态文件删了").toBe(false)
+      // 更新结束(idle 且 running=false):启动照常放行
+      const ok = startOp(shop, state, "start", { update: { phase: "idle", running: false }, log })
+      expect(ok.ok, ok.error).toBe(true)
+      const started = await waitOpEnd(state)
+      expect(started.exitCode).toBe(0)
+    } finally {
+      await settleOp(state)
+    }
+  }, 90_000)
 })
 
 // ---------------------------------------------------------------- 工坊退出时同步杀树(方案 6.6、10.4)
@@ -3093,6 +3134,62 @@ describe("runner:摘要的异步版与许可的登记时机(评审意见 8、12)
       expect(run3.canConfirm).toBe(false)
     } finally {
       slow.release()
+      await settle(state)
+    }
+  }, 90_000)
+
+  test("阶段 1:摘要期间开始更新(活动相位或 running:true)—— 异步入口带确认算完摘要后 429 update_running、不起进程、不消费许可", async () => {
+    const shop = makeShop()
+    writePin(shop)
+    makePlugin(shop.wsRoot)
+    const state = createSandboxState()
+    try {
+      // 先跑一次退 20 的,拿到一张 --yes 许可(同步入口默认摘要)
+      expect(start(shop, state, { entry: "case.exit20" }).ok).toBe(true)
+      const run1 = await waitEnd(state)
+      expect(run1.exitCode).toBe(20)
+      const ready = await waitConfirmable(state)
+      expect(ready.canConfirm, "退 20 之后手里有一张许可").toBe(true)
+      expect(state.grant && state.grant.forRunId).toBe(run1.id)
+      const active = [
+        { phase: "testing", running: false },
+        { phase: "downloading", running: false },
+        { phase: "merging", running: false },
+        { phase: "verifying", running: false },
+        { phase: "extracting", running: false },
+        { phase: "applying", running: false },
+        { phase: "idle", running: true },
+      ]
+      for (const snap of active) {
+        const snapshot = { phase: "idle", running: false }
+        // 异步入口一开始算摘要就把快照改成活动相位:模拟「算插件摘要期间用户点了更新」
+        const pending = startSandboxRunAsync(
+          state,
+          { pluginRef: "ws:demo", entry: "case.exit20", stages: RUN_STAGES, confirmFor: run1.id },
+          shop.ctx({ update: () => snapshot }),
+        ) as Promise<Rec>
+        Object.assign(snapshot, snap)
+        const r = await pending
+        expect(r.ok, JSON.stringify(snap)).toBe(false)
+        expect(r.status, JSON.stringify(snap)).toBe(429)
+        expect(r.code, JSON.stringify(snap)).toBe("update_running")
+        expect(r.error, JSON.stringify(snap)).toBe("工坊正在检查或安装更新,等它完成再试运行")
+        // 没建新记录、没起进程;那张许可还在(被挡不算消费)
+        expect(state.cur.id, JSON.stringify(snap)).toBe(run1.id)
+        expect(state.grant && state.grant.forRunId, JSON.stringify(snap)).toBe(run1.id)
+      }
+      // 对照:更新结束(idle 且 running=false),同一张许可照常换到 --yes(证明上面没被误清)
+      const idle = { phase: "idle", running: false }
+      const ok = await startSandboxRunAsync(
+        state,
+        { pluginRef: "ws:demo", entry: "case.exit20", stages: RUN_STAGES, confirmFor: run1.id },
+        shop.ctx({ update: () => idle }),
+      ) as Rec
+      expect(ok.ok, ok.error).toBe(true)
+      expect(ok.run.yesUsed).toBe(true)
+      const run2 = await waitEnd(state)
+      expect(run2.exitCode).toBe(0)
+    } finally {
       await settle(state)
     }
   }, 90_000)

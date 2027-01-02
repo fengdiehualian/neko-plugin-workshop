@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -1675,4 +1676,113 @@ describe("更新断点续装与一键安装部署互斥(createUpdater 的 canExi
     for (let i = 0; i < 60 && existsSync(upd); i++) await sleep(100)
     expect(existsSync(upd), "不再暂停:续装流程把不匹配的残留清掉了").toBe(false)
   }, 20000)
+
+  test.skipIf(!WIN)("阶段 1:canExit 返回沙箱服务启停原因时 run() 统一入口被挡、相位不动;断点续装暂停不清 pending、不写安装脚本、不退出", async () => {
+    const pending = JSON.stringify({ version: "9.9.9", sha: "00".repeat(32), kind: "zip", verified: true, writtenAt: Date.now(), attempts: 0 })
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-canexit-svc-")))
+    tmpDirs.push(dir)
+    const upd = join(dir, "runtime", "update")
+    mkdirSync(upd, { recursive: true })
+    writeFileSync(join(upd, "payload.zip"), "PK\u0003\u0004fake", "latin1")
+    writeFileSync(join(upd, "pending.json"), pending, "utf8")
+    let reason = "沙箱服务正在启动或停止"
+    const u = createUpdater({ rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {}, canExit: () => reason })
+    // run():启停进行中直接返回快照,相位保持 idle、不联网、不落盘、不退出
+    const snap = await u.run()
+    expect(snap.phase).toBe("idle")
+    expect(snap.running).toBe(false)
+    expect(Object.keys(snap).at(-1)).toBe("running")
+    expect(existsSync(join(upd, "pending.json"))).toBe(true)
+    expect(existsSync(join(upd, "apply-update.cmd"))).toBe(false)
+    // 断点续装:canExit 给出启停原因 → 暂停、不清 pending.json、不写安装脚本
+    u.armResumeOnce()
+    await sleep(3300)
+    expect(existsSync(join(upd, "pending.json")), "启停进行中 pending.json 原样留着").toBe(true)
+    expect(existsSync(join(upd, "payload.zip"))).toBe(true)
+    expect(existsSync(join(upd, "apply-update.cmd")), "不该写出安装脚本").toBe(false)
+    expect(u.snapshot().phase).toBe("idle")
+    expect(u.snapshot().running).toBe(false)
+    // 启停结束(canExit 不再给原因):同一份 pending 照常续跑(哈希不符只清 runtime/update,不安装、不出网)
+    reason = ""
+    const u2 = createUpdater({ rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {}, canExit: () => reason || true })
+    u2.armResumeOnce()
+    for (let i = 0; i < 60 && existsSync(upd); i++) await sleep(100)
+    expect(existsSync(upd), "不再暂停:续装流程把不匹配的残留清掉了").toBe(false)
+  }, 20000)
+})
+
+describe("阶段 1:更新安装被沙箱占用挡住(scheduleApply)", () => {
+  test.skipIf(!WIN)("被挡时不悄悄回 idle:快照转 error 并说明占用者与下一步;已校验通过的包重试直接复用不重下;包坏了重新下载并明确说明;running 仍是最后一个键", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-apply-block-")))
+    tmpDirs.push(dir)
+    const payload = Buffer.concat([Buffer.from("MZ"), Buffer.from("fake setup payload for stage1 " + "x".repeat(64))])
+    const sha = createHash("sha256").update(payload).digest("hex")
+    const assetName = "N.E.K.O.PluginWorkshop-Setup.exe"
+    const feedUrl = "http://127.0.0.1:9/feed.json"
+    const payloadUrl = "http://127.0.0.1:9/" + assetName
+    let payloadFetches = 0
+    const feed = {
+      version: "9.9.9", notes: "stage1 fake feed",
+      assets: [{ name: assetName, url: payloadUrl, size: payload.length, digest: sha }],
+    }
+    const release = {
+      tag_name: "v9.9.9", body: "stage1 fake release",
+      assets: [{ name: assetName, browser_download_url: payloadUrl, size: payload.length, digest: sha }],
+    }
+    // 假更新源:只替换进程内的 fetch(全是回环/假地址,不连真实更新服务器)
+    const realFetch = globalThis.fetch
+    ;(globalThis as any).fetch = async (input: any) => {
+      const url = String(typeof input === "string" ? input : (input && input.url) || "")
+      if (url === feedUrl) return new Response(JSON.stringify(feed), { status: 200, headers: { "content-type": "application/json" } })
+      if (url === payloadUrl) {
+        payloadFetches++
+        return new Response(payload, { status: 200, headers: { "content-length": String(payload.length) } })
+      }
+      if (url.includes("api.github.com")) return new Response(JSON.stringify(release), { status: 200, headers: { "content-type": "application/json" } })
+      return new Response("not found", { status: 404 })
+    }
+    const oldFeed = process.env.WB_UPDATE_FEED
+    process.env.WB_UPDATE_FEED = feedUrl
+    try {
+      // 进门放行、到 scheduleApply 时沙箱已经被占用(第 1 次 leaveBlock 放行,第 2 次返回原因;重试同理)
+      let calls = 0
+      const reason = "沙箱正在试运行"
+      const u = createUpdater({
+        rootDir: dir, appVersion: "1.0.0", stopEngine: () => {}, closeServer: () => {},
+        canExit: () => (++calls % 2 === 1 ? true : reason),
+      })
+      const snap1 = await u.run()
+      expect(Object.keys(snap1).at(-1), "running 必须留在最后一个键").toBe("running")
+      expect(u.snapshot().running, "run() 结束后 running 复位").toBe(false)
+      expect(snap1.phase, "被挡不能悄悄回 idle").toBe("error")
+      expect(snap1.error).toContain(reason)
+      expect(snap1.error, "error 文案要说明下一步怎么做").toMatch(/等它结束|结束后|稍后|重试/)
+      expect(snap1.verified, "包已下载且校验通过").toBe(true)
+      expect(payloadFetches).toBe(1)
+      const exePath = join(dir, "runtime", "update", "setup.exe")
+      expect(existsSync(exePath)).toBe(true)
+      expect(existsSync(join(dir, "runtime", "update", "apply-update.cmd")), "被挡时不写安装脚本、不退出").toBe(false)
+
+      // 第二次 run():包还在且哈希对得上 → 直接复用,不重新下载;到 scheduleApply 仍被挡(不真起安装链)
+      const snap2 = await u.run()
+      expect(payloadFetches, "校验通过的包重试直接复用,不重新下载").toBe(1)
+      expect(Object.keys(snap2).at(-1)).toBe("running")
+      expect(snap2.phase).toBe("error")
+      expect(snap2.error).toContain(reason)
+
+      // 包被弄坏(不可复用):下一次重试必须重新下载,并在快照里明确说明要重新下载
+      writeFileSync(exePath, Buffer.from("MZ-tampered"))
+      const snap3 = await u.run()
+      expect(payloadFetches, "包不可复用时必须重新下载").toBe(2)
+      expect(Object.keys(snap3).at(-1)).toBe("running")
+      expect(snap3.phase).toBe("error")
+      // 去掉「不用重新下载 / 无需重新下载」这类复用说明之后，仍要有「重新下载」的明确提示
+      const s3 = JSON.stringify(snap3).replace(/(?:不[用需]|无需)重新下载/g, "")
+      expect(s3, "不可复用时快照要明确说明重新下载").toMatch(/重新下载/)
+    } finally {
+      globalThis.fetch = realFetch
+      if (oldFeed === undefined) delete process.env.WB_UPDATE_FEED
+      else process.env.WB_UPDATE_FEED = oldFeed
+    }
+  }, 60000)
 })

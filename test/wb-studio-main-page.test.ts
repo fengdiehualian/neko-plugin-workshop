@@ -1446,7 +1446,7 @@ function updRuntime(doc: Doc, fetchImpl: (url: string, init?: Rec) => Promise<an
   const esc = (s: any) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   const fn = new Function(
     "document", "fetch", "esc", "AbortController", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
-    src + "\nreturn {updShowModal,updCheck,updRenderModal,updStart};",
+    src + "\nreturn {updShowModal,updCheck,updRender,updRenderModal,updStart};",
   )
   return fn(doc, fetchImpl, esc, AbortController, setTimeout, clearTimeout, opts.setInterval || (() => 0), opts.clearInterval || (() => {})) as Rec
 }
@@ -1637,6 +1637,31 @@ describe("更新弹窗转义(K05)", () => {
     expect(doc.els.updGo.textContent).toBe("是,立即安装")
     expect(doc.els.updCancel.style.display).toBe("")
     expect(body()).toContain("点「是」会自动测速选更快的通道下载")
+  })
+
+  test("阶段 1:更新安装被沙箱占用挡下(phase=error):更新区与弹窗都显示占用原因与下一步,弹窗不再给「检查网络/重新测速」;错误文本照旧转义", () => {
+    const error = "安装更新被暂时挡下:沙箱正在试运行。等它结束后再点「重试」继续安装,已下载并校验通过的更新包会直接复用,不用重新下载。"
+    const { doc, inst, body } = mk([async () => jsonResponse({})])
+    const snap = { ok: true, phase: "error", autoUpdate: true, running: false, hasUpdate: true, current: "1.2.96", latest: "9.9.9", error }
+    // 设置页更新区:原因与下一步都看得到,颜色是错误色
+    inst.updRender(snap)
+    expect(doc.els.updMsg.style.color).toBe("#c0392b")
+    expect(doc.els.updMsg.textContent).toContain("沙箱正在试运行")
+    expect(doc.els.updMsg.textContent).toMatch(/等它结束后.*重试/)
+    // 弹窗:同样显示原因与下一步;不能再给「重新测速选通道 / 检查网络」这种不对路的下一步
+    inst.updRenderModal(snap)
+    expect(doc.els.updModal.style.display).toBe("flex")
+    const h = body()
+    expect(h).toContain("沙箱正在试运行")
+    expect(h).toMatch(/等它结束后.*重试/)
+    expect(h).not.toContain("检查网络")
+    expect(h).not.toContain("重新测速")
+    // 错误文本含 HTML 时照旧先转义再进弹窗
+    const doc2 = new Doc(HTML)
+    const inst2 = updRuntime(doc2, async () => jsonResponse({}))
+    inst2.updRenderModal({ phase: "error", autoUpdate: true, running: false, error: "<img src=x onerror=alert(1)>沙箱正在试运行" })
+    expect(doc2.els.updModalBody.innerHTML).not.toContain("<img")
+    expect(doc2.els.updModalBody.innerHTML).toContain("&lt;img src=x onerror=alert(1)&gt;沙箱正在试运行")
   })
 })
 

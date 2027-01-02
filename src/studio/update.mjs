@@ -127,6 +127,9 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
   let updateRunning = false
   // 断点续装在查 pending.json / 复核哈希的这段时间里置真:snapshot().running 与一键部署的预检据此互斥
   let resumeBusy = false
+  // 本次更新里上次残留的更新包能不能安全复用:不能(已清理、需要重新下载)时置 "redownload",
+  // scheduleApply 因沙箱占用被挡下时据此在错误文案里说清下一步(要不要重新下载)
+  let pkgReuseNote = ""
   // 下载取消闸(POST /api/update {action:"cancel"} 置位并 abort):downloadOne 的 fetch 与读循环挂同一 signal,
   // 取消时挂起的 reader.read() 立刻以 AbortError 退出——连接停滞(无新数据)也即时生效,不用等 30s 停滞看门狗。
   // 每次 runUpdate 开始时重建,取消后不换源、状态复位 idle,让界面回到可重试状态
@@ -728,7 +731,59 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
     if (!verdict.ok) throw new Error(verdict.reason)
     updateState.verified = true
     console.log("[wb-studio] 更新包 SHA256 校验通过:", verdict.got)
+    // 记下这一份已下载并校验通过的包(版本 + SHA + 类型):安装被沙箱占用挡下后,下次重试据此判断能否直接复用
+    try {
+      writeFileSync(join(UPDATE_DIR, "verified.json"), JSON.stringify({
+        version: String(updateState.latest || ""), sha: verdict.got, kind, source: src.source, writtenAt: Date.now(),
+      }), "utf8")
+    } catch {}
     return exe
+  }
+
+  // 已下载并通过校验的更新包:沙箱占用导致安装被挡下后,下次重试同版本、文件还在、SHA256 仍与本次目标对得上就直接复用,不再重下一遍。
+  // 不能安全复用(换了版本/文件缺失/被改动/校验值变了)就清掉残留并返回 note:"redownload",由调用方重新下载并在状态里说明。
+  // 返回 { exe, note }:exe 非空表示可以复用;note 为 "redownload" 表示上次残留不能安全复用、需要重新下载。
+  async function reuseVerifiedPackage(src, targetVersion) {
+    const expected = String(updateState.trustSha || expectedSha256(src) || "").toLowerCase()
+    const firstName = String((src.assets[0] || {}).name || "")
+    const kind = /\.zip$/i.test(firstName) ? "zip" : "exe"
+    const exe = join(UPDATE_DIR, kind === "zip" ? "payload.zip" : "setup.exe")
+    const metaPath = join(UPDATE_DIR, "verified.json")
+    let meta = null
+    try { meta = JSON.parse(readFileSync(metaPath, "utf8")) } catch {}
+    const hasExe = existsSync(exe)
+    const hasMeta = !!(meta && typeof meta === "object" && !Array.isArray(meta))
+    if (!hasExe && !hasMeta) return { exe: "", note: "" }
+    // 同版本 + 同一种包 + 校验值与本次目标一致 + 文件实算 SHA256 仍等于目标值,才算能安全复用
+    const metaSha = hasMeta ? String(meta.sha || "").toLowerCase() : ""
+    const wantSha = expected || metaSha
+    const sameVersion = hasMeta ? cmpVersion(String(meta.version || ""), String(targetVersion || "")) === 0 : true
+    const sameKind = hasMeta ? meta.kind === kind : true
+    const shaAgree = hasMeta ? (!expected || metaSha === expected) : true
+    let ok = hasExe && !!wantSha && sameVersion && sameKind && shaAgree
+    let got = ""
+    if (ok) {
+      updateState.phase = "verifying"
+      try { got = String(await sha256File(exe)).toLowerCase() } catch { got = "" }
+      ok = got === wantSha
+    }
+    if (ok) {
+      updateState.kind = kind
+      updateState.verified = true
+      updateState.actualSha = got
+      updateState.expectedSha = wantSha
+      updateState.source = src.source
+      try { updateState.total = statSync(exe).size } catch {}
+      updateState.received = updateState.total
+      updateState.percent = 100
+      updateState.speed = 0
+      console.log("[wb-studio] 复用已下载并校验通过的更新包,不重新下载:", got.slice(0, 12) + "…")
+      return { exe, note: "" }
+    }
+    // 残留不能安全复用:清掉,交给调用方重新下载
+    console.warn("[wb-studio] 上次的更新包不能安全复用(版本/文件/校验值对不上),已清理,需要重新下载")
+    try { rmSync(UPDATE_DIR, { recursive: true, force: true }) } catch {}
+    return { exe: "", note: "redownload" }
   }
 
   // 断点续装:上一次「已验证待安装」的更新如果安装链没跑成(进程树被杀/管道卡死等),
@@ -736,6 +791,7 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
   async function resumePendingUpdate() {
     // 非 Windows 没有安装链,也就没有什么可续的:什么都不做(runtime/update 里就算留着 pending.json 也不碰)
     if (process.platform !== "win32") return
+    pkgReuseNote = ""
     // 沙箱正在一键安装部署或试运行:现在续装会把工坊退出、把正在跑的部署/试运行杀掉 —— 先不碰 pending.json,留到下次启动再续
     const blocked = leaveBlock()
     if (blocked) {
@@ -821,11 +877,15 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       console.warn("[wb-studio] scheduleApply 被拒绝:verified=false", filePath)
       return
     }
-    // 兜底闸三:沙箱正在一键安装部署或试运行时不许走安装链(它要退出本进程,会把正在跑的部署/试运行杀掉)。
-    // 正常路径在 runUpdate 进门、resumePendingUpdate 进门与调用这里之前都拦了,这里防的是以后新增调用方
+    // 兜底闸三:沙箱正在一键安装部署、试运行或启停沙箱服务时不许走安装链(它要退出本进程,会把正在跑的任务杀掉)。
+    // 正常路径在 runUpdate 进门、resumePendingUpdate 进门与调用这里之前都拦了,这里防的是以后新增调用方。
+    // 被挡下不能悄悄回 idle:把占用原因与下一步写进快照让页面显示;已校验通过的包留在原地下次重试直接复用
     const blocked = leaveBlock()
     if (blocked) {
-      updateState.phase = "idle"
+      updateState.phase = "error"
+      updateState.error = pkgReuseNote === "redownload"
+        ? `安装更新被暂时挡下:${blocked}。上次的更新包不能安全复用,已清理并重新下载;等它结束后再点「重试」继续安装(如果重试时发现包已损坏,需要重新下载)。`
+        : `安装更新被暂时挡下:${blocked}。等它结束后再点「重试」继续安装,已下载并校验通过的更新包会直接复用,不用重新下载。`
       console.warn("[wb-studio] scheduleApply 被拒绝:" + blocked)
       return
     }
@@ -991,6 +1051,7 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
       return updSnapshot()
     }
     updateRunning = true
+    pkgReuseNote = ""
     updateCancelFlag = { cancelled: false, ctrl: new AbortController() }
     updateState.phase = "testing"
     updateState.received = 0
@@ -1043,7 +1104,11 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
         }
         try {
           if (updateCancelFlag && updateCancelFlag.cancelled) throw new Error("已取消下载")
-          const exe = await downloadFrom(src)
+          // 上次已下载并校验通过的同版本包(文件还在、SHA256 仍对得上)直接复用,不再重下一遍
+          const reused = await reuseVerifiedPackage(src, target)
+          let exe = reused.exe
+          if (reused.note) pkgReuseNote = reused.note
+          if (!exe) exe = await downloadFrom(src)
           scheduleApply(exe, updateState.kind)
           return { done: true, cancelled: false, lastErr: "" }
         } catch (e) {
@@ -1108,7 +1173,8 @@ export function createUpdater({ rootDir, appVersion, stopEngine, closeServer, ca
     }
     if (res.done) return updSnapshot()
     updateState.phase = "error"
-    updateState.error = res.lastErr || lastErr || ("没有可用的更新通道" + (skipped.length ? "(版本对不上,已跳过 " + skipped.join("、") + ")" : ""))
+    updateState.error = (res.lastErr || lastErr || ("没有可用的更新通道" + (skipped.length ? "(版本对不上,已跳过 " + skipped.join("、") + ")" : ""))) +
+      (pkgReuseNote === "redownload" ? ";上次的更新包不能安全复用,已清理,需要重新下载" : "")
     try { rmSync(UPDATE_DIR, { recursive: true, force: true }) } catch {}
     return updSnapshot()
     } finally {

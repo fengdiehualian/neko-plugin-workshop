@@ -6778,6 +6778,38 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       } finally { await settle(su); await su.stop() }
     }, 180000)
 
+    pyTest("32u 阶段 1:更新进行中(POST /api/update start → testing)挡住启停的启动/重启:429 update_running、文案与试运行同口径、零进程;停止不被更新挡住;POST /api/sandbox/service 把 update 传给了 runner", async () => {
+      const su = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true, stubUpdate: true })
+      try {
+        needPython()
+        touch(portFile(su), String(await deadPort()))
+        clearState(su)
+        const up = await su.post("/api/update", { action: "start" })
+        expect(up.status).toBe(200)
+        expect((await (await su.get("/api/update")).json() as Rec).phase).toBe("testing")
+        const before = stageStarts(su)
+        for (const action of ["start", "restart"]) {
+          const r = await act(su, action)
+          expect(r.status, action).toBe(429)
+          expect(r.json.ok, action).toBe(false)
+          expect(r.json.code, action).toBe("update_running")
+          expect(String(r.json.error), action).toMatch(/^工坊正在检查或安装更新,等它完成再.*沙箱服务$/)
+        }
+        expect(stageStarts(su), "被拒的不该起进程").toBe(before)
+        expect(existsSync(calledFile(su))).toBe(false)
+        expect(await service(su)).toMatchObject({ busy: false, op: null })
+        // 更新进行中允许停止沙箱服务
+        writeFileSync(stateFile(su), fakeStateJson({ pid: process.pid, port: 1 }), "utf8")
+        const stop = await act(su, "stop")
+        expect(stop.status, JSON.stringify(stop.json)).toBe(200)
+        expect(stop.json.op).toMatchObject({ kind: "service", action: "stop" })
+        const done = await pollRun(su, stop.json.op.id)
+        expect(done.snap.run.exitCode).toBe(0)
+        expect(existsSync(stateFile(su)), "停止确认后状态文件删了").toBe(false)
+        clearState(su)
+      } finally { await settle(su); await su.stop() }
+    }, 120000)
+
     pyTest("32e 任何情况下不自动执行:全新实例里打开主页、取几次 status 和 service、跑完一次试运行之后,沙箱根里没有 start 被调过的标记;实例输出和 studio.log 里没有「阶段 start 开始」「阶段 stop 开始」「启停开始」(有的只是「阶段 run 开始」)", async () => {
       const fresh = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true })
       try {
@@ -7779,6 +7811,51 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(after.status).toBe(200)
         expect((await (await s.get("/api/update")).json() as Rec).phase).toBe("testing")
       } finally { await settle(s); await s.stop() }
+    }, 120000)
+
+    test.skipIf(!WIN)("33h 阶段 1:更新断点续装互斥(启停沙箱服务进行中):resumePendingUpdate 暂停、不清 pending、不写安装脚本、不退出工坊;停掉启停后更新 start 不再被挡(Windows 真跑 2.5s 定时器)", async () => {
+      const s = await startStudio({ sandboxConfig: { mode: "cloned" }, seedSandboxPlugin: true, pendingUpdate: true, stubUpdate: true })
+      try {
+        needPython()
+        touch(join(s.root, "fake-port"), String(await deadPort()))
+        touch(join(s.root, "start-hang"))
+        const updDir = join(s.dir, "runtime", "update")
+        expect(existsSync(join(updDir, "pending.json"))).toBe(true)
+        const r = await s.post("/api/sandbox/service", { action: "start" })
+        expect(r.status, "启停 start 应被接受").toBe(200)
+        const op = (await r.json() as Rec).op as Rec
+        const id = op.id as string
+        const pid = op.pid as number
+        // 等假脚本写出 sandbox.json 后挂着
+        for (let i = 0; i < 400 && !existsSync(join(s.root, "sandbox.json")); i++) await sleep(25)
+        expect(existsSync(join(s.root, "sandbox.json")), "假脚本的 start 写出了 sandbox.json").toBe(true)
+        // 等过启动时武装的 2.5 秒定时器:护栏若失效,resume 会清掉 runtime/update(不会出网)
+        await sleep(3600)
+        expect(existsSync(join(updDir, "pending.json")), "pending.json 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "payload.zip")), "payload.zip 应原样留着").toBe(true)
+        expect(existsSync(join(updDir, "apply-update.cmd")), "不该写出安装脚本").toBe(false)
+        expect(await (await fetch(s.base + "/api/health")).json()).toHaveProperty("backend")
+        const out = s.out()
+        const pauseLine = out.split(/\r?\n/).find((l) => l.includes("断点续装暂停")) || ""
+        expect(pauseLine, "断点续装要暂停并写清是沙箱服务占用").toContain("沙箱服务")
+        expect(pauseLine).toMatch(/启动|停止/)
+        expect(out).not.toContain("重启安装流程")
+        expect(pidAlive(pid), "工坊没退出,启停进程还活着").toBe(true)
+        // 启停还在跑:更新 start 仍被 429 挡住(实例里的 runUpdate 是桩,门禁坏了也不会联网)
+        const blocked = await s.post("/api/update", { action: "start" })
+        expect(blocked.status).toBe(429)
+        expect((await blocked.json() as Rec).error).toBe("沙箱服务正在启动或停止,完成后再更新")
+        // 停掉启停:更新 start 不再被挡(桩把相位置成 testing,不出网)
+        await s.post("/api/sandbox/stop", { runId: id })
+        await pollRun(s, id)
+        expect(pidAlive(pid)).toBe(false)
+        const after = await s.post("/api/update", { action: "start" })
+        expect(after.status).toBe(200)
+        expect((await (await s.get("/api/update")).json() as Rec).phase).toBe("testing")
+      } finally {
+        rmSync(join(s.root, "start-hang"), { force: true })
+        await settle(s); await s.stop()
+      }
     }, 120000)
 
     test("33f 能力预检:status 多报 pythonRuns/repoReady;PATH 里没有解释器 → pythonRuns=false 且 POST 400 python_unavailable;解释器起得来但缺 venv 且无 uv/无 .venv → 400 no_install_capability;已有 .venv 放行", async () => {
@@ -9248,6 +9325,49 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
         expect(nonGet(w)).toEqual([{ url: SETUP, method: "POST" }, { url: SETUP, method: "POST" }])
       } finally { await settle(s); await s.stop() }
     }, 180000)
+  })
+})
+
+// ------------------------------------------------ 阶段 1:更新与沙箱互斥的接线(源码断言)
+describe("阶段 1:更新与沙箱互斥的路由接线(源码断言)", () => {
+  const SRC = readFileSync(join(ROOT, "wb-studio.mjs"), "utf8")
+  const sliceBetween = (a: string, b: string) => {
+    const i = SRC.indexOf(a)
+    const j = SRC.indexOf(b, i + a.length)
+    expect(i, "找不到片段起点:" + a).toBeGreaterThanOrEqual(0)
+    expect(j, "找不到片段终点:" + b).toBeGreaterThan(i)
+    return SRC.slice(i, j)
+  }
+
+  test("POST /api/sandbox/run 把 update 以函数形式交给 startSandboxRunAsync(摘要算完后现取快照,不是提前取好的值)", () => {
+    const route = sliceBetween(
+      'if (req.method === "POST" && url.pathname === "/api/sandbox/run") {',
+      'if (req.method === "GET" && url.pathname === "/api/sandbox/run") {',
+    )
+    expect(route).toContain("startSandboxRunAsync(sandboxState")
+    expect(route, "update 要传函数,算完摘要起进程前再取快照").toMatch(/update:\s*(?:updater\s*\?\s*)?\(?\s*\(\)\s*=>\s*\(?\s*(?:updater\s*\?\s*)?updater\.snapshot\(\)/)
+    expect(route, "不能提前把快照取好").not.toMatch(/update:\s*updater\s*\?\s*updater\.snapshot\(\)/)
+  })
+
+  test("POST /api/sandbox/service 把 update 传给 startSandboxServiceOp", () => {
+    const route = sliceBetween(
+      'if (req.method === "POST" && url.pathname === "/api/sandbox/service") {',
+      'if (req.method === "GET" && url.pathname === "/api/sandbox/setup") {',
+    )
+    expect(route).toContain("startSandboxServiceOp(sandboxState")
+    expect(route, "路由要把 update 传给 runner").toMatch(/update:\s*updater\s*\?\s*(?:\(\)\s*=>\s*updater\.snapshot\(\)|updater\.snapshot\(\))\s*:\s*undefined/)
+  })
+
+  test("canExit 包含启停沙箱服务进行中的检查并返回清楚的中文原因", () => {
+    const at = SRC.indexOf("canExit: () => {")
+    expect(at).toBeGreaterThanOrEqual(0)
+    const end = SRC.indexOf("\n})", at)
+    expect(end).toBeGreaterThan(at)
+    const block = SRC.slice(at, end)
+    expect(block, "要检查 sandboxState.svc 是否在进行中").toMatch(/sandboxState\.svc\s*&&\s*sandboxState\.svc\.alive/)
+    const m = /return\s+"([^"]*沙箱服务[^"]*)"/.exec(block)
+    expect(m, "要返回带「沙箱服务」的中文原因").toBeTruthy()
+    expect(m![1]).toMatch(/启动|停止/)
   })
 })
 

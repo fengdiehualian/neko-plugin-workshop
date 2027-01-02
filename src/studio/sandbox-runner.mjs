@@ -15,7 +15,7 @@
 //   stages 是调用方给定的阶段链,模块只管照着执行:哪种模式跑哪几个阶段由调用方读 <ROOT>/config.json 后决定
 //   (克隆模式下的工作区插件是 stop → plugin-add → run;沙箱里已有的 sb: 插件是 stop → run,先停掉旧宿主避免沿用旧代码/旧环境;
 //   外部模式不替用户把工作区插件放进沙箱,路由直接 400,沙箱里已有的插件同样是 stop → run)。
-//   update 是更新器的快照(updater.snapshot())或返回快照的函数:更新进行中试运行回 429 update_running(与 setup 同口径)。
+//   update 是更新器的快照(updater.snapshot())或返回快照的函数:更新进行中试运行与启停(启动/重启)回 429 update_running(与 setup 同口径)。
 //   timeouts 只给测试用(把 30 分钟一类的时间缩短),正式接线不要传;digest 同理(换一个可控的摘要函数)。
 //   pickSandboxPorts 也只给测试用(换一个可控的隔离端口挑选器,返回 { pushPort, mainPort }),正式接线不要传。
 //   pluginDigest 由 startSandboxRunAsync 传进来,调用方不用管。
@@ -1288,7 +1288,9 @@ function sandboxRecordedHostAlive(root) {
  * GET /api/sandbox/run?id=<opId>&since=N(和试运行同一个接口)。
  * 按这个顺序判,任何一条不过都不起进程:
  *   400  动作不是 start / stop / restart(「不认识这个动作:<原值>」)。阶段队列只从共享模块的 SANDBOX_SERVICE_ACTIONS 取,不收客户端给的阶段名
- *   429  有试运行在跑(code: trial_running);有启停在跑(code: service_busy)
+ *   429  有试运行在跑(code: trial_running);有启停在跑(code: service_busy);一键安装部署在进行(code: setup_busy);
+ *        启动、重启时更新进行中(code: update_running;ctx.update 传更新器快照或返回快照的函数,相位口径同试运行/一键部署)。
+ *        停止不受更新影响:更新进行中仍允许用户停掉沙箱服务
  *   503  forge 核对没过(三道,和试运行同一个调用;带 forge)
  *   400  沙箱配置(<ROOT>/config.json)读不动;启动、重启时沙箱还没准备过;停止时没有 sandbox.json(没有可停的)。
  *        这几条 forge 都会以退出码 2 收场、一行事件都读不出来,所以工坊自己先判,在起进程之前拦下
@@ -1319,6 +1321,14 @@ export function startSandboxServiceOp(state, action, ctx) {
   if (state.cur && state.cur.alive) return reject(429, "试运行进行中,完成后再启停沙箱服务", { code: "trial_running" })
   if (state.svc && state.svc.alive) return reject(429, "已有一次启停在进行,等它结束或者先停止它", { code: "service_busy" })
   if (state.setup && state.setup.alive) return reject(429, "沙箱正在安装部署,等它完成或者先停止它再启停沙箱服务", { code: "setup_busy" })
+  // 更新进行中(start / restart)不让启停:更新安装链会退出本进程,正在跑的 sandbox.py start 会被直接杀掉,服务可能启动了一半。
+  // 停止不拦 —— 更新期间用户仍可以停掉沙箱服务。相位口径与试运行、一键部署同一套(ctx.update 可以是快照或返回快照的函数)
+  if (wantStart) {
+    const upd = readUpdateSnapshot(ctx.update)
+    if (upd && (upd.running === true || UPDATE_ACTIVE_PHASES.includes(upd.phase))) {
+      return reject(429, "工坊正在检查或安装更新,等它完成再启停沙箱服务", { code: "update_running" })
+    }
+  }
 
   // 3. forge 核对:三道都过、版本正好,才往下走
   const forge = checkSandboxForge(ctx.workshopRoot, env, limits)

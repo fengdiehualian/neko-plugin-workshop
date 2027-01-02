@@ -3655,8 +3655,9 @@ const srv = createServer(async (req, res) => {
       const stages = isLocal ? ["stop", "plugin-add", "run"] : ["stop", "run"]
       const r = await startSandboxRunAsync(sandboxState, { ...b, stages }, {
         workshopRoot: __dirname, config, projectsFile: PROJECTS_FILE, log: console.log,
-        // 更新进行中(含检查/测速/下载/校验/解压/安装)不让试运行:与一键部署同一套口径,runner 回 429 update_running
-        update: updater ? updater.snapshot() : undefined,
+        // 更新进行中(含检查/测速/下载/校验/解压/安装)不让试运行:与一键部署同一套口径,runner 回 429 update_running。
+        // 传函数:startSandboxRunAsync 算完插件摘要、起进程前才现取快照(摘要期间开始更新也会被拦下)
+        update: updater ? () => updater.snapshot() : undefined,
       })
       // 被挡下时的 429 多带一个机器能读的 code(trial_running / service_busy / setup_busy / update_running):页面按它说不同的话
       return sbJson(r.ok ? 200 : r.status, r.ok ? { ok: true, run: r.run } : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
@@ -3746,7 +3747,10 @@ const srv = createServer(async (req, res) => {
       let b = {}
       try { b = JSON.parse(body) } catch {}
       b = b && typeof b === "object" && !Array.isArray(b) ? b : {}
-      const r = startSandboxServiceOp(sandboxState, b.action, { workshopRoot: __dirname, config, log: console.log })
+      // update 传函数:runner 起进程前现取最新快照(更新进行中启动/重启回 429 update_running;停止不拦)
+      const r = startSandboxServiceOp(sandboxState, b.action, {
+        workshopRoot: __dirname, config, log: console.log, update: updater ? () => updater.snapshot() : undefined,
+      })
       return sbJson(r.ok ? 200 : r.status, r.ok
         ? { ok: true, op: r.op }
         : { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}), ...(r.forge ? { forge: r.forge } : {}) })
@@ -4940,11 +4944,12 @@ const srv = createServer(async (req, res) => {
 // 内置更新的唯一实例:首请求在 srv.listen 之后才来,此时已赋好值;closeServer 关的就是上面这条服务
 updater = createUpdater({
   rootDir: __dirname, appVersion: APP_VERSION, stopEngine: () => stopEngine(), closeServer: () => srv.close(),
-  // 一键安装部署或试运行进行中时,更新安装链与断点续装都不许退出本进程(会杀正在跑的部署/试运行)。
+  // 一键安装部署、试运行或启停沙箱服务进行中时,更新安装链与断点续装都不许退出本进程(会杀正在跑的部署/试运行/启停)。
   // 返回原因字符串:update.mjs 的断点续装 / scheduleApply / runUpdate 统一入口据此拒绝并写日志(返回 true 表示可以退出)
   canExit: () => {
     if (sandboxState && sandboxState.setup && sandboxState.setup.alive) return "沙箱正在安装部署"
     if (sandboxState && sandboxState.cur && sandboxState.cur.alive) return "沙箱正在试运行"
+    if (sandboxState && sandboxState.svc && sandboxState.svc.alive) return "沙箱服务正在启动或停止"
     return true
   },
 })
