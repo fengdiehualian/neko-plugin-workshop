@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, renameSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
 import { parseCheckIssues as agentParseCheckIssues } from "../src/index"
@@ -9,6 +9,9 @@ import {
   PROJECT_SLUG_RE,
   addLinkedProject,
   inspectLinkedProjects,
+  listProjectArtifacts,
+  resolveProjectArtifact,
+  matchesOpenProjectArtifact,
   loadLinkedProjects,
   parseCheckIssues,
   pickDirectoryNative,
@@ -42,6 +45,75 @@ afterEach(() => {
 })
 
 describe("src/studio/projects.mjs", () => {
+  test("目录和指向目录外的 dist 都不能作为产物", () => {
+    const root = makeTmp()
+    const file = join(root, "projects.json")
+    const dir = makePlugin(root, "folder", '[plugin]\nid = "demo"\n')
+    const rec = addLinkedProject(file, dir, {}).item
+    const item = inspectLinkedProjects(file).items[0]
+    const sibling = join(root, "folder.neko-plugin")
+    const outside = join(root, "outside")
+    mkdirSync(outside)
+    writeFileSync(join(outside, "demo.neko-plugin"), "outside")
+    symlinkSync(outside, join(dir, "dist"), process.platform === "win32" ? "junction" : "dir")
+    mkdirSync(sibling)
+    expect(listProjectArtifacts(item)).toEqual([])
+    expect(resolveProjectArtifact(file, rec.linkId, "dist")).toBeNull()
+    expect(resolveProjectArtifact(file, rec.linkId, "sibling")).toBeNull()
+  })
+
+  // Windows 创建文件符号链接可能需要开发者模式。单独探测,不要把未运行的断言计为通过。
+  const canLinkFile = (() => {
+    if (process.platform !== "win32") return true
+    const tmp = mkdtempSync(join(tmpdir(), "neko-link-probe-"))
+    try {
+      symlinkSync(join(tmp, "target"), join(tmp, "link"), "file")
+      return true
+    } catch (e: any) {
+      if (e.code === "EPERM") return false
+      throw e
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })()
+
+  test.skipIf(!canLinkFile)("文件符号链接不能作为产物", () => {
+    const root = makeTmp()
+    const file = join(root, "projects.json")
+    const dir = makePlugin(root, "folder", '[plugin]\nid = "demo"\n')
+    const rec = addLinkedProject(file, dir, {}).item
+    const item = inspectLinkedProjects(file).items[0]
+    const target = join(root, "target")
+    writeFileSync(target, "outside")
+    symlinkSync(target, join(root, "folder.neko-plugin"), "file")
+    expect(listProjectArtifacts(item)).toEqual([])
+    expect(resolveProjectArtifact(file, rec.linkId, "sibling")).toBeNull()
+  })
+
+  test("校验后 dist 被替换为外部目录,即使预检和打开拿到同一个外部文件也拒绝", () => {
+    const root = makeTmp()
+    const file = join(root, "projects.json")
+    const dir = makePlugin(root, "folder", '[plugin]\nid = "demo"\n')
+    const { linkId } = addLinkedProject(file, dir, {}).item
+    const dist = join(dir, "dist")
+    const outside = join(root, "outside")
+    mkdirSync(dist)
+    mkdirSync(outside)
+    writeFileSync(join(dist, "demo.neko-plugin"), "inside")
+    writeFileSync(join(outside, "demo.neko-plugin"), "outside")
+    const artifact = resolveProjectArtifact(file, linkId, "dist")!
+    const verify = () => {
+      const fd = openSync(artifact.path, "r")
+      try { return matchesOpenProjectArtifact(artifact, fd) } finally { closeSync(fd) }
+    }
+    expect(verify()).toBe(true)
+    renameSync(dist, join(dir, "old"))
+    symlinkSync(outside, dist, process.platform === "win32" ? "junction" : "dir")
+    // 模拟目录检查结束、lstat 尚未执行时发生替换。文件标识比对本身会通过。
+    artifact.stat = lstatSync(artifact.path, { bigint: true })
+    expect(verify()).toBe(false)
+  })
+
   test("文件不存在时 loadLinkedProjects 返回空列表且不崩溃", () => {
     const root = makeTmp()
     const file = join(root, "runtime", "projects.json")

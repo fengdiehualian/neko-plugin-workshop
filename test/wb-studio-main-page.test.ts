@@ -1701,6 +1701,24 @@ const linkedItem = (slug: string, extra: Rec = {}): Rec => ({
   dir: "C:/ext/" + slug, missing: false, validId: true, warnings: [], ...extra,
 })
 
+test("已有插件卡片按 linkId 下载现成产物,显示位置、大小、时间和空状态", async () => {
+  const mtime = "2026-12-01T10:00:00.000Z"
+  const alpha = linkedItem("alpha", { artifacts: [
+    { which: "sibling", name: "folder.neko-plugin", size: 128, mtime },
+    { which: "dist", name: "alpha.neko-plugin", size: 256, mtime },
+  ] })
+  const { doc } = projWorld({ linked: [alpha, linkedItem("beta")] })
+  await flush()
+  const cards = doc.els.projList
+  const links = cards.all().filter((el) => el.tagName === "a")
+  expect(links.map((el) => el.getAttribute("href"))).toEqual(
+    ["sibling", "dist"].map((which) => "/api/projects/artifact?linkId=" + alpha.linkId + "&which=" + which))
+  expect(links[1].textContent).toContain("dist/alpha.neko-plugin")
+  expect(cards.textContent).toContain("128 字节")
+  expect(cards.textContent).toContain(new Date(mtime).toLocaleString())
+  expect(cards.textContent).toContain("wb-plugin verify")
+})
+
 /** 路由表式替身 fetch:handlers 的键是 "METHOD /path" 或 "/path";回调返回应答体(自动包成 jsonResponse)或一个 Response 形状的对象 */
 function projWorld(opts: {
   linked: Rec[]
@@ -1836,6 +1854,31 @@ describe("已有插件弹窗交互(K15/K36/K37/K41)", () => {
     expect(doc.els.projectsModal.classList.contains("open")).toBe(false)
     expect(inst.sbPendingRef).toBe("ext:alpha")
     expect(doc.els.setpanel.classList.contains("open")).toBe(true)
+  })
+
+  test("体检期间移到下载链接,重绘后仍聚焦同一项目的同一份产物", async () => {
+    const check = deferred<any>()
+    const artifacts = ["sibling", "dist"].map((which) => ({
+      which, name: "demo.neko-plugin", size: 8, mtime: "2026-12-01T10:00:00.000Z",
+    }))
+    const beta = linkedItem("beta", { artifacts })
+    const { doc, inst } = projWorld({
+      linked: [linkedItem("alpha", { artifacts }), beta],
+      checkImpl: () => check.promise,
+    })
+    await flush()
+    inst.openProjects({ currentTarget: new El("button") })
+    await flush()
+    const list = doc.els.projList
+    btnByFocus(list, "chk:" + beta.linkId)!.click()
+    const download = () => list.all().find((el) => el.getAttribute("href") ===
+      "/api/projects/artifact?linkId=" + beta.linkId + "&which=dist")!
+    const previous = download()
+    previous.focus()
+    check.resolve(jsonResponse({ ok: true, passed: true, errors: 0, warnings: 0, issues: [] }))
+    await flush()
+    expect(download()).not.toBe(previous)
+    expect(doc.activeElement === download()).toBe(true)
   })
 
   test("体检在途状态跨重绘保留(K15):B 在途时 A 完成重绘,B 仍是「体检中…」且灰着不可再点;焦点回到 A 的新体检按钮;完成后 B 恢复", async () => {
