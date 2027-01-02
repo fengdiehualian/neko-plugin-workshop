@@ -2411,7 +2411,7 @@ async function sandboxStatus() {
   const paths = resolveSandboxPaths(__dirname, config)
   const forge = checkSandboxForge(__dirname, process.env)
   const sbcfg = readSandboxConfig(paths.root)
-  // 同步探测(与一键安装部署的预检同一份):多一个 pythonRuns —— 解释器本身起不起得来
+  // 同步探测(与一键安装部署的预检同一份):多一个 pythonRuns —— 解释器本身起不起得来;探测跳过端口隔离(不挑端口、不传密钥)
   const probe = probeSandboxEnvSync(paths.python, paths.root, process.env)
   const commands = sandboxCommandLines(__dirname, { ...paths, script: forge.script }, probe)
   // 版本太旧、forge 比面板新时不给「重新取 forge」的命令:重新取解决不了,该升的是钉版或工坊(方案 6.10)。

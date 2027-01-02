@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { addLinkedProject, removeLinkedProject } from "../src/studio/projects.mjs"
 import {
   ARGS_MAX_BYTES, checkSandboxForge, createSandboxState, digestPluginDir, digestPluginDirAsync, findOnPath, installSandboxSignalCleanup, killSandboxTreeSync,
-  locateSandboxScript, normalizeSandboxArgs, pathsOverlap, pickSandboxIsolatedPorts, probeSandboxEnv, publicSandboxRun, quoteCmdArg,
+  locateSandboxScript, normalizeSandboxArgs, pathsOverlap, pickSandboxIsolatedPorts, probeSandboxEnv, probeSandboxEnvSync, publicSandboxRun, quoteCmdArg,
   readForgePin, readPluginToml, readSandboxConfig, resolveSandboxPaths, sandboxArgKeys, sandboxChildEnv, sandboxCommandLines,
   sandboxRunSnapshot, startSandboxRun, startSandboxRunAsync, startSandboxServiceOp, stopSandboxRun,
 } from "../src/studio/sandbox-runner.mjs"
@@ -227,7 +227,13 @@ async function waitDead(pid: unknown, ms = 4000) {
   return !pidAlive(pid)
 }
 
-/** 隔离端口值必须是 1-65535 的整数数字串,不是真实 N.E.K.O 的 48962 / 48911。返回数值。 */
+/** 真实 N.E.K.O 的默认端口(至少这六个):隔离端口绝不能落在它们上面。 */
+const REAL_NEKO_PORTS = [48962, 48911, 48912, 48915, 48914, 48916]
+const ISOLATED_PORT_KEYS = [
+  "NEKO_ZMQ_AGENT_PUSH_PORT", "NEKO_MAIN_SERVER_PORT", "NEKO_MEMORY_SERVER_PORT", "NEKO_TOOL_SERVER_PORT",
+] as const
+
+/** 隔离端口值必须是 1-65535 的整数数字串,避开真实 N.E.K.O 的默认端口(48962/48911/48912/48915/48914/48916)。返回数值。 */
 function isolatedPortValueOf(v: unknown, label: string): number {
   expect(typeof v, label + " 应当是数字串").toBe("string")
   expect(/^\d+$/.test(String(v)), label + " 应当是纯数字").toBe(true)
@@ -235,17 +241,26 @@ function isolatedPortValueOf(v: unknown, label: string): number {
   expect(Number.isInteger(n), label + " 应当是整数").toBe(true)
   expect(n, label).toBeGreaterThanOrEqual(1)
   expect(n, label).toBeLessThanOrEqual(65535)
-  expect(n, label + " 不能是真实 N.E.K.O 的端口 48962").not.toBe(48962)
-  expect(n, label + " 不能是真实 N.E.K.O 的端口 48911").not.toBe(48911)
+  for (const p of REAL_NEKO_PORTS) {
+    expect(n, label + " 不能是真实 N.E.K.O 的端口 " + p).not.toBe(p)
+  }
   return n
 }
 
-/** 子进程环境(假 forge 在事件里记下的 env)里的两个隔离端口:都在、合法、互不相同。 */
-function isolatedPortsOf(env: Rec): { push: number; main: number } {
+/** 子进程环境(假 forge 在事件里记下的 env)里的四个隔离端口:都在、合法、两两互不相同。 */
+function isolatedPortsOf(env: Rec): { push: number; main: number; memory: number; tool: number } {
   const push = isolatedPortValueOf(env.NEKO_ZMQ_AGENT_PUSH_PORT, "NEKO_ZMQ_AGENT_PUSH_PORT")
   const main = isolatedPortValueOf(env.NEKO_MAIN_SERVER_PORT, "NEKO_MAIN_SERVER_PORT")
-  expect(push, "两个隔离端口必须互不相同").not.toBe(main)
-  return { push, main }
+  const memory = isolatedPortValueOf(env.NEKO_MEMORY_SERVER_PORT, "NEKO_MEMORY_SERVER_PORT")
+  const tool = isolatedPortValueOf(env.NEKO_TOOL_SERVER_PORT, "NEKO_TOOL_SERVER_PORT")
+  const ports = { push, main, memory, tool }
+  const entries = Object.entries(ports)
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      expect(entries[i][1], `${entries[i][0]} 与 ${entries[j][0]} 必须互不相同`).not.toBe(entries[j][1])
+    }
+  }
+  return ports
 }
 
 /** 这个端口此刻能不能在 127.0.0.1 上绑上(用来核「挑出来的是当前空闲端口」)。 */
@@ -264,6 +279,78 @@ function sweep(...pids: unknown[]) {
     if (WIN) spawnSync("taskkill", ["/PID", String(p), "/T", "/F"], { stdio: "ignore" })
     else { try { process.kill(p as number, "SIGKILL") } catch { /* 已经没了 */ } }
   }
+}
+
+/** 找本机 Python 解释器(只给 Windows 上造「假 python」前缀用;不连任何服务)。测试脚本会设 WB_TEST_PYTHON。 */
+function findRealPython(): string {
+  const fromEnv = process.env.WB_TEST_PYTHON
+  if (fromEnv && existsSync(fromEnv)) return fromEnv
+  const besideRuntime = join(dirname(dirname(process.execPath)), "_py", WIN ? "python.exe" : "python3")
+  if (existsSync(besideRuntime)) return besideRuntime
+  for (const d of String(process.env.PATH || "").split(WIN ? ";" : ":")) {
+    if (!d) continue
+    for (const name of WIN ? ["python.exe"] : ["python3", "python"]) {
+      const p = join(d, name)
+      if (existsSync(p)) return p
+    }
+  }
+  throw new Error("找不到本机 Python 解释器:请设置 WB_TEST_PYTHON(测试环境脚本会设)")
+}
+
+/** 造一个「假 python」:被 probe 以 -I -B -c "import venv, ensurepip" 调起时,把收到的环境写成 JSON 再退 0。
+ *  Windows 上 spawn 不能直接跑 .cmd,所以用真 python 的解释器目录拼一个极小的假前缀(硬链接 python.exe/dll +
+ *  pythonXY._pth 把假 Lib 排在最前,里面放假 venv.py);POSIX 上直接写一个可执行 sh 脚本。
+ *  只用本机运行时/本地临时目录,不连网络、不连真实 N.E.K.O。 */
+function makeFakePython(dir: string): { python: string; outFile: string; readEnv: () => Rec } {
+  const pyDir = join(dir, "fake-python")
+  mkdirSync(pyDir, { recursive: true })
+  const outFile = join(dir, "probe-env.json")
+  const readEnv = () => JSON.parse(readFileSync(outFile, "utf8")).env as Rec
+  if (WIN) {
+    const real = findRealPython()
+    const home = dirname(real)
+    const libDir = join(pyDir, "Lib")
+    mkdirSync(libDir, { recursive: true })
+    const linkOrCopy = (src: string, dst: string) => {
+      try { linkSync(src, dst) } catch { copyFileSync(src, dst) }
+    }
+    linkOrCopy(real, join(pyDir, "python.exe"))
+    let tag = ""
+    for (const f of readdirSync(home)) {
+      if (!/^python\d+\.dll$/i.test(f)) continue
+      linkOrCopy(join(home, f), join(pyDir, f))
+      const m = /^(python\d+)\.dll$/i.exec(f)
+      if (m && m[1].length > "python3".length) tag = m[1].toLowerCase()
+    }
+    expect(tag, "没在 Python 解释器目录里找到 python3xx.dll").not.toBe("")
+    const pth = [libDir, join(home, tag + ".zip"), join(home, "DLLs"), join(home, "Lib"), home, join(home, "Lib", "site-packages")]
+    writeFileSync(join(pyDir, tag + "._pth"), pth.join("\n") + "\n", "utf8")
+    const pyCode = [
+      "import json, os, sys",
+      `with open(${JSON.stringify(outFile)}, "w", encoding="utf-8") as f:`,
+      '    json.dump({"argv": sys.argv, "env": dict(os.environ)}, f)',
+      "raise SystemExit(0)",
+      "",
+    ].join("\n")
+    writeFileSync(join(libDir, "venv.py"), pyCode, "utf8")
+    writeFileSync(join(libDir, "ensurepip.py"), "x = 1\n", "utf8")
+    return { python: join(pyDir, "python.exe"), outFile, readEnv }
+  }
+  const writer = join(pyDir, "record.mjs")
+  writeFileSync(writer,
+    `import { writeFileSync } from "node:fs"\nwriteFileSync(${JSON.stringify(outFile)}, JSON.stringify({ argv: process.argv.slice(2), env: process.env }), "utf8")\n`,
+    "utf8")
+  const script = join(pyDir, "python")
+  writeFileSync(script, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(writer)} "$@"\n`, "utf8")
+  chmodSync(script, 0o755)
+  return { python: script, outFile, readEnv }
+}
+
+/** 环境变量的键按大写归一(Windows 的 os.environ 会大写键名;POSIX 上保留原键名)。 */
+function upperEnv(env: Rec): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env || {})) out[k.toUpperCase()] = String(v)
+  return out
 }
 
 /** 删掉一个链接本身,不碰它指向的东西。symlinkSync(…, "junction") 在 Windows 上建的是目录联接(reparse point),要用 rmdir;
@@ -487,25 +574,32 @@ describe("runner:命令行与环境变量(方案 6.2)", () => {
     }
   }, 60_000)
 
-  test("环境变量:PYTHONUTF8 / PYTHONIOENCODING / PYTHONDONTWRITEBYTECODE 设上,PYTHONPATH 去掉,两个宿主端口换成隔离端口(覆盖父环境里的 48962/48911)", async () => {
-    const shop = makeShop()
+  test("环境变量:PYTHONUTF8 / PYTHONIOENCODING / PYTHONDONTWRITEBYTECODE 设上,PYTHONPATH 去掉,四个宿主端口换成隔离端口(覆盖父环境里的 48962/48911/48912/48915)", async () => {
+    const shop = makeShop({ forge: FOUR_PORT_FAKE })
     writePin(shop)
     makePlugin(shop.wsRoot)
     const state = createSandboxState()
     // 父环境故意带着真实 N.E.K.O 的默认端口:子进程拿到的必须是另外挑的空闲端口,不能原样继承
-    const env = { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" }
+    const env = {
+      ...(shop.ctx().env as Rec),
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+    }
     const r = start(shop, state, {}, { env })
     try {
       expect(r.ok).toBe(true)
       await waitEnd(state)
       const got = JSON.parse(textsOf(state).at(-1)!).data.env as Rec
-      // 改期望的理由:阶段 1 起假 forge 记下的 env 多了两个隔离端口(不再只有原来四个键);断言强度不放宽:
-      // 两个端口先逐条核(存在、合法、互不相同、不是 48962/48911),剩下四个键仍做整对象全等。
+      // 改期望的理由:阶段 2 起 sandboxChildEnv 在原有 push/main 之外还要带 NEKO_MEMORY_SERVER_PORT / NEKO_TOOL_SERVER_PORT
+      // (假 forge 夹具 FOUR_PORT_FAKE 记下这四个端口与原来那九个键);断言强度不放宽:四个端口先逐条核
+      // (存在、合法、两两互不相同、不是六个真实 N.E.K.O 默认端口),剩下九个键仍做整对象全等。
       const ports = isolatedPortsOf(got)
-      expect(String(ports.push)).not.toBe("48962")
-      expect(String(ports.main)).not.toBe("48911")
-      // 除两个隔离端口外,其余键和以前逐字一致(白名单 + PYTHON* 三项 + PYTHONPATH: null 这个抽样槽 + 阶段 5 的五个密钥抽样键)
-      const { NEKO_ZMQ_AGENT_PUSH_PORT: _push, NEKO_MAIN_SERVER_PORT: _main, ...rest } = got
+      expect(ports.push).not.toBe(48962)
+      expect(ports.main).not.toBe(48911)
+      expect(ports.memory).not.toBe(48912)
+      expect(ports.tool).not.toBe(48915)
+      // 除四个隔离端口外,其余键和以前逐字一致(白名单 + PYTHON* 三项 + PYTHONPATH: null 这个抽样槽 + 阶段 5 的五个密钥抽样键)
+      const { NEKO_ZMQ_AGENT_PUSH_PORT: _push, NEKO_MAIN_SERVER_PORT: _main, NEKO_MEMORY_SERVER_PORT: _memory, NEKO_TOOL_SERVER_PORT: _tool, ...rest } = got
       expect(rest).toEqual({
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
@@ -3217,6 +3311,80 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     expect((await probeSandboxEnv(process.execPath, join(dir, "sbx"), {} as NodeJS.ProcessEnv)).venvExists).toBe(true)
   })
 
+  test("probeSandboxEnvSync:探测跳过端口隔离(不挑端口、不传四个 NEKO_*_PORT),仍按白名单剔除父环境里的假密钥/token", () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-runner-")))
+    tmpDirs.push(dir)
+    const fake = makeFakePython(dir)
+    const FAKE_SECRETS = {
+      OPENAI_API_KEY: "sk-fake-123",
+      NEKO_TOKEN: "fake-neko-token-123",
+      NEKO_API_TOKEN: "fake-neko-api-123",
+      ZCODE_TOKEN: "fake-zcode-123",
+      ZCODE_OFFICIAL_ENDPOINT_TOKEN: "fake-token-123",
+      GITHUB_TOKEN: "fake-gh-123",
+      GH_TOKEN: "fake-gh-456",
+    }
+    const parentEnv = {
+      PATH: "x", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
+      PYTHONPATH: "leak-path", NEKO_CORPUS_DIR: "corpus-should-not-leak",
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+      ...FAKE_SECRETS,
+    } as Record<string, string>
+    const r = probeSandboxEnvSync(fake.python, join(dir, "sbx"), parentEnv as NodeJS.ProcessEnv)
+    expect(r).toEqual({ pythonRuns: true, pythonHasVenv: true, uvOnPath: false, venvExists: false })
+    const got = upperEnv(fake.readEnv())
+    // 假 python 被调起时收到的环境里不能有父环境的假密钥/token、PYTHONPATH 或任何 NEKO_* 变量
+    for (const k of [...Object.keys(FAKE_SECRETS), "PYTHONPATH", "NEKO_CORPUS_DIR"]) {
+      expect(k in got, `${k} 不该传给探测子进程`).toBe(false)
+    }
+    expect(Object.keys(got).filter((k) => /^NEKO_/.test(k)), "探测不该带任何 NEKO_* 变量(也不该挑隔离端口)").toEqual([])
+    for (const k of ISOLATED_PORT_KEYS) {
+      expect(k in got, `${k} 不该出现在探测子进程环境里:探测跳过端口隔离,不挑端口也不继承父环境同名值`).toBe(false)
+    }
+    // 白名单与 PYTHON* 三项保持原样
+    expect(got.PATH).toBe("x")
+    expect(got.TEMP).toBe("t")
+    expect(got.SYSTEMROOT).toBe("C:/Windows")
+    expect(got.PYTHONUTF8).toBe("1")
+    expect(got.PYTHONIOENCODING).toBe("utf-8")
+    expect(got.PYTHONDONTWRITEBYTECODE).toBe("1")
+  })
+
+  test("probeSandboxEnv(异步):同样跳过端口隔离并剔除父环境里的假密钥/token,不因探测而挑端口", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sb-runner-")))
+    tmpDirs.push(dir)
+    const fake = makeFakePython(dir)
+    const FAKE_SECRETS = {
+      OPENAI_API_KEY: "sk-fake-123",
+      NEKO_TOKEN: "fake-neko-token-123",
+      NEKO_API_TOKEN: "fake-neko-api-123",
+      ZCODE_TOKEN: "fake-zcode-123",
+      ZCODE_OFFICIAL_ENDPOINT_TOKEN: "fake-token-123",
+      GITHUB_TOKEN: "fake-gh-123",
+      GH_TOKEN: "fake-gh-456",
+    }
+    const parentEnv = {
+      PATH: "x", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
+      PYTHONPATH: "leak-path", NEKO_CORPUS_DIR: "corpus-should-not-leak",
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+      ...FAKE_SECRETS,
+    } as Record<string, string>
+    const p = await probeSandboxEnv(fake.python, join(dir, "sbx"), parentEnv as NodeJS.ProcessEnv)
+    expect(p).toEqual({ pythonHasVenv: true, uvOnPath: false, venvExists: false })
+    const got = upperEnv(fake.readEnv())
+    for (const k of [...Object.keys(FAKE_SECRETS), "PYTHONPATH", "NEKO_CORPUS_DIR"]) {
+      expect(k in got, `${k} 不该传给探测子进程`).toBe(false)
+    }
+    expect(Object.keys(got).filter((k) => /^NEKO_/.test(k)), "探测不该带任何 NEKO_* 变量(也不该挑隔离端口)").toEqual([])
+    for (const k of ISOLATED_PORT_KEYS) {
+      expect(k in got, `${k} 不该出现在探测子进程环境里:探测跳过端口隔离,不挑端口也不继承父环境同名值`).toBe(false)
+    }
+    expect(got.PATH).toBe("x")
+    expect(got.TEMP).toBe("t")
+  })
+
   test("整行命令:绝对路径、带空格也加引号;装不了依赖时 install 是空串;带 --force 的停止只有这一行", () => {
     const shop = makeShop()
     const paths = { python: join(shop.dir, "py dir", "python.exe"), script: shop.forgeScript, root: shop.root }
@@ -3283,25 +3451,30 @@ describe("runner:探测与整行命令(方案 6.1)", () => {
     expect(pull().startsWith(quoted(join("_zcode", "node" + ext)))).toBe(true)
   })
 
-  test("子进程环境变量按白名单带:系统变量留,PYTHON* 三项设上,两个宿主端口换成隔离端口并覆盖父环境同名值,PYTHONPATH 与密钥类变量一律不传", () => {
+  test("子进程环境变量按白名单带:系统变量留,PYTHON* 三项设上,四个宿主端口换成隔离端口并覆盖父环境同名值(含大小写变体),PYTHONPATH 与密钥类变量一律不传", () => {
     const env = sandboxChildEnv({
       PATH: "x", Path: "y", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
       NEKO_CORPUS_DIR: "/corpus", PYTHONPATH: "leak", PYTHONUTF8: "0",
       NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
-      OPENAI_API_KEY: "sk-secret", ZCODE_TOKEN: "tok", OTHER: "1",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+      neko_memory_server_port: "45091", Neko_Tool_Server_Port: "45092",
+      OPENAI_API_KEY: "sk-secret", NEKO_TOKEN: "fake-neko-token-123", NEKO_API_TOKEN: "fake-neko-api-123",
+      GITHUB_TOKEN: "fake-gh-123", GH_TOKEN: "fake-gh-456", ZCODE_TOKEN: "tok", OTHER: "1",
     } as NodeJS.ProcessEnv)
-    // 改期望的理由:阶段 1 起 sandboxChildEnv 还要带两个隔离端口(NEKO_ZMQ_AGENT_PUSH_PORT / NEKO_MAIN_SERVER_PORT),
-    // 不再是只有白名单和 PYTHON* 三项的固定集合。原来「逐键全等 + 密钥/白名单外变量一个不留」的强度保留:
-    // 端口先用 isolatedPortsOf 逐条核(存在、合法、互不相同、不是 48962/48911),剩下的键再做整对象全等。
+    // 改期望的理由:阶段 2 起 sandboxChildEnv 还要带 NEKO_MEMORY_SERVER_PORT / NEKO_TOOL_SERVER_PORT(共四个隔离端口),
+    // 不再是阶段 1 的两个端口。原来「逐键全等 + 密钥/白名单外变量一个不留」的强度保留:
+    // 四个端口先用 isolatedPortsOf 逐条核(存在、合法、两两互不相同、避开六个真实 N.E.K.O 默认端口),剩下的键再做整对象全等。
     const ports = isolatedPortsOf(env as Rec)
     expect(ports.push).not.toBe(48962)
     expect(ports.main).not.toBe(48911)
-    const { NEKO_ZMQ_AGENT_PUSH_PORT: _push, NEKO_MAIN_SERVER_PORT: _main, ...rest } = env as Rec
+    expect(ports.memory).not.toBe(48912)
+    expect(ports.tool).not.toBe(48915)
+    const { NEKO_ZMQ_AGENT_PUSH_PORT: _push, NEKO_MAIN_SERVER_PORT: _main, NEKO_MEMORY_SERVER_PORT: _memory, NEKO_TOOL_SERVER_PORT: _tool, ...rest } = env as Rec
     expect(rest).toEqual({
       PATH: "x", Path: "y", TEMP: "t", SystemRoot: "C:/Windows", USERPROFILE: "C:/u", HOME: "/h",
       PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
     })
-    for (const k of ["PYTHONPATH", "NEKO_CORPUS_DIR", "OPENAI_API_KEY", "ZCODE_TOKEN", "OTHER"]) {
+    for (const k of ["PYTHONPATH", "NEKO_CORPUS_DIR", "OPENAI_API_KEY", "NEKO_TOKEN", "NEKO_API_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "ZCODE_TOKEN", "OTHER", "neko_memory_server_port", "Neko_Tool_Server_Port"]) {
       expect(k in env, k + " 不该传给子进程").toBe(false)
     }
   })
@@ -3338,6 +3511,8 @@ const seen = () => ({
     PYTHONPATH: process.env.PYTHONPATH ?? null,
     NEKO_ZMQ_AGENT_PUSH_PORT: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
     NEKO_MAIN_SERVER_PORT: process.env.NEKO_MAIN_SERVER_PORT ?? null,
+    NEKO_MEMORY_SERVER_PORT: process.env.NEKO_MEMORY_SERVER_PORT ?? null,
+    NEKO_TOOL_SERVER_PORT: process.env.NEKO_TOOL_SERVER_PORT ?? null,
   },
 })
 const getJson = (port, path) => new Promise((resolve) => {
@@ -3385,6 +3560,8 @@ if (process.argv[2] === "__host") {
       pid: process.pid, port: server.address().port,
       pushPort: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
       mainPort: process.env.NEKO_MAIN_SERVER_PORT ?? null,
+      memoryPort: process.env.NEKO_MEMORY_SERVER_PORT ?? null,
+      toolPort: process.env.NEKO_TOOL_SERVER_PORT ?? null,
       version,
     }), "utf8")
   })
@@ -3410,57 +3587,156 @@ if (process.argv[2] === "__host") {
 }
 `
 
+// 阶段 2 的假 forge 夹具:在事件里记下子进程实际收到的四个隔离端口与密钥抽样键(原 test/fixtures/sandbox-fake.mjs
+// 只记 push/main 两个;阶段 2 不改夹具,改在测试里给需要四个端口的用例用这一份最小假 forge)。
+// run / start / stop / plugin-add 都发 ok 事件;start 照真脚本写 sandbox.json(pid 是自己的),stop 删状态文件。
+const FOUR_PORT_FAKE = `
+import { rmSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+const RUN_EVENT_SCHEMA = "neko-sandbox/run-event@1"
+const emit = (step, status, extra = {}) => process.stdout.write(JSON.stringify({ schema: RUN_EVENT_SCHEMA, ts: new Date().toISOString(), step, status, ...extra }) + "\\n")
+const arg = (name) => process.argv[process.argv.indexOf(name) + 1]
+const cmd = process.argv[2] || "unknown"
+const root = resolve(arg("--root") || ".")
+const seen = {
+  argv: process.argv.slice(2),
+  env: {
+    PYTHONUTF8: process.env.PYTHONUTF8 ?? null,
+    PYTHONIOENCODING: process.env.PYTHONIOENCODING ?? null,
+    PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE ?? null,
+    PYTHONPATH: process.env.PYTHONPATH ?? null,
+    NEKO_ZMQ_AGENT_PUSH_PORT: process.env.NEKO_ZMQ_AGENT_PUSH_PORT ?? null,
+    NEKO_MAIN_SERVER_PORT: process.env.NEKO_MAIN_SERVER_PORT ?? null,
+    NEKO_MEMORY_SERVER_PORT: process.env.NEKO_MEMORY_SERVER_PORT ?? null,
+    NEKO_TOOL_SERVER_PORT: process.env.NEKO_TOOL_SERVER_PORT ?? null,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+    ZCODE_OFFICIAL_ENDPOINT_TOKEN: process.env.ZCODE_OFFICIAL_ENDPOINT_TOKEN ?? null,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+    GH_TOKEN: process.env.GH_TOKEN ?? null,
+    NEKO_API_TOKEN: process.env.NEKO_API_TOKEN ?? null,
+  },
+}
+if (cmd === "stop") {
+  rmSync(join(root, "sandbox.json"), { force: true })
+  emit("stop", "ok", { data: seen })
+} else if (cmd === "start") {
+  writeFileSync(join(root, "fake-start-called"), String(process.pid), "utf8")
+  writeFileSync(join(root, "sandbox.json"), JSON.stringify({
+    pid: process.pid, port: 43117, root, repo: join(root, "repo"),
+    log: join(root, "logs", "server.log"), mode: "start", started_at: "2026-01-01 00:00:00",
+  }, null, 2), "utf8")
+  emit("start", "ok", { duration_ms: 1, exit_code: 0, data: seen })
+} else if (cmd === "plugin-add") {
+  emit("plugin-add", "ok", { duration_ms: 1, exit_code: 0, data: seen })
+} else {
+  emit(cmd, "ok", { exit_code: 0, data: seen })
+}
+`
+
 describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服务重启", () => {
-  test("pickSandboxIsolatedPorts:每次现挑两个互不相同、1-65535、不是 48962/48911、当前真能绑上的本机回环端口", async () => {
+  test("pickSandboxIsolatedPorts:每次现挑四个两两互不相同、1-65535、避开真实 N.E.K.O 六个默认端口、当前真能绑上的本机回环端口", async () => {
+    // 改期望的理由:阶段 2 起隔离端口从两个扩到四个(新增 memory/tool),断言强度只增不减:四个都查范围、六个默认端口、两两不同、真能绑上。
     for (let i = 0; i < 2; i++) {
-      const pair = pickSandboxIsolatedPorts()
-      for (const p of [pair.pushPort, pair.mainPort]) {
+      const quad = pickSandboxIsolatedPorts()
+      const values = [quad.pushPort, quad.mainPort, quad.memoryPort, quad.toolPort]
+      for (const p of values) {
         expect(Number.isInteger(p), "端口是整数").toBe(true)
         expect(p).toBeGreaterThanOrEqual(1)
         expect(p).toBeLessThanOrEqual(65535)
-        expect(p).not.toBe(48962)
-        expect(p).not.toBe(48911)
+        for (const banned of REAL_NEKO_PORTS) expect(p, "不能是真实 N.E.K.O 的端口 " + banned).not.toBe(banned)
       }
-      expect(pair.pushPort).not.toBe(pair.mainPort)
-      // 真的是空闲端口:此刻两个都能在 127.0.0.1 上绑上
-      expect(await canBindLoopback(pair.pushPort), "pushPort 当前空闲").toBe(true)
-      expect(await canBindLoopback(pair.mainPort), "mainPort 当前空闲").toBe(true)
+      expect(new Set(values).size, "四个隔离端口必须两两互不相同").toBe(4)
+      // 真的是空闲端口:此刻四个都能在 127.0.0.1 上绑上
+      for (const p of values) expect(await canBindLoopback(p), "端口 " + p + " 当前空闲").toBe(true)
+    }
+    // excludePorts 也要覆盖四个端口:刚挑出来的四个再作为 excludePorts 传进去,下一组一个都不能撞上
+    const first = pickSandboxIsolatedPorts()
+    const excluded = new Set([first.pushPort, first.mainPort, first.memoryPort, first.toolPort])
+    const next = pickSandboxIsolatedPorts([...excluded])
+    for (const p of [next.pushPort, next.mainPort, next.memoryPort, next.toolPort]) {
+      expect(excluded.has(p), "excludePorts 里的端口不能再被挑中: " + p).toBe(false)
     }
   }, 30_000)
 
-  test("sandboxChildEnv:端口挑选可注入,父环境同名变量一律覆盖;不合法的注入端口被拒;原有 PYTHON* 与白名单不破坏", () => {
+  test("sandboxChildEnv:端口挑选可注入四个端口,父环境同名变量一律覆盖(含大小写变体);不合法/重复/落在禁用端口的注入被拒;原有 PYTHON* 与白名单不破坏", () => {
+    // 改期望的理由:旧注入器只返回 { pushPort, mainPort } 两个端口;阶段 2 起要返回四个(push/main/memory/tool),
+    // 旧的两端口注入器、缺端口/重复/越界/禁用端口的注入一律拒;整对象全等与白名单/密钥断言保持原强度。
     const e1 = sandboxChildEnv(
-      { PATH: "x", NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911", OPENAI_API_KEY: "sk-secret", NEKO_CORPUS_DIR: "/c" } as NodeJS.ProcessEnv,
-      { pickPorts: () => ({ pushPort: 45001, mainPort: 45002 }) },
+      {
+        PATH: "x", NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+        NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+        OPENAI_API_KEY: "sk-secret", NEKO_CORPUS_DIR: "/c",
+      } as NodeJS.ProcessEnv,
+      { pickPorts: () => ({ pushPort: 45001, mainPort: 45002, memoryPort: 45003, toolPort: 45004 }) },
     )
     expect(e1).toEqual({
       PATH: "x",
       PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1",
       NEKO_ZMQ_AGENT_PUSH_PORT: "45001", NEKO_MAIN_SERVER_PORT: "45002",
+      NEKO_MEMORY_SERVER_PORT: "45003", NEKO_TOOL_SERVER_PORT: "45004",
     })
-    // 父环境带着另一组假端口:仍被注入值覆盖
+    // 父环境带着另一组假端口(含大小写变体):仍被注入值覆盖,小写/混合大小写键也不漏进子进程环境
     const e2 = sandboxChildEnv(
-      { NEKO_ZMQ_AGENT_PUSH_PORT: "45011", NEKO_MAIN_SERVER_PORT: "45012" } as NodeJS.ProcessEnv,
-      { pickPorts: () => ({ pushPort: 45003, mainPort: 45004 }) },
+      {
+        NEKO_ZMQ_AGENT_PUSH_PORT: "45011", NEKO_MAIN_SERVER_PORT: "45012",
+        NEKO_MEMORY_SERVER_PORT: "45013", NEKO_TOOL_SERVER_PORT: "45014",
+        neko_zqm_agent_push_port: "45095", neko_main_server_port: "45096",
+        neko_memory_server_port: "45093", Neko_Tool_Server_Port: "45094",
+      } as NodeJS.ProcessEnv,
+      { pickPorts: () => ({ pushPort: 45005, mainPort: 45006, memoryPort: 45007, toolPort: 45008 }) },
     )
-    expect([e2.NEKO_ZMQ_AGENT_PUSH_PORT, e2.NEKO_MAIN_SERVER_PORT]).toEqual(["45003", "45004"])
-    // 注入的挑选结果也要守规矩:真实端口、两值相同、越界都不行
-    for (const bad of [
-      { pushPort: 48962, mainPort: 45002 }, { pushPort: 45001, mainPort: 48911 },
-      { pushPort: 45001, mainPort: 45001 }, { pushPort: 0, mainPort: 45002 }, { pushPort: 70000, mainPort: 45002 },
-    ]) {
+    expect([e2.NEKO_ZMQ_AGENT_PUSH_PORT, e2.NEKO_MAIN_SERVER_PORT, e2.NEKO_MEMORY_SERVER_PORT, e2.NEKO_TOOL_SERVER_PORT])
+      .toEqual(["45005", "45006", "45007", "45008"])
+    for (const k of ["neko_zqm_agent_push_port", "neko_main_server_port", "neko_memory_server_port", "Neko_Tool_Server_Port"]) {
+      expect(k in e2, k + " 不该传给子进程").toBe(false)
+    }
+    // 数组形式注入同样认四个端口(旧契约支持 [push, main],阶段 2 扩到四个)
+    const e3 = sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => [45009, 45010, 45019, 45020] as any })
+    expect([e3.NEKO_ZMQ_AGENT_PUSH_PORT, e3.NEKO_MAIN_SERVER_PORT, e3.NEKO_MEMORY_SERVER_PORT, e3.NEKO_TOOL_SERVER_PORT])
+      .toEqual(["45009", "45010", "45019", "45020"])
+    // 注入的挑选结果也要守规矩:真实默认端口、重复、越界、缺失、不合法都不行
+    const good = { pushPort: 45001, mainPort: 45002, memoryPort: 45003, toolPort: 45004 }
+    const slots = ["pushPort", "mainPort", "memoryPort", "toolPort"] as const
+    for (const banned of REAL_NEKO_PORTS) {
+      for (const slot of slots) {
+        const bad = { ...good, [slot]: banned }
+        expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => bad }), JSON.stringify(bad)).toThrow()
+      }
+    }
+    for (let i = 0; i < slots.length; i++) {
+      for (let j = i + 1; j < slots.length; j++) {
+        const bad = { ...good, [slots[j]]: good[slots[i]] }
+        expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => bad }), JSON.stringify(bad)).toThrow()
+      }
+    }
+    for (const badVal of [0, -1, 65536, 70000, 1.5, NaN, "abc", "", null, undefined]) {
+      const bad = { ...good, toolPort: badVal }
       expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => bad }), JSON.stringify(bad)).toThrow()
     }
-    // excludePorts(工坊自己的端口)同样不许落在隔离端口上
-    expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => ({ pushPort: 45001, mainPort: 45002 }), excludePorts: [45001] })).toThrow()
+    // 缺端口(阶段 1 只返回两个端口的旧注入器、或长度不够的数组)也要拒
+    expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => ({ pushPort: 45001, mainPort: 45002 }) as any })).toThrow()
+    expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => [45001, 45002] as any })).toThrow()
+    expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => [45001, 45002, 45003] as any })).toThrow()
+    // 挑选器返回 null / 字符串 / 空对象也不行
+    for (const bad of [null, "45001,45002,45003,45004", {}, []]) {
+      expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => bad as any }), JSON.stringify(bad)).toThrow()
+    }
+    // excludePorts(工坊自己的端口)同样不许落在任何一个隔离端口上
+    for (const slot of slots) {
+      expect(() => sandboxChildEnv({} as NodeJS.ProcessEnv, { pickPorts: () => good, excludePorts: [good[slot]] }), "excludePorts=" + good[slot]).toThrow()
+    }
   })
 
-  test("试运行路径 startSandboxRun:假 forge 子进程实际拿到的两个端口合法、互不相同、覆盖父环境 48962/48911;ctx.pickSandboxPorts 可注入确定值", async () => {
-    const shop = makeShop()
+  test("试运行路径 startSandboxRun:假 forge 子进程实际拿到的四个端口合法、两两互不相同、覆盖父环境 48962/48911/48912/48915;ctx.pickSandboxPorts 可注入确定值", async () => {
+    const shop = makeShop({ forge: FOUR_PORT_FAKE })
     writePin(shop)
     makePlugin(shop.wsRoot)
     const state = createSandboxState()
-    const parentEnv = { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" }
+    const parentEnv = {
+      ...(shop.ctx().env as Rec),
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+    }
     try {
       const r = start(shop, state, { entry: "case.ok" }, { env: parentEnv })
       expect(r.ok, r.error).toBe(true)
@@ -3470,10 +3746,16 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const ports = isolatedPortsOf(env)
       expect(ports.push).not.toBe(48962)
       expect(ports.main).not.toBe(48911)
-      // 注入:下一轮换一组假父环境值,子进程拿到的就是注入的两个端口
+      expect(ports.memory).not.toBe(48912)
+      expect(ports.tool).not.toBe(48915)
+      // 注入:下一轮换一组假父环境值(含上游另外两个默认端口 48914/48916),子进程拿到的就是注入的四个端口
       const injected = start(shop, state, { entry: "case.ok" }, {
-        env: { ...parentEnv, NEKO_ZMQ_AGENT_PUSH_PORT: "45011", NEKO_MAIN_SERVER_PORT: "45012" },
-        pickSandboxPorts: () => ({ pushPort: 45021, mainPort: 45022 }),
+        env: {
+          ...parentEnv,
+          NEKO_ZMQ_AGENT_PUSH_PORT: "48914", NEKO_MAIN_SERVER_PORT: "48916",
+          NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+        },
+        pickSandboxPorts: () => ({ pushPort: 45021, mainPort: 45022, memoryPort: 45023, toolPort: 45024 }),
       })
       expect(injected.ok, injected.error).toBe(true)
       const run2 = await waitEnd(state)
@@ -3481,7 +3763,9 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const env2 = JSON.parse(textsOf(state).at(-1)!).data.env as Rec
       expect(env2.NEKO_ZMQ_AGENT_PUSH_PORT).toBe("45021")
       expect(env2.NEKO_MAIN_SERVER_PORT).toBe("45022")
-      // 工坊路由走的异步入口 startSandboxRunAsync 同样把隔离端口带进子进程(它最终交给 startSandboxRun)
+      expect(env2.NEKO_MEMORY_SERVER_PORT).toBe("45023")
+      expect(env2.NEKO_TOOL_SERVER_PORT).toBe("45024")
+      // 工坊路由走的异步入口 startSandboxRunAsync 同样把四个隔离端口带进子进程(它最终交给 startSandboxRun)
       const rAsync = await startSandboxRunAsync(state, { pluginRef: "ws:demo", entry: "case.ok", stages: RUN_STAGES }, shop.ctx({ env: parentEnv })) as Rec
       expect(rAsync.ok, rAsync.error).toBe(true)
       const run3 = await waitEnd(state)
@@ -3490,6 +3774,8 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const p3 = isolatedPortsOf(env3)
       expect(p3.push).not.toBe(48962)
       expect(p3.main).not.toBe(48911)
+      expect(p3.memory).not.toBe(48912)
+      expect(p3.tool).not.toBe(48915)
     } finally {
       await settle(state)
     }
@@ -3525,7 +3811,11 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
     const recvPush = await listenReceiver(() => { hits.push++ })
     const recvMain = await listenReceiver(() => { hits.main++ })
     try {
-      const parentEnv = { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: String(recvPush.port), NEKO_MAIN_SERVER_PORT: String(recvMain.port) }
+      const parentEnv = {
+        ...(shop.ctx().env as Rec),
+        NEKO_ZMQ_AGENT_PUSH_PORT: String(recvPush.port), NEKO_MAIN_SERVER_PORT: String(recvMain.port),
+        NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+      }
       const t0 = Date.now()
       const r = start(shop, state, { entry: "case.portprobe" }, { env: parentEnv })
       expect(r.ok, r.error).toBe(true)
@@ -3535,15 +3825,18 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       expect(run.exitCode).toBe(0)
       expect(Date.now() - t0, "从起到结束要在限定时间内").toBeLessThan(15_000)
       const data = JSON.parse(textsOf(state).at(-1)!).data as Rec
-      const ports = isolatedPortsOf(data.env)
+      // 这个假脚本(默认夹具)只记 push/main 两个端口;四个端口的完整断言在 startSandboxRun 那条用例里
+      const pushPort = isolatedPortValueOf(data.env.NEKO_ZMQ_AGENT_PUSH_PORT, "NEKO_ZMQ_AGENT_PUSH_PORT")
+      const mainPort = isolatedPortValueOf(data.env.NEKO_MAIN_SERVER_PORT, "NEKO_MAIN_SERVER_PORT")
+      expect(pushPort).not.toBe(mainPort)
       // 子进程拿到的隔离端口和父环境里的「真实端口」(接收器占着的那两个)都不是同一个
-      expect(String(ports.push)).not.toBe(String(recvPush.port))
-      expect(String(ports.main)).not.toBe(String(recvMain.port))
+      expect(String(pushPort)).not.toBe(String(recvPush.port))
+      expect(String(mainPort)).not.toBe(String(recvMain.port))
       expect(data.env.NEKO_ZMQ_AGENT_PUSH_PORT).not.toBe(String(recvPush.port))
       expect(data.env.NEKO_MAIN_SERVER_PORT).not.toBe(String(recvMain.port))
       // 子进程向自己配置的端口试连:没有接收者 → 很快被拒,不是连上了、也不是挂到超时
-      expect(data.probe.push.port).toBe(ports.push)
-      expect(data.probe.main.port).toBe(ports.main)
+      expect(data.probe.push.port).toBe(pushPort)
+      expect(data.probe.main.port).toBe(mainPort)
       expect(data.probe.push.connected, "不能连上父环境里的真实端口").toBe(false)
       expect(data.probe.main.connected, "不能连上父环境里的真实端口").toBe(false)
       expect(data.probe.push.code).not.toBe("CONNECTED")
@@ -3560,20 +3853,29 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
     }
   }, 60_000)
 
-  test("启停路径 service start:假 forge 子进程实际拿到两个隔离端口(覆盖父环境 48962/48911);ctx.pickSandboxPorts 注入同样生效", async () => {
-    const shop = makeShop()
+  test("启停路径 service start:假 forge 子进程实际拿到四个隔离端口(覆盖父环境 48962/48911/48912/48915);ctx.pickSandboxPorts 注入同样生效", async () => {
+    const shop = makeShop({ forge: FOUR_PORT_FAKE })
     writePin(shop)
     touch(join(shop.root, "config.json"), JSON.stringify({ mode: "cloned" }))
     const state = createSandboxState()
-    const parentEnv = { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" }
+    const parentEnv = {
+      ...(shop.ctx().env as Rec),
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+    }
     try {
-      const r = startSandboxServiceOp(state, "start", shop.ctx({ env: parentEnv, pickSandboxPorts: () => ({ pushPort: 45031, mainPort: 45032 }) })) as Rec
+      const r = startSandboxServiceOp(state, "start", shop.ctx({
+        env: parentEnv,
+        pickSandboxPorts: () => ({ pushPort: 45031, mainPort: 45032, memoryPort: 45033, toolPort: 45034 }),
+      })) as Rec
       expect(r.ok, r.error).toBe(true)
       const op = await waitOpEnd(state)
       expect(op.exitCode).toBe(0)
       const ev = JSON.parse(opTexts(state)[0]) as Rec
       expect(ev.data.env.NEKO_ZMQ_AGENT_PUSH_PORT).toBe("45031")
       expect(ev.data.env.NEKO_MAIN_SERVER_PORT).toBe("45032")
+      expect(ev.data.env.NEKO_MEMORY_SERVER_PORT).toBe("45033")
+      expect(ev.data.env.NEKO_TOOL_SERVER_PORT).toBe("45034")
       // 换回真实挑选器再起一次(先清掉状态文件,单独 start 才不会被旧记录拦住)
       rmSync(join(shop.root, "sandbox.json"), { force: true })
       const r2 = startSandboxServiceOp(state, "start", shop.ctx({ env: parentEnv })) as Rec
@@ -3584,18 +3886,24 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const ports = isolatedPortsOf(ev2.data.env)
       expect(ports.push).not.toBe(48962)
       expect(ports.main).not.toBe(48911)
+      expect(ports.memory).not.toBe(48912)
+      expect(ports.tool).not.toBe(48915)
     } finally {
       await settleOp(state)
     }
   }, 60_000)
 
-  test("启停路径 service restart:先 stop 再 start,两个阶段的子进程环境都带同一组隔离端口(覆盖父环境)", async () => {
-    const shop = makeShop()
+  test("启停路径 service restart:先 stop 再 start,两个阶段的子进程环境都带同一组四个隔离端口(覆盖父环境 48962/48911/48912/48915)", async () => {
+    const shop = makeShop({ forge: FOUR_PORT_FAKE })
     writePin(shop)
     touch(join(shop.root, "config.json"), JSON.stringify({ mode: "cloned" }))
     touch(join(shop.root, "sandbox.json"), JSON.stringify({ pid: 424242, port: 43117 }))
     const state = createSandboxState()
-    const parentEnv = { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" }
+    const parentEnv = {
+      ...(shop.ctx().env as Rec),
+      NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+      NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+    }
     try {
       const r = startSandboxServiceOp(state, "restart", shop.ctx({ env: parentEnv })) as Rec
       expect(r.ok, r.error).toBe(true)
@@ -3609,9 +3917,13 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const p2 = isolatedPortsOf(startEv.data.env)
       expect(p1.push).not.toBe(48962)
       expect(p1.main).not.toBe(48911)
+      expect(p1.memory).not.toBe(48912)
+      expect(p1.tool).not.toBe(48915)
       expect(p2.push).not.toBe(48962)
       expect(p2.main).not.toBe(48911)
-      // 同一次启停的 stop 与 start 共用一份环境:两个阶段拿到的端口一致
+      expect(p2.memory).not.toBe(48912)
+      expect(p2.tool).not.toBe(48915)
+      // 同一次启停的 stop 与 start 共用一份环境:两个阶段拿到的四个端口一致
       expect(p2).toEqual(p1)
       // restart 之后状态文件是新 start 写的(旧的 pid 换掉了)
       const st = JSON.parse(readFileSync(join(shop.root, "sandbox.json"), "utf8")) as Rec
@@ -3665,6 +3977,8 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const oldEnv = { ...(process.env as Rec) }
       delete oldEnv.NEKO_ZMQ_AGENT_PUSH_PORT
       delete oldEnv.NEKO_MAIN_SERVER_PORT
+      delete oldEnv.NEKO_MEMORY_SERVER_PORT
+      delete oldEnv.NEKO_TOOL_SERVER_PORT
       const oldChild = spawn(process.execPath, [shop.forgeScript, "__host", oldInfoPath], {
         env: oldEnv as NodeJS.ProcessEnv, stdio: "ignore", windowsHide: true, detached: true,
       })
@@ -3676,6 +3990,8 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       pids.push(oldHost.pid)
       expect(oldHost.pushPort).toBe(null)
       expect(oldHost.mainPort).toBe(null)
+      expect(oldHost.memoryPort).toBe(null)
+      expect(oldHost.toolPort).toBe(null)
       touch(join(shop.root, "sandbox.json"), JSON.stringify({
         pid: oldHost.pid, port: oldHost.port, root: shop.root, repo: join(shop.root, "repo"),
         log: join(shop.root, "logs", "server.log"), mode: "start", started_at: "2026-01-01 00:00:00",
@@ -3684,19 +4000,25 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       // 1) 只给 ["run"] 的试运行:forge 看到 sandbox.json + /health 200 就复用旧宿主,不换 env
       //    (路由现在给 sb: 的是 ["stop","run"],不再只跑 run;这里保留这条反例钉住「只跑 run 会复用旧宿主」)
       const tr = start(shop, state, { pluginRef: "sb:demo", entry: "case.ok" }, {
-        env: { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" },
+        env: {
+          ...(shop.ctx().env as Rec),
+          NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+          NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+        },
       })
       expect(tr.ok, tr.error).toBe(true)
       const trialRun = await waitEnd(state)
       expect(trialRun.exitCode).toBe(0)
       const trialEv = JSON.parse(textsOf(state).at(-1)!) as Rec
       expect(trialEv.data.host).toMatchObject({ reused: true, pid: oldHost.pid, port: oldHost.port })
-      // 试运行自己的 forge 进程带着隔离端口(所以事件里的 env 有),但被复用的旧宿主没换环境
+      // 试运行自己的 forge 进程带着四个隔离端口(所以事件里的 env 有),但被复用的旧宿主没换环境
       isolatedPortsOf(trialEv.data.env)
       expect(hostFiles(), "只跑 run 没有起新宿主").toEqual(["host-old.json"])
       expect(JSON.parse(readFileSync(oldInfoPath, "utf8")), "旧宿主的环境没变").toEqual(oldHost)
       expect(oldHost.pushPort).toBe(null)
       expect(oldHost.mainPort).toBe(null)
+      expect(oldHost.memoryPort).toBe(null)
+      expect(oldHost.toolPort).toBe(null)
 
       // 2) 单独 start:旧宿主还活着 → 被拒,不会另起第二个宿主把旧的变成孤儿
       const blocked = startSandboxServiceOp(state, "start", shop.ctx()) as Rec
@@ -3707,7 +4029,11 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
 
       // 3) restart = stop + start:旧宿主被停掉,新宿主用隔离环境起来
       const rr = startSandboxServiceOp(state, "restart", shop.ctx({
-        env: { ...(shop.ctx().env as Rec), NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911" },
+        env: {
+          ...(shop.ctx().env as Rec),
+          NEKO_ZMQ_AGENT_PUSH_PORT: "48962", NEKO_MAIN_SERVER_PORT: "48911",
+          NEKO_MEMORY_SERVER_PORT: "48912", NEKO_TOOL_SERVER_PORT: "48915",
+        },
       })) as Rec
       expect(rr.ok, rr.error).toBe(true)
       const op = await waitOpEnd(state)
@@ -3719,13 +4045,20 @@ describe("沙箱端口隔离(阶段 1):隔离端口、起宿主路径与旧服�
       const newHost = hostDocs().find((h) => h.pid === st.pid)
       expect(newHost, "新宿主留下了 info 文件").toBeTruthy()
       pids.push(newHost!.pid)
-      const newPorts = isolatedPortsOf({ NEKO_ZMQ_AGENT_PUSH_PORT: newHost!.pushPort, NEKO_MAIN_SERVER_PORT: newHost!.mainPort })
+      const newPorts = isolatedPortsOf({
+        NEKO_ZMQ_AGENT_PUSH_PORT: newHost!.pushPort, NEKO_MAIN_SERVER_PORT: newHost!.mainPort,
+        NEKO_MEMORY_SERVER_PORT: newHost!.memoryPort, NEKO_TOOL_SERVER_PORT: newHost!.toolPort,
+      })
       expect(newPorts.push).not.toBe(48962)
       expect(newPorts.main).not.toBe(48911)
+      expect(newPorts.memory).not.toBe(48912)
+      expect(newPorts.tool).not.toBe(48915)
       const startEv = opTexts(state).map((t) => JSON.parse(t) as Rec).find((e) => e.step === "start")!
       expect(startEv.data.host).toMatchObject({ reused: false, pid: newHost!.pid })
       expect(String(newPorts.push)).toBe(startEv.data.env.NEKO_ZMQ_AGENT_PUSH_PORT)
       expect(String(newPorts.main)).toBe(startEv.data.env.NEKO_MAIN_SERVER_PORT)
+      expect(String(newPorts.memory)).toBe(startEv.data.env.NEKO_MEMORY_SERVER_PORT)
+      expect(String(newPorts.tool)).toBe(startEv.data.env.NEKO_TOOL_SERVER_PORT)
     } finally {
       await settleOp(state)
       await settle(state)
