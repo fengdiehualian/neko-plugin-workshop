@@ -2340,46 +2340,95 @@ const tick = setInterval(() => {
   }, 60_000)
 })
 
-// ---------------------------------------------------------------- 工坊进程收到 SIGINT / SIGTERM 时同步杀树(阶段 5)
+// ---------------------------------------------------------------- 工坊进程收到 SIGINT / SIGTERM / SIGHUP 时同步杀树(阶段 5、阶段 3)
 
-describe("runner:工坊收到 SIGINT / SIGTERM 时同步杀树(阶段 5)", () => {
-  test("installSandboxSignalCleanup:挂 SIGINT / SIGTERM,清理一次后按 130 / 143 退出;重复信号不再清理也不再退出;dispose 摘掉监听", () => {
+describe("runner:工坊收到 SIGINT / SIGTERM / SIGHUP 时同步杀树(阶段 5 + 阶段 3)", () => {
+  /** 假 process:只记 on/removeListener,exit 不真的退。platform 由用例注入,不碰测试进程自己。 */
+  const fakeSignalProc = () => {
     const listeners: Record<string, Array<() => void>> = {}
-    const fakeProc = {
-      on(sig: string, fn: () => void) { (listeners[sig] ||= []).push(fn) },
-      removeListener(sig: string, fn: () => void) { listeners[sig] = (listeners[sig] || []).filter((x) => x !== fn) },
-      exit(_code: number) {},
+    return {
+      listeners,
+      proc: {
+        on(sig: string, fn: () => void) { (listeners[sig] ||= []).push(fn) },
+        removeListener(sig: string, fn: () => void) { listeners[sig] = (listeners[sig] || []).filter((x) => x !== fn) },
+        exit(_code: number) {},
+      },
     }
-    const run = (sig: "SIGINT" | "SIGTERM") => {
-      for (const k of Object.keys(listeners)) delete listeners[k]
+  }
+  test("installSandboxSignalCleanup(Windows):只挂 SIGINT / SIGTERM,清理一次后按 130 / 143 退出,不注册 SIGHUP;重复信号不再清理也不再退出;dispose 摘掉监听", () => {
+    for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+      const { listeners, proc: fakeProc } = fakeSignalProc()
       const events: string[] = []
       const state = { tag: sig }
       const api = installSandboxSignalCleanup(state, {
+        platform: "win32",
         proc: fakeProc,
         kill: (s: Rec) => { events.push(`kill:${s.tag}`); return [4242] },
-        exit: (code: number) => { events.push(`exit:${code}`) },
-        onCleaned: (s: string, pids: number[], code: number) => { events.push(`cleaned:${s}:${pids.join(",")}:${code}`) },
+        exit: (c: number) => { events.push(`exit:${c}`) },
+        onCleaned: (s: string, pids: number[], c: number) => { events.push(`cleaned:${s}:${pids.join(",")}:${c}`) },
       })
+      // Windows 行为不变:默认监听器只有 SIGINT / SIGTERM,不注册 SIGHUP
       expect(Object.keys(listeners).sort()).toEqual(["SIGINT", "SIGTERM"])
+      expect(listeners.SIGHUP).toBeUndefined()
       expect(listeners[sig]).toHaveLength(1)
       const other = sig === "SIGINT" ? "SIGTERM" : "SIGINT"
-      const code = sig === "SIGINT" ? 130 : 143
+      // SIGHUP 在 Windows 上不归这里管:handle 不认、不动手
+      expect(api.handle("SIGHUP")).toBe(false)
+      expect(events).toEqual([])
       listeners[sig][0]()
       expect(events).toEqual([`kill:${sig}`, `cleaned:${sig}:4242:${code}`, `exit:${code}`])
       // 重复信号(包括另一个信号)不再清理、不再退出
       listeners[sig][0]()
       listeners[other][0]()
       expect(events).toHaveLength(3)
-      // handle 同样走一次性判断;不认识的信号名不动手
+      // handle 同样走一次性判断;不认识的信号名(含 SIGHUP)不动手
       expect(api.handle(sig)).toBe(false)
+      expect(api.handle("SIGHUP")).toBe(false)
       expect(api.handle("SIGKILL")).toBe(false)
       expect(events).toHaveLength(3)
       api.dispose()
       expect(listeners[sig]).toHaveLength(0)
       expect(listeners[other]).toHaveLength(0)
     }
-    run("SIGINT")
-    run("SIGTERM")
+  })
+
+  test("installSandboxSignalCleanup(Linux):SIGHUP 走同一条一次性清理,退出码 129;SIGHUP / SIGINT / SIGTERM 任一先到都只清理一次,重复信号不再清理也不再退出;dispose 摘掉三个监听", () => {
+    for (const [sig, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const) {
+      const { listeners, proc: fakeProc } = fakeSignalProc()
+      const events: string[] = []
+      const state = { tag: sig }
+      const api = installSandboxSignalCleanup(state, {
+        platform: "linux",
+        proc: fakeProc,
+        kill: (s: Rec) => { events.push(`kill:${s.tag}`); return [4242] },
+        exit: (c: number) => { events.push(`exit:${c}`) },
+        onCleaned: (s: string, pids: number[], c: number) => { events.push(`cleaned:${s}:${pids.join(",")}:${c}`) },
+      })
+      expect(Object.keys(listeners).sort()).toEqual(["SIGHUP", "SIGINT", "SIGTERM"])
+      expect(listeners[sig]).toHaveLength(1)
+      // 通过真实监听器触发(和真实信号走同一条路;不真的给测试进程发信号)
+      listeners[sig][0]()
+      expect(events).toEqual([`kill:${sig}`, `cleaned:${sig}:4242:${code}`, `exit:${code}`])
+      // 重复信号(包括 SIGHUP 和别的信号)不再清理、不再退出
+      for (const k of ["SIGHUP", "SIGINT", "SIGTERM"]) listeners[k][0]()
+      expect(events).toHaveLength(3)
+      expect(api.handle(sig)).toBe(false)
+      expect(api.handle("SIGHUP")).toBe(false)
+      expect(api.handle("SIGKILL")).toBe(false)
+      expect(events).toHaveLength(3)
+      api.dispose()
+      for (const k of ["SIGHUP", "SIGINT", "SIGTERM"]) expect(listeners[k]).toHaveLength(0)
+    }
+  })
+
+  test("installSandboxSignalCleanup:不传 platform 时按 process.platform 决定(Windows 仍只有 SIGINT / SIGTERM,别的平台含 SIGHUP)", () => {
+    const { listeners, proc: fakeProc } = fakeSignalProc()
+    const api = installSandboxSignalCleanup({}, { proc: fakeProc, kill: () => [], exit: () => {} })
+    const expected = process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGHUP", "SIGINT", "SIGTERM"]
+    expect(Object.keys(listeners).sort()).toEqual(expected)
+    expect(listeners.SIGHUP === undefined).toBe(process.platform === "win32")
+    api.dispose()
+    for (const k of expected) expect(listeners[k]).toHaveLength(0)
   })
 
   test("假 host 进程收到 SIGINT / SIGTERM:自己拉起的整棵进程树(父进程 + detached 孙进程)被同步收掉,不相关进程不受影响,退出码 130 / 143", async () => {
@@ -2456,7 +2505,7 @@ const tick = setInterval(() => {
     }
   }, 90_000)
 
-  test("写法钉住:清理只按 PID/句柄(没有 taskkill /IM、pkill、killall);wb-studio 的 exit、窗口关闭、SIGINT/SIGTERM 三条路共用一次性清理", () => {
+  test("写法钉住:清理只按 PID/句柄(没有 taskkill /IM、pkill、killall);wb-studio 的 exit、窗口关闭、SIGINT/SIGTERM/SIGHUP 三条路共用一次性清理", () => {
     const runnerSrc = readFileSync(RUNNER, "utf8")
     expect(runnerSrc).not.toMatch(/\/IM\b/)
     expect(runnerSrc).not.toMatch(/\b(pkill|killall)\b/)
@@ -2467,6 +2516,8 @@ const tick = setInterval(() => {
     expect(studioSrc).toContain("kill: cleanupSandboxTreeOnce,")
     // 直接调 killSandboxTreeSync(sandboxState) 的只剩一次性清理函数这一处
     expect(studioSrc.match(/killSandboxTreeSync\(sandboxState\)/g)?.length).toBe(1)
+    // 信号监听(含 Linux 的 SIGHUP)全交给 runner 的 installSandboxSignalCleanup,wb-studio 不另挂自己的信号监听
+    expect(studioSrc).not.toMatch(/process\.on\(\s*["'](SIGINT|SIGTERM|SIGHUP)["']/)
   })
 })
 

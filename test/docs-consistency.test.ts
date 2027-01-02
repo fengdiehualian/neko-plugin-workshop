@@ -302,3 +302,46 @@ describe("试运行沙箱一键安装部署与已有插件文档口径", () => {
     }
   })
 })
+
+// 阶段 3:盲区文案按上游实际行为 —— 能力扫描(上游 capability_analysis)实际只列 .js/.mjs/.cjs/.jsx/.ts/.tsx/.vue
+// 这类脚本文件,.pyd/.dll/.exe 不会列;文档与页面说明不再写成「非 .py 文件」。
+// forge 事件里的标签(夹具里的「非 .py 文件」)是 forge 的输出,照旧保留,不在这里管。
+describe("试运行沙箱盲区文案按上游实际行为", () => {
+  const manual = read(join(ROOT, "使用说明.txt"))
+  const readme = read(join(ROOT, "README.md"))
+  const studioReadme = read(join(ROOT, "src", "studio", "README.md"))
+  const pageSrc = read(join(ROOT, "src", "studio", "pages", "main-page.mjs"))
+  // 说明文档是手工折行的,先把空白压掉;按句号/分号切成句,找提到「没分析到」的那几句
+  const blindSentences = (text: string) => text.replace(/\s+/g, "").split(/[。；;]/).filter((s) => s.includes("没分析到"))
+  const checkBlindSentence = (s: string, where: string) => {
+    expect(s, `${where} 不能再写「非 .py」:${s}`).not.toMatch(/非\s*\.?\s*py/i)
+    expect(s, `${where} 应写明是脚本文件:${s}`).toContain("脚本")
+    expect(/(^|[^a-z])(\.?[mc]?jsx?|javascript)([^a-z]|$)/i.test(s), `${where} 应提到 js 脚本文件:${s}`).toBe(true)
+    expect(/(^|[^a-z])(\.?tsx?|typescript)([^a-z]|$)/i.test(s), `${where} 应提到 ts 脚本文件:${s}`).toBe(true)
+    expect(/(^|[^a-z])\.?vue([^a-z]|$)/i.test(s), `${where} 应提到 vue 脚本文件:${s}`).toBe(true)
+    // 上游不会列 .pyd/.dll/.exe,不能把它们写成盲区例子
+    for (const bad of [".pyd", ".dll", ".exe"]) {
+      expect(s.toLowerCase(), `${where} 不该把 ${bad} 当盲区例子:${s}`).not.toContain(bad)
+    }
+  }
+  test("使用说明.txt 两处盲区说明(试运行保护词条与退出码 20 那条)都写脚本文件,不写「非 .py 文件」", () => {
+    const sentences = blindSentences(manual)
+    expect(sentences.length, "使用说明应有 2 处「没分析到」的盲区说明").toBe(2)
+    for (const s of sentences) checkBlindSentence(s, "使用说明.txt")
+  })
+  test("README.md 的盲区说明写脚本文件,不写「非 .py 文件」", () => {
+    const sentences = blindSentences(readme)
+    expect(sentences.length, "README 应有一处「没分析到」的盲区说明").toBeGreaterThanOrEqual(1)
+    for (const s of sentences) checkBlindSentence(s, "README.md")
+  })
+  test("README.md、使用说明.txt、src/studio/README.md 与主页源码里都不再出现「非 .py」旧说法", () => {
+    for (const [name, text] of [
+      ["README.md", readme],
+      ["使用说明.txt", manual],
+      ["src/studio/README.md", studioReadme],
+      ["src/studio/pages/main-page.mjs", pageSrc],
+    ] as const) {
+      expect(text, `${name} 还留着「非 .py」`).not.toMatch(/非\s*\.?\s*py/i)
+    }
+  })
+})

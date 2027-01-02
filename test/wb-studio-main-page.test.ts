@@ -2015,3 +2015,40 @@ describe("已有插件弹窗交互(K15/K36/K37/K41)", () => {
     expect(w.state.linkCalls).toBe(1)
   })
 })
+
+// ---------------------------------------------------------------- 阶段 3:帮助卡片与沙箱脚注的盲区文案按上游实际行为
+
+describe("试运行沙箱盲区文案(HELP_DOC 与 sbFoot)", () => {
+  const pageSrc = readFileSync(MAIN_PAGE_PATH, "utf8")
+  const sliceBetween = (text: string, from: string, to: string) => {
+    const i = text.indexOf(from)
+    expect(i, "找不到:" + from).toBeGreaterThanOrEqual(0)
+    const j = text.indexOf(to, i + from.length)
+    expect(j, "找不到:" + to).toBeGreaterThan(i)
+    return text.slice(i, j)
+  }
+  const HELP = sliceBetween(pageSrc, "const HELP_DOC=[", "const helpModal=")
+  const FOOT = sliceBetween(pageSrc, "function sbRenderFoot(){", "function sbTargetOf(")
+  // 折行的空白先压掉;按句号/分号切句,找提到「没分析到」的那句
+  const blindSentences = (text: string) => text.replace(/\s+/g, "").split(/[。；;]/).filter((s) => s.includes("没分析到"))
+  const checkBlindSentence = (s: string, where: string) => {
+    expect(s, `${where} 不能再写「非 .py」:${s}`).not.toMatch(/非\s*\.?\s*py/i)
+    expect(s, `${where} 应写明是脚本文件:${s}`).toContain("脚本")
+    expect(/(^|[^a-z])(\.?[mc]?jsx?|javascript)([^a-z]|$)/i.test(s), `${where} 应提到 js 脚本文件:${s}`).toBe(true)
+    expect(/(^|[^a-z])(\.?tsx?|typescript)([^a-z]|$)/i.test(s), `${where} 应提到 ts 脚本文件:${s}`).toBe(true)
+    expect(/(^|[^a-z])\.?vue([^a-z]|$)/i.test(s), `${where} 应提到 vue 脚本文件:${s}`).toBe(true)
+    // 上游不会列 .pyd/.dll/.exe,不能把它们写成盲区例子
+    for (const bad of [".pyd", ".dll", ".exe"]) {
+      expect(s.toLowerCase(), `${where} 不该把 ${bad} 当盲区例子:${s}`).not.toContain(bad)
+    }
+  }
+  test("HELP_DOC 与 sbRenderFoot 都不写「非 .py 文件」,改写 js/ts/vue 这类脚本文件", () => {
+    const helpS = blindSentences(HELP)
+    expect(helpS.length, "HELP_DOC 里应有一处「没分析到」的盲区说明").toBe(1)
+    for (const s of helpS) checkBlindSentence(s, "HELP_DOC")
+    const footS = blindSentences(FOOT)
+    expect(footS.length, "sbRenderFoot 里应有一处「没分析到」的盲区说明").toBe(1)
+    for (const s of footS) checkBlindSentence(s, "sbRenderFoot")
+    expect(pageSrc, "main-page.mjs 还留着「非 .py」").not.toMatch(/非\s*\.?\s*py/i)
+  })
+})

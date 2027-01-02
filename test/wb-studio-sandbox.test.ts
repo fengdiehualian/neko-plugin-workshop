@@ -2520,6 +2520,67 @@ describe("试运行沙箱面板:后端端到端(假的 sandbox.py)", () => {
       expect(detail).not.toMatch(/安全|风险/)
     }, 60000)
 
+    pyTest("19d 盲区为 0 时不显示「没扫描到的部分(盲区)」和「另有 0 个文件/目录没分析到」;有盲区条目、available===false、total>0 时照旧显示", async () => {
+      const confirmCard = async (entry: string) => {
+        const w = await open()
+        await w.inst.sbStart({ pluginRef: "ws:demo", entry, argsText: "", timeoutSec: 60 })
+        await drain(w)
+        return text(w.els.sbCard)
+      }
+      // case.exit20:RISK_REPORT 的盲区字段是 available=true、total_count=0、两个清单都空 —— 无盲区,整段不显示
+      const zero = await confirmCard("case.exit20")
+      expect(zero).toContain("试运行保护:这个入口会做下面这些事,先确认再执行")
+      expect(zero, "无盲区时不该显示盲区标题").not.toContain("没扫描到的部分(盲区)")
+      expect(zero, "无盲区时不该说「另有 0 个文件/目录没分析到」").not.toContain("另有 0 个文件/目录没分析到")
+      expect(zero).not.toContain("个文件/目录没分析到")
+      expect(zero).not.toContain("盲区文件(data.blind_spot_files)")
+      expect(zero).not.toContain("没分析到的内容(data.not_analyzed)")
+      expect(zero).not.toContain("汇总说明(data.blind_spots.notes)")
+      // case.exit20unavail:扫描不可用(scanned=false),但盲区字段 available=true、total_count=0、清单空 —— 同样不显示盲区段
+      const unavail = await confirmCard("case.exit20unavail")
+      expect(unavail).toContain("能力扫描失败或未完成:")
+      expect(unavail).not.toContain("没扫描到的部分(盲区)")
+      expect(unavail).not.toContain("另有 0 个文件/目录没分析到")
+      // 有盲区条目(case.exit20blind):照旧显示标题与总数(标签是 forge 事件给的,照旧)
+      const blind = await confirmCard("case.exit20blind")
+      expect(blind).toContain("没扫描到的部分(盲区)")
+      expect(blind).toContain("另有 4 个文件/目录没分析到（盲区文件、vendor/、非 .py 文件、测试文件）;扫描结论只覆盖已分析部分（已分析 3 个文件）。")
+      // total>0(case.exit20partial):照旧显示
+      const partial = await confirmCard("case.exit20partial")
+      expect(partial).toContain("没扫描到的部分(盲区)")
+      expect(partial).toContain("另有 6 个文件/目录没分析到（vendor/、非 .py 文件）;扫描结论只覆盖已分析部分（已分析 2 个文件）。")
+      // available===false(case.exit20noscan,没有报告可读):照旧显示「盲区未知」那一句
+      const noscan = await confirmCard("case.exit20noscan")
+      expect(noscan).toContain("没扫描到的部分(盲区)")
+      expect(noscan).toContain("能力扫描没有返回报告:盲区未知。下面没有清单,不代表全都看过了。")
+    }, 180000)
+
+    pyTest("19e 确认卡写明点「先不跑」后插件仍留在沙箱里、设置了自动启动的插件下次启动沙箱服务时可能会运行;点「先不跑」不删插件、不调用删除/plugin-rm", async () => {
+      const w = await open()
+      await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.exit20", argsText: "", timeoutSec: 60 })
+      await drain(w)
+      expect(judgeSandboxRun(w.inst.state, w.inst.run).id).toBe("confirm_required")
+      const card = text(w.els.sbCard)
+      // 「先不跑」附近要有说明:插件仍留在沙箱里;设置了自动启动的插件下次启动沙箱服务时可能会运行
+      const windows = [...card.matchAll(/先不跑/g)].map((m) => card.slice(Math.max(0, (m.index || 0) - 400), (m.index || 0) + 400))
+      const note = windows.find((s) => /沙箱/.test(s) && /自动启动|auto_start/.test(s)) || ""
+      expect(note, "确认卡上「先不跑」附近应写明之后会怎样:" + card).not.toBe("")
+      expect(note).toMatch(/留在沙箱|还在沙箱|仍在沙箱/)
+      expect(note).toMatch(/启动沙箱服务|沙箱服务/)
+      expect(note).toMatch(/可能|会运行|跑起来/)
+      // 前提:插件副本在沙箱里(克隆模式下 plugin-add 复制进去的)
+      const sandboxPlugin = join(s.root, "repo", "plugin", "plugins", "demo")
+      expect(existsSync(sandboxPlugin), "前提:插件副本在沙箱里").toBe(true)
+      const reqBefore = w.requests.length
+      button(w.els.sbCard, /先不跑/)!.onclick!()
+      await tick(w, 2)
+      // 点「先不跑」只收起确认卡:不发任何请求(没有删除 / plugin-rm),插件副本仍在沙箱里
+      expect(w.requests.slice(reqBefore), "点「先不跑」不该调用删除或 plugin-rm").toEqual([])
+      expect(w.requests.filter((r) => /plugin-rm|plugin_rm|remove|delete/i.test(r.url))).toEqual([])
+      expect(existsSync(sandboxPlugin), "点「先不跑」后插件副本仍留在沙箱里").toBe(true)
+      expect(judgeSandboxRun(w.inst.state, w.inst.run).id).toBe("confirm_required")
+    }, 120000)
+
     pyTest("20 stdout 里夹着空行:后端给空行也编号,面板「在原始事件流里查看」打开的是同一行号的那一行", async () => {
       const w = await open()
       await w.inst.sbStart({ pluginRef: "ws:demo", entry: "case.blankline", argsText: "", timeoutSec: 60 })

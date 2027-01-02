@@ -7,7 +7,7 @@
 //   sandboxRunSnapshot(sandbox, runId, since)   // 轮询用:进程状态 + 第 since 行之后的事件行(试运行和启停的记录都认)
 //   await stopSandboxRun(sandbox, runId)        // 按 PID 停止本次试运行或这次启停(杀整棵树)
 //   killSandboxTreeSync(sandbox)                // 工坊退出时在 process.on("exit") 里调,只做同步的事
-//   installSandboxSignalCleanup(sandbox, opts)  // 收到 SIGINT / SIGTERM 时同步收掉同一棵进程树,再按 130 / 143 退出
+//   installSandboxSignalCleanup(sandbox, opts)  // 收到 SIGINT / SIGTERM(非 Windows 还有 SIGHUP)时同步收掉同一棵进程树,再按 130 / 143(非 Windows 的 SIGHUP 129)退出
 //   startSandboxServiceOp(sandbox, action, ctx) // 启动 / 停止 / 重启沙箱服务(二期,方案 9.4):只由用户在面板上点按钮触发,同步返回
 //
 // input = { pluginRef: "ws:<工作区目录名>" | "sb:<插件 id>", entry, argsText?, timeoutSec?, confirmFor?, stages }
@@ -2508,14 +2508,16 @@ export function killSandboxTreeSync(state) {
 }
 
 /**
- * 工坊进程收到 SIGINT / SIGTERM 时的同步清理(终端 Ctrl+C、启动脚本或进程管理器要求退出):
+ * 工坊进程收到 SIGINT / SIGTERM(非 Windows 还有 SIGHUP:终端关闭、ssh 断开)时的同步清理:
  * 和 process.on("exit") 那条路共用 killSandboxTreeSync —— 只按 runner 记下的句柄/PID 收掉自己拉起的沙箱子进程
  * (state.cur / state.svc / state.setup;Windows 是 taskkill /PID /T /F,其它平台按 /proc 进程树或进程组发信号),
- * 绝不按名字杀,也不碰不在这份状态里的进程。清理完按惯例退出:SIGINT → 130,SIGTERM → 143。
+ * 绝不按名字杀,也不碰不在这份状态里的进程。清理完按惯例退出:SIGINT → 130,SIGTERM → 143;
+ * 非 Windows 上 SIGHUP 走同一条一次性清理,退出码 129(Windows 不注册 SIGHUP,也不认它)。
  * 只处理一次(一次性标记):handler 里 process.exit 还会再触发 process.on("exit"),调用方应把同一个一次性清理函数
  * 通过 options.kill 传进来(工坊用 cleanupSandboxTreeOnce),这样不会重复 taskkill、也不会重复记收掉的 pid。
  * options 只给调用方与测试注入:
  *   proc      挂监听的对象,默认 process
+ *   platform  平台名,默认 process.platform(只决定是否注册 SIGHUP:win32 只挂 SIGINT / SIGTERM)
  *   kill      清理函数 (state) → 收掉的 pid 数组,默认 killSandboxTreeSync
  *   exit      退出函数 (code) → 无,默认 proc.exit
  *   onCleaned 清理完、退出前的回调 (sig, pids, code)(写日志用;抛错不影响退出)
@@ -2525,10 +2527,11 @@ export function killSandboxTreeSync(state) {
 export function installSandboxSignalCleanup(state, options = {}) {
   const opts = options && typeof options === "object" ? options : {}
   const proc = opts.proc || process
+  const platform = typeof opts.platform === "string" && opts.platform ? opts.platform : process.platform
   const kill = typeof opts.kill === "function" ? opts.kill : killSandboxTreeSync
   const exit = typeof opts.exit === "function" ? opts.exit : (code) => proc.exit(code)
   const onCleaned = typeof opts.onCleaned === "function" ? opts.onCleaned : null
-  const codes = { SIGINT: 130, SIGTERM: 143 }
+  const codes = platform === "win32" ? { SIGINT: 130, SIGTERM: 143 } : { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 }
   const listeners = {}
   let done = false
   const handle = (sig) => {
